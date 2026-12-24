@@ -411,6 +411,96 @@ void main() {
 	runCollection(t, compileTestC(t, c), "42\n", "", -1)
 }
 
+func TestModuleNonGenericClassOwnership(t *testing.T) {
+	src := `import std.files;
+import std.json;
+class P { int x; }
+void main() {}`
+	_, modules := mustTranslateModules(t, "classes.qiu", src, outputIR)
+	for name, want := range map[string]string{
+		"P":                "main",
+		"@files_ReadState": "std.files",
+		"@json_Reader":     "std.json",
+	} {
+		assertDeclOwner(t, modules, name, want)
+		if n := declOccurrences(modules, name); n != 1 {
+			t.Fatalf("%s recorded %d times in module declarations", name, n)
+		}
+	}
+
+	// Ordinary class fields, nesting and generic class instances keep working.
+	nested := `class Leaf { int value; }
+class Node { Leaf leaf; int n; }
+class Box<T> { T value; }
+Node build(int n) { return Node(Leaf(n + 1), n); }
+void main() {
+  Node node = build(40);
+  Box<Node> box = Box(node);
+  println(box.value.leaf.value + box.value.n);
+}`
+	ir, mods := mustTranslateModules(t, "nested-class.qiu", nested, outputIR)
+	for name, want := range map[string]string{
+		"Leaf":      "main",
+		"Node":      "main",
+		"Box":       "main",
+		"Box<Node>": "main",
+		"build":     "main",
+		"main":      "main",
+	} {
+		assertDeclOwner(t, mods, name, want)
+		if n := declOccurrences(mods, name); n != 1 {
+			t.Fatalf("%s recorded %d times", name, n)
+		}
+	}
+	if !strings.Contains(ir, "func build(") || !strings.Contains(ir, "func main(") {
+		t.Fatalf("missing IR functions: %s", ir)
+	}
+	c, _ := mustTranslateModules(t, "nested-class.qiu", nested, outputC)
+	runCollection(t, compileTestC(t, c), "81\n", "", -1)
+
+	// p.classes must keep the original non-generic declaration object.
+	identitySrc := "class P { int x; }\nclass Q { P p; }\nvoid main() {}"
+	p := &parser{ts: lex("identity.qiu", identitySrc), classes: map[string]*decl{}, funcs: map[string]*decl{}}
+	p.startModules("identity.qiu", identitySrc)
+	p.imports()
+	p.collect()
+	var originalP, originalQ *decl
+	for _, d := range p.order {
+		if d.name.text == "P" {
+			originalP = d
+		}
+		if d.name.text == "Q" {
+			originalQ = d
+		}
+	}
+	p.defined = map[string]bool{}
+	p.defining = map[string]bool{}
+	p.managed = map[string]bool{"String": true}
+	p.instances = map[string]*decl{}
+	for _, d := range p.order {
+		if d.start != 0 && d.ret.text != "void" {
+			p.validatePattern(d.ret, d)
+		}
+		for _, b := range d.fields {
+			p.validatePattern(b.typ, d)
+		}
+		if len(d.params) > 0 {
+			continue
+		}
+		if d.start == 0 {
+			p.valid(d.name)
+		} else {
+			p.declare(d)
+		}
+	}
+	if originalP == nil || p.classes["P"] != originalP {
+		t.Fatal("non-generic class P was replaced by a concrete copy")
+	}
+	if originalQ == nil || p.classes["Q"] != originalQ {
+		t.Fatal("nested non-generic class Q was replaced by a concrete copy")
+	}
+}
+
 func TestModuleNestedGenericOwnership(t *testing.T) {
 	src := `import std.errors;
 class Box<T> { T value; }

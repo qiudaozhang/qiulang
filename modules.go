@@ -82,7 +82,7 @@ func (s *moduleSet) addDependency(from, to string, kind moduleDependencyKind) {
 }
 
 func (s *moduleSet) recordDecl(d *decl, m *moduleInfo) {
-	if s == nil || m == nil || d == nil {
+	if s == nil || m == nil || d == nil || s.decls[d] != nil {
 		return
 	}
 	s.decls[d] = m

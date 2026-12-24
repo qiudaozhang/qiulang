@@ -176,8 +176,13 @@ func (p *parser) valid(t token) {
 		p.managed[name] = true
 	} else {
 		template := p.classes[base]
-		d := template.concrete(args)
-		p.modules.inherit(d, template)
+		var d *decl
+		if len(template.params) == 0 {
+			d = template
+		} else {
+			d = template.concrete(args)
+			p.modules.inherit(d, template)
+		}
 		for _, b := range d.fields {
 			p.valid(b.typ)
 			if p.managed[b.typ.text] {
