@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"fmt"
 	"strings"
 	"sync"
 )
@@ -40,6 +41,7 @@ func usesCollections(ts []token) bool {
 // Only declarations in embedded modules may refer to native implementations.
 func (p *parser) imports() {
 	seen, loaded := map[string]bool{}, map[string]bool{}
+	p.nativeModules = map[string]string{}
 	var modules []token
 	load := func(n token, name string) {
 		if loaded[name] {
@@ -53,7 +55,8 @@ func (p *parser) imports() {
 		}
 		modules = append(modules, embeddedTokens(path, name, string(src))...)
 		if h, err := standard.ReadFile("std/" + name + ".h"); err == nil {
-			p.native += string(h) + "\n"
+			p.nativeOrder = append(p.nativeOrder, name)
+			p.nativeModules[name] = string(h) + "\n"
 		}
 	}
 	for p.eat("import") {
@@ -83,12 +86,73 @@ func (p *parser) imports() {
 	}
 }
 
-func (p *parser) nativeCode() string {
-	if p.native == "" {
-		return ""
+// nativeCallbacks records synchronous C-to-Qiu calls that are invisible in IR.
+var nativeCallbacks = map[string][]string{
+	"@files_withFile": {"@files_transfer"},
+}
+
+// Native C modules that must be emitted when a reachable native function from
+// another module needs that module's declarations or macros.
+var nativeModuleDeps = map[string][]string{
+	"time": {"errors"},
+}
+
+func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
+	needed := map[string]bool{}
+	if reachable == nil {
+		for _, name := range p.nativeOrder {
+			needed[name] = true
+		}
+	} else {
+		for _, d := range p.declared {
+			if d.start != nativeBody || !reachable[d.name.text] {
+				continue
+			}
+			module := nativeModule(d)
+			if _, ok := p.nativeModules[module]; !ok {
+				return "", fmt.Errorf("可达性错误：原生函数 %s 缺少模块 %s 的实现", d.name.text, module)
+			}
+			needed[module] = true
+		}
+		var work []string
+		for _, name := range p.nativeOrder {
+			if needed[name] {
+				work = append(work, name)
+			}
+		}
+		for i := 0; i < len(work); i++ {
+			for _, dep := range nativeModuleDeps[work[i]] {
+				if needed[dep] {
+					continue
+				}
+				if _, ok := p.nativeModules[dep]; !ok {
+					return "", fmt.Errorf("可达性错误：原生模块 %s 缺少依赖模块 %s 的实现", work[i], dep)
+				}
+				needed[dep] = true
+				work = append(work, dep)
+			}
+		}
+	}
+	var out strings.Builder
+	for _, name := range p.nativeOrder {
+		if needed[name] {
+			out.WriteString(p.nativeModules[name])
+		}
+	}
+	if out.Len() == 0 {
+		return "", nil
 	}
 	return strings.NewReplacer(
 		"@Text", ctype("Result<String>"),
 		"@Number", ctype("Result<int>"),
-	).Replace(p.native)
+	).Replace(out.String()), nil
+}
+
+// Embedded native declarations and implementations live in std/<module>.qiu.
+func nativeModule(d *decl) string {
+	name := d.name.pos.Filename
+	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
+		name = name[i+1:]
+	}
+	return strings.TrimSuffix(name, ".qiu")
 }

@@ -217,7 +217,7 @@ func (p *parser) declare(d *decl) {
 			b.typ.fail("mut 仅用于类、容器和数组参数")
 		}
 	}
-	fmt.Fprintln(&p.header, d.signature()+";")
+	p.declared = append(p.declared, d)
 	if d.start != nativeBody {
 		p.queue = append(p.queue, d)
 	}

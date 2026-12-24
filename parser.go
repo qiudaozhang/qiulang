@@ -70,7 +70,11 @@ type decl struct {
 type parser struct {
 	ir                         *functionIR
 	libraryStart               int
-	native                     string
+	nativeOrder                []string
+	nativeModules              map[string]string
+	declared                   []*decl
+	irs                        map[string]*functionIR
+	irList                     []*functionIR
 	ts                         []token
 	i, id                      int
 	classes, funcs             map[string]*decl
@@ -280,14 +284,7 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 			p.declare(d)
 		}
 	}
-	var dump strings.Builder
-	if mode == outputIR {
-		for _, d := range p.order {
-			if d.start == nativeBody {
-				fmt.Fprintf(&dump, "native %s  @%s\n", d.name.text, d.name.pos)
-			}
-		}
-	}
+	p.irs = map[string]*functionIR{}
 	for i := 0; i < len(p.queue); i++ {
 		d := p.queue[i]
 		p.id = 0
@@ -299,18 +296,54 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 			if e := f.verify(p.funcs); e != nil {
 				return "", e
 			}
-			if mode == outputIR {
-				f.dump(&dump)
-			} else {
-				f.emitC(p)
-			}
+			p.irs[d.name.text] = f
+			p.irList = append(p.irList, f)
 		} else {
 			p.function(d)
 		}
 	}
 	if mode == outputIR {
+		var dump strings.Builder
+		for _, d := range p.order {
+			if d.start == nativeBody {
+				fmt.Fprintf(&dump, "native %s  @%s\n", d.name.text, d.name.pos)
+			}
+		}
+		for _, f := range p.irList {
+			f.dump(&dump)
+		}
 		return dump.String(), nil
 	}
+	if mode == legacyC {
+		// The old generator keeps every declared function for differential tests.
+		for _, d := range p.declared {
+			fmt.Fprintln(&p.header, d.signature()+";")
+		}
+		p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
+		native, err := p.nativeCode(nil)
+		if err != nil {
+			return "", err
+		}
+		return runtimeC + stringsC + p.header.String() + native + p.String(), nil
+	}
+	reachable, err := reachableIR("main", p.funcs, p.irs, nativeCallbacks)
+	if err != nil {
+		return "", err
+	}
+	for _, d := range p.declared {
+		if d.start != nativeBody && reachable[d.name.text] {
+			fmt.Fprintln(&p.header, d.signature()+";")
+		}
+	}
+	native, err := p.nativeCode(reachable)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range p.irList {
+		if reachable[f.decl.name.text] {
+			f.emitC(p)
+		}
+	}
 	p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
-	return runtimeC + stringsC + p.header.String() + p.nativeCode() + p.String(), nil
+	return runtimeC + stringsC + p.header.String() + native + p.String(), nil
 }
