@@ -291,7 +291,7 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 	for i := 0; i < len(p.queue); i++ {
 		d := p.queue[i]
 		p.id = 0
-		if mode != legacyC && p.irBody(d) {
+		if mode != legacyC {
 			f := &functionIR{decl: d, classes: p.classes, managed: p.managed}
 			p.ir = f
 			p.function(d)
@@ -306,9 +306,6 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 			}
 		} else {
 			p.function(d)
-			if mode == outputIR {
-				fmt.Fprintf(&dump, "legacy %s  @%s\n", d.name.text, d.name.pos)
-			}
 		}
 	}
 	if mode == outputIR {

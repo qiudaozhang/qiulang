@@ -174,11 +174,15 @@ func (f *functionIR) emitC(p *parser) {
 				expr = a[0] + " " + x.op + " " + a[1]
 			}
 		case "call":
+			callee := p.funcs[x.callee]
 			args := append([]string(nil), a...)
-			for i, b := range p.funcs[x.callee].fields {
+			for i, b := range callee.fields {
 				if f.aggregate(b.typ.text) {
 					args[i] = "&(" + args[i] + ")"
 				}
+			}
+			if callee.start == nativeBody {
+				args = append(args, strconv.Itoa(x.pos.Line))
 			}
 			expr = functionName(x.callee) + "(" + strings.Join(args, ", ") + ")"
 		case "print":

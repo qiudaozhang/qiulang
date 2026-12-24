@@ -21,8 +21,11 @@ type functionIR struct {
 }
 
 func scalar(t string) bool { return t == "int" || t == "bool" }
-func (f *functionIR) signature(d *decl) bool {
-	if d == nil || d.start <= 0 || len(d.params) != len(d.env) {
+
+// callable validates a function signature, accepting both IR bodies and
+// native declarations. Classes have start == 0 and are not callable here.
+func (f *functionIR) callable(d *decl) bool {
+	if d == nil || (d.start <= 0 && d.start != nativeBody) || len(d.params) != len(d.env) {
 		return false
 	}
 	valid := func(t string) bool { return primitive(t) || f.aggregate(t) }
@@ -37,28 +40,14 @@ func (f *functionIR) signature(d *decl) bool {
 	return true
 }
 
-func (f *functionIR) aggregate(t string) bool {
-	return f.classes[t] != nil || container(t) && f.managed[t]
+// signature is for functions that own an IR body; native declarations are
+// call targets only and must never be verified as ordinary IR functions.
+func (f *functionIR) signature(d *decl) bool {
+	return d != nil && d.start > 0 && f.callable(d)
 }
 
-// Decide before visiting the body so specialization and diagnostics happen once.
-func (p *parser) irBody(d *decl) bool {
-	depth := 1
-	for _, t := range p.ts[d.start:] {
-		switch t.text {
-		case "{":
-			depth++
-		case "}":
-			depth--
-			if depth == 0 {
-				return true
-			}
-		}
-		if f := p.funcs[t.text]; f != nil && f.start == nativeBody {
-			return false
-		}
-	}
-	return false
+func (f *functionIR) aggregate(t string) bool {
+	return f.classes[t] != nil || container(t) && f.managed[t]
 }
 
 func (p *parser) record(t token, op, dst, typ string, args ...string) {

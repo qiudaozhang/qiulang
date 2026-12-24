@@ -369,7 +369,7 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 			out = "bool"
 		case "call":
 			callee := funcs[x.callee]
-			if !f.signature(callee) || len(a) != len(callee.fields) {
+			if !f.callable(callee) || len(a) != len(callee.fields) {
 				return bad()
 			}
 			loans := map[string]bool{}
