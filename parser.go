@@ -256,6 +256,14 @@ func translate(path, src string, mode outputMode) (string, error) {
 }
 
 func translateWithModules(path, src string, mode outputMode) (out string, modules *moduleSet, err error) {
+	return translateWithFrontendHook(path, src, mode, nil)
+}
+
+// translateWithFrontendHook shares the real frontend loading path. The
+// optional hook runs after p.imports and before p.collect, so callers can
+// observe the loaded module table without parsing again or computing unused
+// digests during ordinary compilation.
+func translateWithFrontendHook(path, src string, mode outputMode, afterImports func(*moduleSet) error) (out string, modules *moduleSet, err error) {
 	defer func() {
 		if x := recover(); x != nil {
 			if e, ok := x.(diagnostic); ok {
@@ -269,6 +277,11 @@ func translateWithModules(path, src string, mode outputMode) (out string, module
 	p.startModules(path, src)
 	modules = p.modules
 	p.imports()
+	if afterImports != nil {
+		if e := afterImports(modules); e != nil {
+			return "", modules, e
+		}
+	}
 	p.collect()
 	main := p.funcs["main"]
 	if main == nil || main.ret.text != "void" || len(main.fields) != 0 {

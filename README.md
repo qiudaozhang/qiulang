@@ -186,6 +186,21 @@ void main() {
 
 从项目根目录执行 `./ql run examples/stdlib.qiu`。[示例](examples/stdlib.qiu) 读取 [scores.json](examples/scores.json)，检查姓名、首个成绩和日期，再输出 JSON 对象。对象字段顺序可能变化。
 
+### 缓存键与失效规则
+
+编译器在内存中为一次前端检查建模两种输入键，并比较两个不可变快照生成失效计划；本次只计算键和计划，不读写磁盘缓存、不复用检查结果，也不跳过任何检查，因此不会加快当前编译。普通 `check`、`emit-ir`、`emit-c`、`run`、`build` 仍执行完整加载、类型检查、IR 生成与验证。
+
+- 构建上下文 `BuildContext`：独立的键格式版本、明确维护的编译器语义版本、目标 `GOOS`/`GOARCH`、按名称和值规范排序的前端选项。缺少任意必填字段返回错误。`--release`、`-o`、临时路径、`CC`、环境变量、时间和进程 ID 不在检查键内；`BackendOptions` 明确排除，仅供将来目标文件或可执行文件缓存另行列明后端工具链身份。
+- 模块输入键 `ModuleKey`：组合构建上下文、模块自身摘要（稳定 ID、来源类别、原始路径、私有前缀、原始源码字节、可选头文件的路径、有无状态和原始内容）和规范排序后的直接依赖记录（来源、目标、类别及目标模块完整键）。每条依赖保留 `import`、`std-source`、`runtime-collections`、`native` 的区别，变化沿使用方到依赖方反向传播；例如修改 `std.errors` 会同时改变 `std.time`、`std.files` 和入口模块键，未依赖它的 `std.arrays` 不变。
+- 整次检查键 `CheckKey`：组合构建上下文、入口身份、`OrderedModules()` 的实际加载顺序、每个模块的 ID 和完整模块键，以及全局资源摘要。全局资源包括 `runtimeC`、`stringsC`、`listC`、`mapC` 的名称和原始内容；原生回调表目前作为整体保守纳入，修改回调来源或目标只使整次检查失效，不扩散到源码模块键。未加载的标准库源码不会被自动纳入；`std/*.h` 与 `runtime/collections.qiu` 分别随所属模块计入并沿依赖传播。
+- 失效计划 `DiffSnapshots`：按固定顺序给出 `Added`、`Removed`、`Changed`、`Unchanged` 四组互斥模块和 `CheckChanged`；原因区分上下文、模块自身源码或身份、头文件、直接依赖边集合、传递依赖目标、全局资源和加载顺序。无旧快照的冷启动把所有当前模块列为新增并标记整次检查失效；相同输入重复比较无失效。
+
+编码使用 SHA-256，所有变长字段和列表都带长度或数量前缀，无序选项与依赖按全部字段规范排序，摘要以内部定长类型保存、仅在展示时转为小写十六进制。源码按原始字节处理：空白、注释、换行、BOM 或路径变化都会保守失效，不做 token 等价、路径清洗、大小写折叠或 Unicode 归一化。键不依赖 map 遍历顺序、token 区间、`decl.start`、声明数量、泛型实例创建顺序或文件时间。快照构建后不持有可变的模块表、选项 map、依赖切片或资源副本。
+
+版本维护：改变编码、字段范围或失效语义时递增 `CacheKeyFormatVersion`；语言语义、IR、验证规则、ABI 或内建规则变化时递增 `CompilerSemanticVersion`，不依赖 Git、构建时间或默认 `(devel)`。跨模块泛型实例（如 `success<P>`、`Result<P>`）仍归模板所在模块 `std.errors`，但字段布局取决于用户模块的 `P`；因此即使标准库模块输入键相同，模块键相同也不能授权复用已检查 IR、实例、类型布局或带绝对 token 下标的声明。当前只有完整检查输入相同才是未来整次检查复用的候选，符号级与类型布局依赖仍待补充。
+
+实际对照：对导入 `std.time`、`std.files`、`std.arrays` 的程序，只改入口输出 `42` 为 `43` 时仅 `main` 变化；只改 `std.errors` 源码或头文件时 `std.errors`、`std.time`、`std.files`、`main` 变化而 `std.arrays` 保持；只改 `std.files` 头文件时仅 `std.files` 与 `main` 变化。仅改 `runtimeC` 等全局运行时资源时所有模块键保持不变，但整次检查键变化。详见[缓存键测试](cache_keys_test.go)。
+
 ### 可恢复的错误
 
 [std.errors](std/errors.qiu) 提供 `Result<T>`。字符串、文件、JSON、日期和数学模块都会自动引入它，也可单独导入。成功时读取 `value`，失败时读取 `error`。编译器不会强制检查 `ok`。无法分配内存、普通算术运算溢出和越界仍会清理资源并终止程序。
