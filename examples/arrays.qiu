@@ -1,0 +1,10 @@
+import std.arrays;
+
+void main() {
+    int[] data = new int[5];
+    fill(data, 2);
+    data[1] = 7;
+    reverse(data);
+    println(indexOf(data, 7));
+    println(sum(data));
+}

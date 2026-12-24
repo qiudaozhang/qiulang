@@ -1,0 +1,26 @@
+class Point {
+    int x;
+    int y;
+}
+
+void shift(mut Point p) {
+    p.x = p.x + 1;
+}
+
+void store(mut int[] output, Point p) {
+    output[0] = p.x;
+    output[1] = p.y;
+}
+
+void main() {
+    Point p = Point(3, 4);
+    shared Point snapshot = p;
+    shift(p);
+    int[] result = new int[2];
+    if (p.x == 4) {
+        shared Point alias = snapshot;
+        store(result, alias);
+    }
+    println(result[0]);
+    println(p.x);
+}

@@ -1,0 +1,6 @@
+import std.arrays;
+
+void main() {
+    int[] scores = {85, 91, 78, 98};
+    println(sum(scores) / scores.length);
+}

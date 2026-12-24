@@ -1,0 +1,26 @@
+class Box<T> {
+    T value;
+}
+
+class Entry {
+    Box<String> name;
+    int count;
+}
+
+void rename(mut Box<String> name, String text) {
+    name.value = text;
+}
+
+Entry update(Entry original) {
+    Entry copy = original;
+    rename(copy.name, original.name.value + "浪");
+    copy.count = copy.count + 1;
+    return copy;
+}
+
+void main() {
+    Entry first = Entry(Box("秋"), 1);
+    Entry second = update(first);
+    println(first.name.value + first.count);
+    println(second.name.value + second.count);
+}

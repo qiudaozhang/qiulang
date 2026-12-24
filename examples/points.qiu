@@ -1,0 +1,22 @@
+class Point {
+    int x;
+    int y;
+}
+
+void move(mut Point p, int dx) {
+    p.x = p.x + dx;
+}
+
+void main() {
+    Point origin = Point(1, 2);
+    Point p = origin;
+    while (p.x < 10) {
+        move(p, 3);
+    }
+    if (origin.x == 1 && p.x == 10) {
+        println("原点保持不变");
+        println(p.x);
+    } else {
+        println("计算错误");
+    }
+}

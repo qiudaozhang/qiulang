@@ -1,0 +1,18 @@
+class Box<T> {
+    T value;
+}
+
+T first<T>(List<T> items) {
+    return items[0];
+}
+
+void main() {
+    List<String> names = ["秋" + "浪", "小明"];
+    names.add("用户" + String(names.length + 1));
+    Box<String> title = Box(first(names));
+    Map<String, int> scores = {"秋浪": 90};
+    scores[names[1]] = 95;
+    scores.put(names[2], 88);
+    println(title.value + "的分数是 " + String(scores[title.value]));
+    println(scores.getOrDefault("未知", 0));
+}

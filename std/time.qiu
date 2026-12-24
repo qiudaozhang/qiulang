@@ -1,0 +1,91 @@
+// Unix seconds, proleptic Gregorian calendar, UTC.
+Result<int> now();
+
+bool isLeapYear(int year) {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+int _daysBefore(int year) {
+    int y = year - 1;
+    return y * 365 + y / 4 - y / 100 + y / 400;
+}
+
+int _monthDays(int year, int month) {
+    int[] days = {0,31,28,31,30,31,30,31,31,30,31,30,31};
+    if (month == 2 && isLeapYear(year)) { return 29; }
+    return days[month];
+}
+
+Result<int> parseTime(String text) {
+    if (text.byteLength != 10 && text.byteLength != 20) {
+        return failure(0, "invalid UTC date");
+    }
+    String pattern = "####-##-##T##:##:##Z";
+    int[] fields = {0,0,0,0,0,0};
+    int i = 0;
+    int k = 0;
+    while (i < text.byteLength) {
+        int c = text.byteAt(i);
+        if (pattern.byteAt(i) == 35) {
+            if (c < 48 || c > 57) { return failure(0, "invalid UTC date"); }
+            fields[k] = fields[k] * 10 + c - 48;
+        } else {
+            if (c != pattern.byteAt(i)) { return failure(0, "invalid UTC date"); }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    int year = fields[0];
+    int month = fields[1];
+    int day = fields[2];
+    if (year == 0 || month < 1 || month > 12 || day < 1 || day > _monthDays(year, month)
+        || fields[3] > 23 || fields[4] > 59 || fields[5] > 59) {
+        return failure(0, "invalid UTC date");
+    }
+    int days = _daysBefore(year) - _daysBefore(1970) + day - 1;
+    i = 1;
+    while (i < month) {
+        days = days + _monthDays(year, i);
+        i = i + 1;
+    }
+    return success(days * 86400 + fields[3] * 3600 + fields[4] * 60 + fields[5]);
+}
+
+void _twoDigits(mut byte[] out, int i, int n) {
+    out[i] = 48 + n / 10;
+    out[i + 1] = 48 + n % 10;
+}
+
+Result<String> formatTime(int seconds) {
+    int days = seconds / 86400 + _daysBefore(1970);
+    int part = seconds % 86400;
+    if (part < 0) {
+        days = days - 1;
+        part = part + 86400;
+    }
+    if (days < 0 || days >= _daysBefore(10000)) {
+        return failure("", "date out of range");
+    }
+    int year = 1;
+    int hi = 10000;
+    while (year + 1 < hi) {
+        int mid = (year + hi) / 2;
+        if (_daysBefore(mid) <= days) { year = mid; }
+        else { hi = mid; }
+    }
+    days = days - _daysBefore(year);
+    int month = 1;
+    while (days >= _monthDays(year, month)) {
+        days = days - _monthDays(year, month);
+        month = month + 1;
+    }
+    byte[] out = {0,0,0,0,45,0,0,45,0,0,84,0,0,58,0,0,58,0,0,90};
+    _twoDigits(out, 0, year / 100);
+    _twoDigits(out, 2, year % 100);
+    _twoDigits(out, 5, month);
+    _twoDigits(out, 8, days + 1);
+    _twoDigits(out, 11, part / 3600);
+    _twoDigits(out, 14, part / 60 % 60);
+    _twoDigits(out, 17, part % 60);
+    return success(String(out));
+}

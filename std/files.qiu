@@ -1,0 +1,110 @@
+// Only the platform adapter can create a handle. It calls _transfer synchronously.
+// Modes 0/1/2 select read, truncate and append. Status -1 means open failed,
+// -2 means close failed. Transfers return a byte count or -1 on error.
+int _withFile(String path, int mode, String text, mut Result<String> result);
+int _read(int handle, mut byte[] buffer, int offset);
+int _write(int handle, String text, int offset);
+
+bool _valid(byte[] data, int used) {
+    int i = 0;
+    while (i < used) {
+        int c = data[i];
+        i = i + 1;
+        if (c >= 128) {
+            if (c < 194 || c > 244) { return false; }
+            int count = 1;
+            if (c >= 224) { count = 2; }
+            if (c >= 240) { count = 3; }
+            if (count > used - i) { return false; }
+            // Exclude overlong encodings, surrogates and scalars above U+10FFFF.
+            int next = data[i];
+            if ((c == 224 && next < 160) || (c == 237 && next >= 160)
+                || (c == 240 && next < 144) || (c == 244 && next >= 144)) {
+                return false;
+            }
+            while (count > 0) {
+                if (data[i] < 128 || data[i] >= 192) { return false; }
+                count = count - 1;
+                i = i + 1;
+            }
+        }
+    }
+    return true;
+}
+
+class _ReadState {
+    int used;
+    String error;
+}
+
+String _load(int handle, mut _ReadState state) {
+    byte[] data = new byte[256];
+    byte[] probe = {0};
+    int used = 0;
+    bool more = true;
+    while (more) {
+        int n = _read(handle, data, used);
+        if (n < 0) { state.error = "read failed"; return ""; }
+        used = used + n;
+        more = n > 0;
+        // Probe before doubling so an exact fit needs no further allocation.
+        if (used == data.length) {
+            int extra = _read(handle, probe, 0);
+            if (extra < 0) { state.error = "read failed"; return ""; }
+            more = extra > 0;
+            if (more) {
+                if (used > 4611686018427387903) { state.error = "file too large"; return ""; }
+                data.resize(used * 2);
+                data[used] = probe[0];
+                used = used + 1;
+            }
+        }
+    }
+    if (!_valid(data, used)) { state.error = "invalid UTF-8"; return ""; }
+    state.used = used;
+    if (used == 0) { return ""; }
+    // Unused bytes are zero. Return the local buffer directly to transfer ownership.
+    return String(data);
+}
+
+void _transfer(int handle, int mode, String text, mut Result<String> result) {
+    if (mode == 0) {
+        _ReadState state = _ReadState(0, "");
+        String data = _load(handle, state);
+        if (!state.error.isEmpty()) { result = failure("", state.error); return; }
+        result = success(data.byteSlice(0, state.used));
+        return;
+    }
+    int offset = 0;
+    while (offset < text.byteLength) {
+        int n = _write(handle, text, offset);
+        if (n <= 0) { result = failure("", "write failed"); return; }
+        offset = offset + n;
+    }
+    result = success("");
+}
+
+Result<String> _run(String path, int mode, String text) {
+    if (path.isEmpty() || path.contains("\x00")) { return failure("", "cannot open file"); }
+    Result<String> result = failure("", "cannot open file");
+    int status = _withFile(path, mode, text, result);
+    if (status == -2 && result.ok) {
+        if (mode == 0) { return failure("", "read failed"); }
+        return failure("", "write failed");
+    }
+    return result;
+}
+
+Result<String> readFile(String path) {
+    return _run(path, 0, "");
+}
+
+Result<bool> writeFile(String path, String text) {
+    Result<String> result = _run(path, 1, text);
+    return Result(result.ok, result.ok, result.error);
+}
+
+Result<bool> appendFile(String path, String text) {
+    Result<String> result = _run(path, 2, text);
+    return Result(result.ok, result.ok, result.error);
+}

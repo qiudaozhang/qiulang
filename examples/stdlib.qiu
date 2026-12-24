@@ -1,0 +1,40 @@
+import std.strings;
+import std.json;
+import std.time;
+import std.math;
+import std.files;
+import std.errors;
+
+// From the project root, run ./ql run examples/stdlib.qiu
+Result<String> report(String doc) {
+    Result<String> name = jsonDecodeString(orElse(jsonGet(doc, "name"), ""));
+    if (!name.ok) { return failure("", "姓名缺失或无效"); }
+
+    String scores = orElse(jsonGet(doc, "scores"), "[]");
+    Result<int> score = parseInt(orElse(jsonAt(scores, 0), ""));
+    if (!score.ok) { return failure("", "缺少整数成绩"); }
+    Result<int> root = sqrt(score.value);
+    if (!root.ok) { return failure("", root.error); }
+
+    String day = orElse(jsonDecodeString(orElse(jsonGet(doc, "date"), "")), "");
+    Result<int> stamp = parseTime(day);
+    if (!stamp.ok) { return failure("", stamp.error); }
+
+    Map<String, String> fields = {
+        "name": jsonQuote(trim(name.value)),
+        "root": String(root.value),
+        "utc": jsonQuote(formatTime(stamp.value).value)
+    };
+    return jsonObject(fields);
+}
+
+void main() {
+    Result<String> input = readFile("examples/scores.json");
+    if (!input.ok) {
+        println(input.error);
+        return;
+    }
+    Result<String> output = report(input.value);
+    if (output.ok) { println(output.value); }
+    else { println(output.error); }
+}

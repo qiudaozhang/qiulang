@@ -1,0 +1,319 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"text/scanner"
+)
+
+type token struct {
+	text string
+	kind rune
+	pos  scanner.Position
+}
+type diagnostic string
+
+func (e diagnostic) Error() string { return string(e) }
+func (t token) fail(msg string, args ...any) {
+	panic(diagnostic(t.pos.String() + ": " + fmt.Sprintf(msg, args...)))
+}
+func lex(path, src string) []token {
+	var s scanner.Scanner
+	s.Init(strings.NewReader(src))
+	s.Filename = path
+	s.Mode = scanner.ScanIdents | scanner.ScanStrings | scanner.ScanComments | scanner.SkipComments
+	s.Error = func(s *scanner.Scanner, msg string) {
+		p := s.Position
+		if !p.IsValid() {
+			p = s.Pos()
+		}
+		panic(diagnostic(p.String() + ": " + msg))
+	}
+	var ts []token
+	for {
+		k := s.Scan()
+		t := token{s.TokenText(), k, s.Position}
+		if k >= '0' && k <= '9' {
+			for s.Peek() >= '0' && s.Peek() <= '9' {
+				s.Next()
+			}
+			t.text = src[t.pos.Offset:s.Pos().Offset]
+			t.kind = scanner.Int
+		} else if k > 0 {
+			switch t.text + string(s.Peek()) {
+			case "==", "!=", "<=", ">=", "&&", "||":
+				t.text += string(s.Next())
+			}
+		}
+		ts = append(ts, t)
+		if k == scanner.EOF {
+			return ts
+		}
+	}
+}
+
+type binding struct {
+	typ, name token
+	mut       bool
+}
+
+// start is zero for classes, nativeBody for embedded C, or the first body token.
+const nativeBody = -1
+
+type decl struct {
+	name, ret token
+	fields    []binding
+	start     int
+	params    []string
+	env       map[string]string
+}
+type parser struct {
+	ir                         *functionIR
+	libraryStart               int
+	native                     string
+	ts                         []token
+	i, id                      int
+	classes, funcs             map[string]*decl
+	order                      []*decl
+	scopes                     []map[string]value
+	ret                        string
+	loans                      []loan
+	drops                      []int
+	pending, depth             int
+	header                     strings.Builder
+	defined, defining, managed map[string]bool
+	queue                      []*decl
+	instances                  map[string]*decl
+	subst                      map[string]string
+	strings.Builder
+}
+
+func (p *parser) peek() token { return p.ts[p.i] }
+func (p *parser) next() token {
+	t := p.peek()
+	if t.kind == scanner.EOF {
+		t.fail("意外到达文件末尾")
+	}
+	p.i++
+	return t
+}
+func (p *parser) eat(s string) bool {
+	if p.peek().text != s {
+		return false
+	}
+	p.next()
+	return true
+}
+func (p *parser) need(s string) {
+	if !p.eat(s) {
+		p.peek().fail("需要 %q，得到 %q", s, p.peek().text)
+	}
+}
+func (p *parser) name() token {
+	t := p.next()
+	if t.kind != scanner.Ident {
+		t.fail("需要标识符，得到 %q", t.text)
+	}
+	switch t.text {
+	case "if", "else", "while", "return", "true", "false", "class", "byte", "int", "String", "bool", "void", "println", "mut", "shared", "new", "import", "List", "Map":
+		t.fail("保留字 %s 不能用作名称", t.text)
+	}
+	return t
+}
+func (p *parser) emit(f string, a ...any) {
+	if p.ir != nil {
+		p.peek().fail("内部错误：IR 中出现 C 输出")
+	}
+	fmt.Fprintf(&p.Builder, f+"\n", a...)
+}
+func primitive(s string) bool { return s == "int" || s == "bool" || s == "String" }
+func (p *parser) collect() {
+	for p.peek().kind != scanner.EOF {
+		d := new(decl)
+		class := p.eat("class")
+		if !class {
+			d.ret = p.readType()
+		}
+		d.name = p.name()
+		n := d.name.text
+		if p.classes[n] != nil || p.funcs[n] != nil {
+			d.name.fail("重复定义 %s", n)
+		}
+		seen := map[string]bool{}
+		if p.eat("<") {
+			for {
+				param := p.name()
+				if seen[param.text] {
+					param.fail("重复类型参数 %s", param.text)
+				}
+				seen[param.text] = true
+				d.params = append(d.params, param.text)
+				if p.eat(">") {
+					break
+				}
+				p.need(",")
+			}
+		}
+		field := func() {
+			mut := !class && p.eat("mut")
+			typ := p.readType()
+			if !class && (typ.text == "byte" || typ.text == "int") && p.eat("[") {
+				p.need("]")
+				typ.text += "[]"
+			}
+			b := binding{typ, p.name(), mut}
+			if seen[b.name.text] {
+				b.name.fail("重复名称 %s", b.name.text)
+			}
+			seen[b.name.text] = true
+			d.fields = append(d.fields, b)
+		}
+		if class {
+			p.need("{")
+			for !p.eat("}") {
+				field()
+				p.need(";")
+			}
+			if len(d.fields) == 0 {
+				d.name.fail("class 至少需要一个字段")
+			}
+			p.classes[n] = d
+		} else {
+			p.need("(")
+			if !p.eat(")") {
+				for {
+					field()
+					if p.eat(")") {
+						break
+					}
+					p.need(",")
+				}
+			}
+			if p.i >= p.libraryStart && p.eat(";") {
+				d.start = nativeBody
+				p.funcs[n] = d
+				p.order = append(p.order, d)
+				continue
+			}
+			p.need("{")
+			d.start = p.i
+			for depth := 1; depth > 0; {
+				switch p.next().text {
+				case "{":
+					depth++
+				case "}":
+					depth--
+				}
+			}
+			p.funcs[n] = d
+		}
+		p.order = append(p.order, d)
+	}
+}
+func (d *decl) signature() string {
+	var args []string
+	for _, b := range d.fields {
+		typ := ctype(b.typ.text)
+		if !arrayType(b.typ.text) && !primitive(b.typ.text) {
+			typ += " *"
+			if !b.mut {
+				typ = "const " + typ
+			}
+		}
+		args = append(args, typ+" v_"+b.name.text)
+	}
+	if d.start == nativeBody {
+		args = append(args, "int line")
+	}
+	if len(args) == 0 {
+		args = []string{"void"}
+	}
+	return "static " + ctype(d.ret.text) + " " + functionName(d.name.text) + "(" + strings.Join(args, ", ") + ")"
+}
+
+type outputMode int
+
+const (
+	outputC outputMode = iota
+	outputIR
+	legacyC // Differential tests only.
+)
+
+func compile(path, src string) (string, error) { return translate(path, src, outputC) }
+func translate(path, src string, mode outputMode) (out string, err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			if e, ok := x.(diagnostic); ok {
+				err = e
+			} else {
+				panic(x)
+			}
+		}
+	}()
+	p := &parser{ts: lex(path, src), classes: map[string]*decl{}, funcs: map[string]*decl{}}
+	p.imports()
+	p.collect()
+	main := p.funcs["main"]
+	if main == nil || main.ret.text != "void" || len(main.fields) != 0 {
+		p.peek().fail("入口应为 void main()")
+	}
+	if len(main.params) > 0 {
+		main.name.fail("入口不能是泛型函数")
+	}
+	p.defined = map[string]bool{}
+	p.defining = map[string]bool{}
+	p.managed = map[string]bool{"String": true}
+	p.instances = map[string]*decl{}
+	for _, d := range p.order {
+		if d.start != 0 && d.ret.text != "void" {
+			p.validatePattern(d.ret, d)
+		}
+		for _, b := range d.fields {
+			p.validatePattern(b.typ, d)
+		}
+		if len(d.params) > 0 {
+			continue
+		}
+		if d.start == 0 {
+			p.valid(d.name)
+		} else {
+			p.declare(d)
+		}
+	}
+	var dump strings.Builder
+	if mode == outputIR {
+		for _, d := range p.order {
+			if d.start == nativeBody {
+				fmt.Fprintf(&dump, "native %s  @%s\n", d.name.text, d.name.pos)
+			}
+		}
+	}
+	for i := 0; i < len(p.queue); i++ {
+		d := p.queue[i]
+		p.id = 0
+		if mode != legacyC && p.irBody(d) {
+			f := &functionIR{decl: d, classes: p.classes, managed: p.managed}
+			p.ir = f
+			p.function(d)
+			p.ir = nil
+			if e := f.verify(p.funcs); e != nil {
+				return "", e
+			}
+			if mode == outputIR {
+				f.dump(&dump)
+			} else {
+				f.emitC(p)
+			}
+		} else {
+			p.function(d)
+			if mode == outputIR {
+				fmt.Fprintf(&dump, "legacy %s  @%s\n", d.name.text, d.name.pos)
+			}
+		}
+	}
+	if mode == outputIR {
+		return dump.String(), nil
+	}
+	p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
+	return runtimeC + stringsC + p.header.String() + p.nativeCode() + p.String(), nil
+}

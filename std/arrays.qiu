@@ -1,0 +1,41 @@
+// Read-only operations accept both stack arrays and owned heap arrays.
+int sum(int[] values) {
+    int total = 0;
+    int i = 0;
+    while (i < values.length) {
+        total = total + values[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+int indexOf(int[] values, int target) {
+    int i = 0;
+    while (i < values.length) {
+        if (values[i] == target) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+void fill(mut int[] values, int item) {
+    int i = 0;
+    while (i < values.length) {
+        values[i] = item;
+        i = i + 1;
+    }
+}
+
+void reverse(mut int[] values) {
+    int left = 0;
+    int right = values.length - 1;
+    while (left < right) {
+        int tmp = values[left];
+        values[left] = values[right];
+        values[right] = tmp;
+        left = left + 1;
+        right = right - 1;
+    }
+}

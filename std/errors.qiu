@@ -1,0 +1,18 @@
+class Result<T> {
+    bool ok;
+    T value;
+    String error;
+}
+
+Result<T> success<T>(T value) {
+    return Result(true, value, "");
+}
+
+Result<T> failure<T>(T fallback, String message) {
+    return Result(false, fallback, message);
+}
+
+T orElse<T>(Result<T> result, T fallback) {
+    if (result.ok) { return result.value; }
+    return fallback;
+}

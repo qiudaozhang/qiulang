@@ -1,0 +1,304 @@
+# 秋浪 QiuLang
+
+秋浪是一个静态类型、编译为原生程序的语言原型。源码后缀为 `.qiu`，编译器命令为 `ql`。目前以单文件小程序为目标。
+
+[独立工具链路线图](ROADMAP.md) 记录了从标准库迁移、原生代码生成到编译器自举的阶段和验收条件。整数数学、字符串处理、JSON、UTC 日期算法、文件读写的可移植部分和集合算法已用秋浪实现。
+
+## 快速开始
+
+构建编译器需要 Go 1.22 或更高版本。构建秋浪程序需要支持 C11 和整数溢出内建函数的 Clang 或 GCC。默认调用 `cc`，可以用环境变量 `CC` 指定编译器路径。已在 macOS arm64 验证。
+
+```sh
+go build -o ql .
+./ql run examples/hello.qiu
+./ql run examples/collections.qiu
+./ql run examples/stdlib.qiu
+./ql check examples/sum.qiu
+./ql emit-ir examples/scalar.qiu
+./ql emit-ir examples/arrays.qiu
+./ql emit-ir examples/strings.qiu
+./ql emit-ir examples/classes.qiu
+./ql build examples/points.qiu --release -o points
+./points
+```
+
+`check` 执行词法、语法和类型检查并在内存中生成 C，不启动 C 编译器。`emit-c` 将 C 源码写到标准输出，便于检查。`run` 编译到临时目录并执行。`build` 默认在当前目录生成同名可执行文件，成功后会替换已有的同名可执行文件。默认使用 `-O0`，加 `--release` 使用 `-O2`。分发时只需将产物复制到兼容架构和系统库的机器，无需安装 Go、JVM 或秋浪编译器。
+
+## 查看编译过程
+
+`./ql emit-ir examples/scalar.qiu` 输出[最大公约数示例](examples/scalar.qiu)的带类型中间表示（IR）。每个函数单独编号，`@3:22` 表示第 3 行第 22 列。比如 `checked.rem` 表示带运行时检查的整数取余，`loop` 到 `while` 之间的指令会在每次迭代前重新计算条件。
+
+用 `./ql emit-ir examples/arrays.qiu` 查看数组操作。参数旁的 `borrow` 和 `mut` 分别表示只读和可写借用。源码中只读借用仍直接写作 `int[]` 或 `byte[]`。访问元素前先执行 `checked.index`，写入字节前还会执行 `checked.byte`。动态数组通过 `array.alloc.guarded` 分配并登记清理，正常离开作用域时通过 `guard.drop` 逆序释放，运行时检查失败时由清理栈统一释放。
+
+用 `./ql emit-ir examples/strings.qiu` 查看[字符串示例](examples/strings.qiu)中的 `choose<String>` 和 `choose<int>`。返回字符串时，`string.return.retain` 先保留返回值，随后 `temp.drop` 清理表达式临时值，`guard.drop` 清理参数和局部变量。直接执行 `return String(bytes);` 且 `bytes` 是局部动态数组时，`string.bytes.take` 在校验 UTF-8 后复用存储。其他字节数组转换使用 `string.bytes.copy`，后续写入不会改变字符串。
+
+用 `./ql emit-ir examples/classes.qiu` 查看[嵌套泛型类示例](examples/classes.qiu)。`class.local` 复制 `Entry`，`class.field` 标出字段所属的对象。函数 `rename` 通过 `mut` 修改副本中的 `Box<String>`，原对象保持不变。含字符串的类在复制时保留字段引用，在作用域结束时递归释放。直接返回类值时，`class.return` 在清理局部变量前保存结果。
+
+用 `./ql emit-ir examples/collections.qiu` 查看[集合示例](examples/collections.qiu)。`collection.empty` 创建空集合，`call @runtime_add<String>` 调用按元素类型生成的追加函数。写入前由秋浪运行时通过 `collection.unique` 检查存储是否独占，需要扩容或复制时用 `collection.allocate` 分配新存储。集合与类共用 `class.local`、`class.guard` 和 `class.return` 等指令管理生命周期。
+
+当前按函数迁移。标记为 `func` 的函数通过 IR 校验后交给 C 后端，`legacy` 表示沿用原有生成器，`native` 表示标准库的原生声明。`emit-ir` 只输出检查结果，不启动系统编译器。普通的 `run` 和 `build` 自动选择路径，无需修改源码。
+
+## 示例
+
+```java
+class Point {
+    int x;
+    int y;
+}
+
+void move(mut Point p, int dx) {
+    p.x = p.x + dx;
+}
+
+void main() {
+    Point a = Point(1, 2);
+    Point b = a;
+    move(b, 3);
+    println(a.x); // 1
+    println(b.x); // 4
+}
+```
+
+完整示例见 [问候](examples/hello.qiu)、[坐标移动](examples/points.qiu) 和 [数组平均值](examples/sum.qiu)。
+
+## 语言规则
+
+- 入口是 `void main()`。顶层函数允许前向调用和递归。基本类型按值传递，类、集合与数组参数默认只读借用。非 void 函数必须在所有分支返回，检查器保守地认为循环可能执行零次。
+- `int` 是 64 位有符号整数，字面量为十进制。除法向零截断，余数与被除数同号或为零。溢出、除零和数组越界会报告行号并以状态码 1 退出。
+- `bool` 取 `true` 和 `false`。条件必须是布尔值。`String` 是不可变 UTF-8 字符串，字面量使用双引号和 Go 风格转义，按字节内容比较。内置 `println` 可输出这三种基本类型。
+- `class` 定义值类型。用类名按字段顺序构造，赋值复制所有字段，允许嵌套但禁止循环嵌套。目前没有继承、方法或 null。
+- `int[] a = {2, 4, 6};` 声明非空、定长的局部数组。下标从 0 开始，用 `a.length` 读长度，用 `a[0] = 3;` 修改元素。可借用传参，暂不支持整体复制、返回或作为字段。
+- 变量必须初始化，不能遮蔽外层局部变量。支持带花括号的 `if`、`else`、`while` 和行注释、块注释。语句末尾需要分号。
+- 运算符优先级从高到低依次为一元 `! -`、`* / %`、`+ -`、`< <= > >=`、`== !=`、`&&`、`||`。参数从左到右求值，逻辑运算短路。除字符串拼接外，没有隐式类型转换。
+
+## 字符串、泛型与集合
+
+这些类型都可以直接使用，无需导入。运行 [collections.qiu](examples/collections.qiu) 可以看到完整示例。
+
+```java
+class Box<T> {
+    T value;
+}
+
+T first<T>(List<T> items) {
+    return items[0];
+}
+
+void main() {
+    List<String> names = ["秋" + "浪", "小明"];
+    names.add("用户" + String(names.length + 1));
+    Box<String> title = Box(first(names));
+    Map<String, int> scores = {"秋浪": 90};
+    scores[names[1]] = 95;
+    scores.put(names[2], 88);
+    println(title.value + "的分数是 " + String(scores[title.value]));
+    println(scores.getOrDefault("未知", 0));
+}
+```
+
+- 当左侧为 `String` 时，右侧可以拼接字符串、整数或布尔值。例如 `"分数 " + 90`。也可以显式写 `String(90)` 或 `String(true)`。
+- `s.length` 扫描 UTF-8 并统计 Unicode 码点。`s.substring(start, end)` 按码点取左闭右开区间，例如 `"秋浪😀".substring(1, 3)` 得到 `"浪😀"`。子串共享原始存储，保留短子串也会保留整个原串。支持 `s.contains("秋")` 和 `s.isEmpty()`。
+- 泛型类和函数按实际类型生成代码。可从实参推断类型，也可写 `first<String>(names)`。泛型函数体在实例化时检查。目前没有泛型约束，不支持递归嵌套类型或将 `int[]`、`byte[]` 用作类型实参。
+
+| 操作 | `List<T>` | `Map<K, V>` |
+| --- | --- | --- |
+| 创建空集合 | `List<int> xs = [];` | `Map<String, int> m = {};` |
+| 读取 | `xs[i]` 或 `xs.get(i)` | `m[k]` 或 `m.get(k)` |
+| 写入 | `xs.add(v)` 追加，`xs[i] = v` 或 `xs.set(i, v)` 替换 | `m[k] = v` 或 `m.put(k, v)` 新增或替换 |
+| 查找 | `xs.contains(v)`、`xs.indexOf(v)`，找不到时索引为 -1 | `m.containsKey(k)`、`m.getOrDefault(k, fallback)` |
+| 删除 | `xs.remove(i)` 按下标删除，无返回值 | `m.remove(k)` 返回是否删除成功 |
+| 长度与清空 | `xs.length`、`xs.size()`、`xs.isEmpty()`、`xs.clear()` | `m.length`、`m.size()`、`m.isEmpty()`、`m.clear()` |
+
+Map 的键和 List 的查找操作仅支持 `int`、`bool`、`String`。Map 的值和 List 的元素还可使用类或嵌套集合。`m.keys()` 和 `m.values()` 返回 List 快照，顺序未指定。直接读取缺失的键、下标越界或子串范围非法会报错退出。键可能缺失时可用 `getOrDefault`，默认值表达式总会求值。
+
+[集合运行时](runtime/collections.qiu) 使用秋浪泛型实现。List 满时容量翻倍。Map 使用线性探测，插入新键前若占用槽位（含已删除槽位）达到四分之三，就按有效键数量决定扩容或清理已删除槽位。底层分配、元素移动与析构仍由 C 运行时完成。
+
+集合赋值时共享底层存储，写入时按需复制。读取嵌套集合得到独立的值，修改后需要写回。下面的代码可放在 `main` 里。
+
+```java
+Map<String, List<int>> groups = {"A": [1]};
+Map<String, List<int>> old = groups;
+List<int> row = groups["A"];
+row.add(2);
+groups["A"] = row;
+println(old["A"].length);    // 1
+println(groups["A"].length); // 2
+```
+
+## 字节数组与 UTF-8
+
+`byte` 是保留字，当前只用于 `byte[]`。元素写入范围为 0 至 255，读取返回 `int`。字面量数组 `byte[] a = {65, 66};` 长度固定。用 `byte[] b = new byte[n];` 创建的局部数组初始为零，可调用 `b.resize(size);` 调整长度。调整后保留共有前缀，新增字节补零。借用参数不能调整长度。借用、作用域、越界检查和 `int[]` 相同。
+
+```java
+String greeting() {
+    byte[] data = new byte[3];
+    data[0] = 231;
+    data[1] = 167;
+    data[2] = 139;
+    return String(data);
+}
+
+void main() {
+    String s = greeting();
+    println(s);                 // 秋
+    println(s.length);          // 1
+    println(s.byteLength);      // 3
+    println(s.byteAt(0));       // 231
+    println(s.byteSlice(0, 3)); // 秋
+}
+```
+
+`String(data)` 校验 UTF-8。直接返回局部动态数组构造的字符串时，编译器可以复用底层存储。借用参数、栈数组或后续可能修改的数组会复制。`byteSlice(start, end)` 按字节取左闭右开区间，两个端点都必须在 UTF-8 码点边界上。非法字节值、无效 UTF-8 或非法切片会触发运行时清理并退出。
+
+## 内存管理
+
+[内存示例](examples/memory.qiu) 演示了值复制、可变借用、共享快照和动态数组。
+
+| 写法 | 行为 |
+| --- | --- |
+| `Point b = a;` | 复制为独立值。修改 b 不影响 a。 |
+| `int read(Point p)` | 调用期间只读借用。允许多个读者。 |
+| `void move(mut Point p, int dx)` | 独占可变借用。调用处直接写 `move(p, 3)`。 |
+| `shared Point s = a;` | 从普通值创建只读堆快照，原值仍可修改。 |
+| `shared Point t = s;` | s 已经是共享对象，t 复用同一份数据并增加引用计数。 |
+| `int[] a = new int[n];` | 独占动态数组，初始化为零，长度固定，允许空数组。 |
+
+类、集合和数组的借用只持续到本次调用完成，参数从左到右求值。若函数声明为 `void update(mut Point dst, Point src)`，调用 `update(p, p)` 会在编译时报错。检查器按最外层变量判断冲突，因此同一对象的不同字段也可能被保守拒绝。可写参数不能接收临时值、共享对象或只读参数。
+
+类按值返回，返回前先复制结果。共享绑定仅限局部变量，不能重新赋值或放进字段，因此当前语言无法创建共享引用环。数组不能逃逸出所属作用域。没有借用返回、通用所有权转移或跨线程共享。
+
+堆分配由栈上的清理记录跟踪。正常离开作用域、循环每轮结束、提前返回时按逆序释放。动态字符串、集合存储和共享对象由引用计数管理，最后一个引用释放时回收。越界、算术错误和分配失败会清理当前调用链并终止程序。操作系统强制终止和栈溢出不属于这条清理路径。
+
+## 标准库
+
+在源文件开头用 `import std.files;` 等语句导入模块。每个模块只需导入一次，函数名进入当前文件作用域，重名会报错。模块的秋浪源码和原生实现随编译器嵌入，仅将导入的模块及依赖编入程序。修改 [std](std) 后需重新构建编译器。
+
+从项目根目录执行 `./ql run examples/stdlib.qiu`。[示例](examples/stdlib.qiu) 读取 [scores.json](examples/scores.json)，检查姓名、首个成绩和日期，再输出 JSON 对象。对象字段顺序可能变化。
+
+### 可恢复的错误
+
+[std.errors](std/errors.qiu) 提供 `Result<T>`。字符串、文件、JSON、日期和数学模块都会自动引入它，也可单独导入。成功时读取 `value`，失败时读取 `error`。编译器不会强制检查 `ok`。无法分配内存、普通算术运算溢出和越界仍会清理资源并终止程序。
+
+```java
+import std.files;
+
+void main() {
+    Result<String> text = readFile("examples/scores.json");
+    if (!text.ok) {
+        println(text.error);
+        return;
+    }
+    println(text.value);
+}
+```
+
+自定义函数可以返回 `success(value)` 或 `failure(fallback, message)`。用 `orElse(result, fallback)` 取成功值或备用值。备用值表达式总会求值。库函数失败时提供空字符串、0 或 false 作为占位值。
+
+### 常用函数
+
+| 模块 | 用法与范围 |
+| --- | --- |
+| [std.strings](std/strings.qiu) | `trim` 去掉两端 ASCII 空白，`toUpper`、`toLower` 转换 ASCII 字母，其他字符保持原样。`startsWith`、`endsWith` 判断前后缀。`parseInt` 严格解析带可选正负号的十进制整数，返回 `Result<int>`。 |
+| [std.files](std/files.qiu) | `readFile(path)` 整体读取并检查 UTF-8，返回 `Result<String>`。`writeFile(path, text)` 创建或覆盖，`appendFile(path, text)` 创建或追加，均返回 `Result<bool>`。写入非原子，失败可能留下部分内容。相对路径基于进程工作目录，路径不能包含 NUL。 |
+| [std.time](std/time.qiu) | `now()` 和 `parseTime(text)` 返回 Unix 秒数 `Result<int>`。接受 UTC 的 `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM:SSZ`，日期默认午夜。`formatTime(seconds)` 返回完整 UTC 时间 `Result<String>`。年份范围 0001 至 9999。另有 `isLeapYear(year)`。 |
+| [std.math](std/math.qiu) | `min(a,b)`、`max(a,b)` 直接返回整数。`abs(n)`、`clamp(n,low,high)`、`pow(base,exponent)`、`sqrt(n)` 返回 `Result<int>`，可处理溢出和无效输入。指数须非负，零次幂为 1，平方根向下取整。 |
+
+`split("a,,b,", ",")` 保留空项，空分隔符按 Unicode 码点拆分。用 `join(parts, "-")` 拼接。`replace(text, before, after)` 从左到右替换所有不重叠匹配，空搜索串保持原文。分割和裁剪的结果可能持有原串存储。
+
+### 文件读写与资源释放
+
+`readFile` 从 256 字节开始按需扩容，返回的字符串切片共享最后一个缓冲区。读取整个文件需要与文件大小成比例的内存。文件模块在转换前检查 UTF-8，非法输入返回 `invalid UTF-8`。构造字符串时运行时仍会独立验证 UTF-8。
+
+平台层在打开文件后注册关闭操作。正常返回、提前返回和运行时主动报错退出都会执行清理。打开失败返回 `cannot open file`。读写错误或关闭失败返回 `read failed` 或 `write failed`。若传输和关闭都出错，保留传输错误。写入有进展时继续写剩余内容，零进展时返回失败。关闭文件不会回滚已写入的内容。
+
+[文件专项测试](files_test.go) 注入短读写、读写失败、写入零进展、关闭失败及运行时中止。大文件用例在 1,048,579 字节输入上逐一模拟 16 个分配点失败，同时存活的受管分配峰值为 3 个。
+
+### JSON
+
+[std.json](std/json.qiu) 使用字符串表示 JSON 片段。数字保留原始写法，字符串值包含 JSON 引号。校验和查询直接扫描输入，无需构建整棵对象树。解码没有转义的字符串时共享原始存储。有转义时先计算解码长度，再分配输出缓冲区。
+
+- `jsonValid(text)` 检查完整输入，最多嵌套 128 层，拒绝孤立的 UTF-16 代理码。
+- `jsonGet(text, key)` 和 `jsonAt(text, index)` 返回 `Result<String>`，每次校验整份输入。重复键取最后一项。缺失、类型不符或非法输入返回失败，JSON 的 null 返回成功片段 `"null"`。片段会共享输入存储。
+- `jsonQuote(text)` 生成带引号的 JSON 字符串，`jsonDecodeString(fragment)` 将其还原为 `Result<String>`。
+- `jsonArray(values)` 接收 `List<String>`，`jsonObject(fields)` 接收 `Map<String, String>`。键用普通字符串，值须为有效 JSON 片段。两者均返回 `Result<String>`。
+
+```java
+import std.json;
+
+void main() {
+    Map<String, String> fields = {"name": jsonQuote("秋浪"), "age": "3"};
+    Result<String> doc = jsonObject(fields);
+    if (doc.ok) { println(doc.value); }
+}
+```
+
+### 数组
+
+[std.arrays](std/arrays.qiu) 提供定长整数数组的常用操作。
+
+```java
+import std.arrays;
+
+void main() {
+    int[] a = new int[5];
+    fill(a, 2);
+    a[1] = 7;
+    reverse(a);
+    println(indexOf(a, 7)); // 3
+    println(sum(a));        // 15
+}
+```
+
+`sum` 与 `indexOf` 只读，空数组分别返回 0 和 -1。查找返回第一个匹配位置，未找到返回 -1。求和会检查整数溢出。`fill` 和 `reverse` 原地修改数组，空数组上无操作。
+
+## 实现与边界
+
+编译器使用 Go 标准库。第一遍收集类型与函数签名，第二遍按函数检查并生成 C，最后通过管道调用系统编译器。无需下载第三方包。编译器自身使用 Go 的 GC。
+
+生成的程序没有语言级 GC。局部值和定长数组字面量使用自动存储期，字符串字面量使用静态数据。动态数组、共享对象、拼接产生的字符串和集合的底层存储使用堆。List 使用可扩容连续数组，Map 使用开放寻址哈希表。系统库仍可能为 I/O 等操作分配内存。大对象复制会增加开销，过深递归或过大局部数组可能耗尽栈。尚无自定义模块、并发和增量构建。当前适合验证语法与执行模型。
+
+## 验证与测速
+
+```sh
+go test -count=1 ./...
+go vet ./...
+QIU_SANITIZE=1 go test -count=1 ./...
+go test -bench=BenchmarkCompile -benchmem
+python3 bench.py
+/usr/bin/time -l ./points
+```
+
+[集合 IR 测试](ir_collections_test.go) 对含 `List<String>` 和 `Map<String,List<String>>` 字段的泛型类循环复制和修改 10,000 次。受管堆累计分配 30,003 次，同时存活峰值为 6 个，退出时为 0。两轮短用例覆盖两条返回路径，逐一模拟 9 个分配点失败。另有[新旧路径对照](ir_test.go)检查列表越界、缺失键的报错位置和退出时的清理。
+
+[类 IR 测试](ir_classes_test.go) 覆盖泛型嵌套、自赋值、字段借用、提前返回和 8 个分配失败点。循环 10,000 次，共分配 20,002 次，受管堆分配同时存活峰值为 4 个，结束时为 0。校验器还会拒绝通过只读参数写入字段、对同一根对象进行冲突借用，以及在临时对象释放后读取其字段。
+
+[字符串 IR 测试](ir_strings_test.go) 覆盖嵌套调用、参数重赋值、切片、短路求值和按字符串长度分配数组。让 12 次分配逐一失败并检查退出时存活分配为 0。另一个用例循环 10,000 次，共分配 20,000 次，同时存活峰值为 1 个。这里统计的是运行时管理的堆分配数量。
+
+[数组 IR 测试](ir_arrays_test.go) 让嵌套调用中的 8 次分配依次失败，检查越界、非法字节、负长度和超大长度下的清理。循环 10,000 次的用例检查累计分配 40,000 次、同时存活峰值 4 个、退出时为 0。[新旧路径对照](ir_test.go) 还检查了赋值左侧越界时不会执行右侧函数。
+
+[内存专项测试](memory_test.go) 在生成的 C 中启用分配计数，并可通过上面的 QIU_SANITIZE 命令开启 AddressSanitizer 和 UndefinedBehaviorSanitizer。压力用例循环 10,000 次，断言累计分配 35,000 次、增加共享引用 5,000 次、同时存活分配峰值 4 个、最终为 0。故障注入用例让第三次堆分配失败，验证数组和共享对象失败时均能清理先前资源。计数仅覆盖秋浪运行时的堆分配，测试通过并不构成内存安全证明。
+
+[集合专项测试](collection_test.go) 覆盖嵌套写时复制、提前返回、短路、非法访问及 UTF-8 边界。本机开启上述检测后得到以下结果。
+
+| 场景 | 结果 |
+| --- | --- |
+| 混合用例逐次模拟分配失败 | 20 个分配点逐一验证，退出时存活分配均为 0 |
+| List 和 Map 扩容至 10,000 项，删除并重新写入部分 Map 键 | 快照保持原值，退出时存活分配为 0 |
+| 嵌套类、集合快照及删除后提前返回 | 逐一模拟 18 个分配点失败，退出时存活分配均为 0 |
+| List 随机操作和快照 | 10,000 次操作与 Go 切片逐步比对通过 |
+| Map 哈希冲突 | 验证跨表尾探测、删除后更新、写时复制和原容量重建 |
+| Map 随机操作 | 20,000 次操作与 Go map 逐步比对通过 |
+| 50,000 轮覆盖写入 | 累计分配 210,002 次，同时存活峰值 10 个，退出时为 0 |
+
+[标准库专项测试](stdlib_test.go) 将 JSON 校验、UTC 日期和 UTF-8 边界样例与 Go 标准库比对。开启检测后，20,000 轮混合操作累计分配 159,000 次，同时存活峰值 5 个。文件测试循环 2,000 轮读取有效和无效文件，另一个跨模块用例逐一模拟 25 个分配点失败。所有用例退出时的受管分配和运行时打开的文件句柄计数均为 0。
+
+Go 基准只测进程内前端和 C 生成。Python 脚本测完整命令，每项预热 1 次后取 10 次中位数。一次本机记录（Apple M4、macOS、Apple Clang 21，使用 points.qiu）如下。
+
+| 项目 | 结果 |
+| --- | ---: |
+| check | 2.72 ms |
+| 默认构建，含链接 | 59.41 ms |
+| 发布构建，含链接 | 54.25 ms |
+| 发布文件 | 33,560 字节 |
+
+该程序很小，优化器可能在编译期完成大部分计算。上述数据受进程启动、缓存和系统负载影响，不能推断大型工程的编译速度或与 Go 的性能差距。

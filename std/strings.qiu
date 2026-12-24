@@ -1,0 +1,121 @@
+bool _space(int c) {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+String trim(String s) {
+    int left = 0;
+    int right = s.byteLength;
+    while (left < right && _space(s.byteAt(left))) { left = left + 1; }
+    while (right > left && _space(s.byteAt(right - 1))) { right = right - 1; }
+    return s.byteSlice(left, right);
+}
+
+String _changeCase(String s, int first, int delta) {
+    byte[] out = new byte[s.byteLength];
+    int i = 0;
+    while (i < out.length) {
+        int c = s.byteAt(i);
+        if (c >= first && c < first + 26) { c = c + delta; }
+        out[i] = c;
+        i = i + 1;
+    }
+    return String(out);
+}
+
+String toLower(String s) { return _changeCase(s, 65, 32); }
+String toUpper(String s) { return _changeCase(s, 97, -32); }
+
+bool _matches(String s, int offset, String part) {
+    if (offset < 0 || part.byteLength > s.byteLength - offset) { return false; }
+    int i = 0;
+    while (i < part.byteLength) {
+        if (s.byteAt(offset + i) != part.byteAt(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool startsWith(String s, String prefix) { return _matches(s, 0, prefix); }
+
+bool endsWith(String s, String suffix) {
+    return _matches(s, s.byteLength - suffix.byteLength, suffix);
+}
+
+List<String> split(String s, String separator) {
+    List<String> parts = [];
+    int start = 0;
+    int i = 0;
+    while (i < s.byteLength) {
+        if (separator.isEmpty()) {
+            i = i + 1;
+            while (i < s.byteLength && s.byteAt(i) >= 128 && s.byteAt(i) < 192) {
+                i = i + 1;
+            }
+            parts.add(s.byteSlice(start, i));
+            start = i;
+        } else {
+            if (_matches(s, i, separator)) {
+                parts.add(s.byteSlice(start, i));
+                i = i + separator.byteLength;
+                start = i;
+            } else { i = i + 1; }
+        }
+    }
+    if (!separator.isEmpty()) { parts.add(s.byteSlice(start, s.byteLength)); }
+    return parts;
+}
+
+int _copy(mut byte[] out, int offset, String part) {
+    int i = 0;
+    while (i < part.byteLength) {
+        out[offset + i] = part.byteAt(i);
+        i = i + 1;
+    }
+    return offset + i;
+}
+
+String join(List<String> parts, String separator) {
+    if (parts.isEmpty()) { return ""; }
+    if (parts.length == 1) { return parts[0]; }
+    int size = (parts.length - 1) * separator.byteLength;
+    int i = 0;
+    while (i < parts.length) {
+        size = size + parts[i].byteLength;
+        i = i + 1;
+    }
+    byte[] out = new byte[size];
+    i = 0;
+    int offset = 0;
+    while (i < parts.length) {
+        if (i > 0) { offset = _copy(out, offset, separator); }
+        offset = _copy(out, offset, parts[i]);
+        i = i + 1;
+    }
+    return String(out);
+}
+
+Result<int> parseInt(String s) {
+    bool negative = !s.isEmpty() && s.byteAt(0) == 45;
+    int i = 0;
+    if (negative || (!s.isEmpty() && s.byteAt(0) == 43)) { i = 1; }
+    if (i == s.byteLength) { return failure(0, "invalid integer"); }
+    int last = 7;
+    if (negative) { last = 8; }
+    int value = 0;
+    while (i < s.byteLength) {
+        int digit = s.byteAt(i) - 48;
+        if (digit < 0 || digit > 9) { return failure(0, "invalid integer"); }
+        if (value < -922337203685477580 || (value == -922337203685477580 && digit > last)) {
+            return failure(0, "integer overflow");
+        }
+        value = value * 10 - digit;
+        i = i + 1;
+    }
+    if (negative) { return success(value); }
+    return success(-value);
+}
+
+String replace(String s, String before, String after) {
+    if (before.isEmpty()) { return s; }
+    return join(split(s, before), after);
+}

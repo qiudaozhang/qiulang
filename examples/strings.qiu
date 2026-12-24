@@ -1,0 +1,17 @@
+T choose<T>(bool first, T a, T b) {
+    if (first) { return a; }
+    return b;
+}
+
+String autumn() {
+    byte[] bytes = new byte[3];
+    bytes[0] = 231;
+    bytes[1] = 167;
+    bytes[2] = 139;
+    return String(bytes);
+}
+
+void main() {
+    String name = choose(true, autumn(), "Qiu") + "浪";
+    println(name + " " + choose<int>(name.length == 2, 1, 0));
+}
