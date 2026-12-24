@@ -40,12 +40,18 @@ func usesCollections(ts []token) bool {
 
 // Only declarations in embedded modules may refer to native implementations.
 func (p *parser) imports() {
+	p.ensureMainModule()
 	seen, loaded := map[string]bool{}, map[string]bool{}
-	p.nativeModules = map[string]string{}
 	var modules []token
-	load := func(n token, name string) {
+	type pendingModule struct {
+		info   *moduleInfo
+		tokens []token
+	}
+	var pending []pendingModule
+	var load func(token, string) *moduleInfo
+	load = func(n token, name string) *moduleInfo {
 		if loaded[name] {
-			return
+			return p.modules.Module("std." + name)
 		}
 		loaded[name] = true
 		path := "std/" + name + ".qiu"
@@ -53,11 +59,31 @@ func (p *parser) imports() {
 		if err != nil {
 			n.fail("未知标准库 std.%s", name)
 		}
-		modules = append(modules, embeddedTokens(path, name, string(src))...)
-		if h, err := standard.ReadFile("std/" + name + ".h"); err == nil {
-			p.nativeOrder = append(p.nativeOrder, name)
-			p.nativeModules[name] = string(h) + "\n"
+		for _, dep := range standardSourceDeps[name] {
+			load(n, dep)
+			p.modules.addDependency("std."+name, "std."+dep, moduleStdSource)
 		}
+		toks := embeddedTokens(path, name, string(src))
+		m := &moduleInfo{
+			ID:            "std." + name,
+			Kind:          moduleStandard,
+			Path:          path,
+			Source:        string(src),
+			PrivatePrefix: "@" + name,
+		}
+		if h, err := standard.ReadFile("std/" + name + ".h"); err == nil {
+			m.HeaderPath = "std/" + name + ".h"
+			m.Header = string(h)
+		}
+		p.modules.add(m)
+		if m.HeaderPath != "" {
+			for _, dep := range standardNativeDeps[name] {
+				p.modules.addDependency(m.ID, "std."+dep, moduleNative)
+			}
+		}
+		pending = append(pending, pendingModule{info: m, tokens: toks})
+		modules = append(modules, toks...)
+		return m
 	}
 	for p.eat("import") {
 		p.need("std")
@@ -68,22 +94,58 @@ func (p *parser) imports() {
 			n.fail("重复导入 std.%s", n.text)
 		}
 		seen[n.text] = true
-		switch n.text {
-		case "strings", "files", "json", "time", "math":
-			load(n, "errors")
-		}
-		load(n, n.text)
+		m := load(n, n.text)
+		p.modules.addDependency("main", m.ID, moduleImport)
 	}
-	// Storage methods are unspellable outside the embedded runtime module.
-	if usesCollections(p.ts) || usesCollections(modules) {
-		modules = append(modules, collectionTokens()...)
+	// Keep the original user tokens first, then embedded modules in load order.
+	if len(pending) == 0 && !p.mainUsesCollections() {
+		return
 	}
-	p.libraryStart = len(p.ts) - 1
+	mainEnd := len(p.ts) - 1
+	eof := p.ts[mainEnd]
 	if len(modules) > 0 {
-		eof := p.ts[p.libraryStart]
-		p.ts = append(p.ts[:p.libraryStart], modules...)
+		p.ts = append(p.ts[:mainEnd], modules...)
 		p.ts = append(p.ts, eof)
+		start := mainEnd
+		for _, pm := range pending {
+			pm.info.TokenStart = start
+			pm.info.TokenEnd = start + len(pm.tokens)
+			start = pm.info.TokenEnd
+		}
 	}
+	var collectors []string
+	for _, m := range p.modules.OrderedModules() {
+		if usesCollections(p.ts[m.TokenStart:m.TokenEnd]) {
+			collectors = append(collectors, m.ID)
+		}
+	}
+	if len(collectors) == 0 {
+		return
+	}
+	for _, id := range collectors {
+		p.modules.addDependency(id, "runtime.collections", moduleCollections)
+	}
+	rtTokens := collectionTokens()
+	rt := &moduleInfo{
+		ID:            "runtime.collections",
+		Kind:          moduleRuntime,
+		Path:          "runtime/collections.qiu",
+		Source:        collectionSource,
+		PrivatePrefix: "@runtime",
+	}
+	p.modules.add(rt)
+	rtStart := len(p.ts) - 1
+	rt.TokenStart = rtStart
+	rt.TokenEnd = rtStart + len(rtTokens)
+	eof = p.ts[rtStart]
+	p.ts = append(p.ts[:rtStart], rtTokens...)
+	p.ts = append(p.ts, eof)
+}
+
+// mainUsesCollections checks the user tokens before any embedded module loads.
+func (p *parser) mainUsesCollections() bool {
+	m := p.modules.Module("main")
+	return m != nil && usesCollections(p.ts[m.TokenStart:m.TokenEnd])
 }
 
 // nativeCallbacks records synchronous C-to-Qiu calls that are invisible in IR.
@@ -91,52 +153,57 @@ var nativeCallbacks = map[string][]string{
 	"@files_withFile": {"@files_transfer"},
 }
 
-// Native C modules that must be emitted when a reachable native function from
-// another module needs that module's declarations or macros.
-var nativeModuleDeps = map[string][]string{
-	"time": {"errors"},
-}
-
 func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
 	needed := map[string]bool{}
 	if reachable == nil {
-		for _, name := range p.nativeOrder {
-			needed[name] = true
+		for _, m := range p.modules.OrderedModules() {
+			if m.HeaderPath != "" {
+				needed[m.ID] = true
+			}
 		}
 	} else {
 		for _, d := range p.declared {
 			if d.start != nativeBody || !reachable[d.name.text] {
 				continue
 			}
-			module := nativeModule(d)
-			if _, ok := p.nativeModules[module]; !ok {
-				return "", fmt.Errorf("可达性错误：原生函数 %s 缺少模块 %s 的实现", d.name.text, module)
+			m := p.modules.ModuleOf(d)
+			if m == nil || m.HeaderPath == "" {
+				id := "?"
+				if m != nil {
+					id = m.ID
+				}
+				return "", fmt.Errorf("可达性错误：原生函数 %s 缺少模块 %s 的实现", d.name.text, id)
 			}
-			needed[module] = true
+			needed[m.ID] = true
 		}
 		var work []string
-		for _, name := range p.nativeOrder {
-			if needed[name] {
-				work = append(work, name)
+		for _, m := range p.modules.OrderedModules() {
+			if needed[m.ID] {
+				work = append(work, m.ID)
 			}
 		}
 		for i := 0; i < len(work); i++ {
-			for _, dep := range nativeModuleDeps[work[i]] {
-				if needed[dep] {
+			for _, dep := range p.modules.DirectDependencies(work[i]) {
+				if dep.Kind != moduleNative {
 					continue
 				}
-				if _, ok := p.nativeModules[dep]; !ok {
-					return "", fmt.Errorf("可达性错误：原生模块 %s 缺少依赖模块 %s 的实现", work[i], dep)
+				if needed[dep.To] {
+					continue
 				}
-				needed[dep] = true
-				work = append(work, dep)
+				target := p.modules.Module(dep.To)
+				if target == nil || target.HeaderPath == "" {
+					return "", fmt.Errorf("可达性错误：原生模块 %s 缺少依赖模块 %s 的实现", work[i], dep.To)
+				}
+				needed[dep.To] = true
+				work = append(work, dep.To)
 			}
 		}
 	}
 	var out strings.Builder
-	for _, name := range p.nativeOrder {
-		if needed[name] {
-			out.WriteString(p.nativeModules[name])
+	for _, m := range p.modules.OrderedModules() {
+		if needed[m.ID] {
+			out.WriteString(m.Header)
+			out.WriteString("\n")
 		}
 	}
 	if out.Len() == 0 {
@@ -146,13 +213,4 @@ func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
 		"@Text", ctype("Result<String>"),
 		"@Number", ctype("Result<int>"),
 	).Replace(out.String()), nil
-}
-
-// Embedded native declarations and implementations live in std/<module>.qiu.
-func nativeModule(d *decl) string {
-	name := d.name.pos.Filename
-	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
-		name = name[i+1:]
-	}
-	return strings.TrimSuffix(name, ".qiu")
 }

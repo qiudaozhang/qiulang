@@ -175,7 +175,9 @@ func (p *parser) valid(t token) {
 		p.header.WriteString(strings.NewReplacer("@K", key, "@V", ctype(args[len(args)-1]), "@C", c).Replace(body))
 		p.managed[name] = true
 	} else {
-		d := p.classes[base].concrete(args)
+		template := p.classes[base]
+		d := template.concrete(args)
+		p.modules.inherit(d, template)
 		for _, b := range d.fields {
 			p.valid(b.typ)
 			if p.managed[b.typ.text] {
@@ -269,6 +271,7 @@ func (p *parser) specialize(t token, d *decl, env map[string]string) *decl {
 		return prev
 	}
 	inst := d.concrete(args)
+	p.modules.inherit(inst, d)
 	p.instances[name] = inst
 	p.funcs[name] = inst // Resolve concrete IR calls by their full names.
 	p.declare(inst)

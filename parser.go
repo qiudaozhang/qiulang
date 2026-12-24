@@ -69,9 +69,7 @@ type decl struct {
 }
 type parser struct {
 	ir                         *functionIR
-	libraryStart               int
-	nativeOrder                []string
-	nativeModules              map[string]string
+	modules                    *moduleSet
 	declared                   []*decl
 	irs                        map[string]*functionIR
 	irList                     []*functionIR
@@ -132,7 +130,12 @@ func (p *parser) emit(f string, a ...any) {
 }
 func primitive(s string) bool { return s == "int" || s == "bool" || s == "String" }
 func (p *parser) collect() {
+	p.ensureMainModule()
 	for p.peek().kind != scanner.EOF {
+		owner := p.modules.moduleAt(p.i)
+		if owner == nil {
+			p.peek().fail("内部错误：声明不属于任何模块")
+		}
 		d := new(decl)
 		class := p.eat("class")
 		if !class {
@@ -182,6 +185,7 @@ func (p *parser) collect() {
 				d.name.fail("class 至少需要一个字段")
 			}
 			p.classes[n] = d
+			p.modules.recordDecl(d, owner)
 		} else {
 			p.need("(")
 			if !p.eat(")") {
@@ -193,9 +197,10 @@ func (p *parser) collect() {
 					p.need(",")
 				}
 			}
-			if p.i >= p.libraryStart && p.eat(";") {
+			if owner.Kind == moduleStandard && p.eat(";") {
 				d.start = nativeBody
 				p.funcs[n] = d
+				p.modules.recordDecl(d, owner)
 				p.order = append(p.order, d)
 				continue
 			}
@@ -210,6 +215,7 @@ func (p *parser) collect() {
 				}
 			}
 			p.funcs[n] = d
+			p.modules.recordDecl(d, owner)
 		}
 		p.order = append(p.order, d)
 	}
@@ -244,7 +250,12 @@ const (
 )
 
 func compile(path, src string) (string, error) { return translate(path, src, outputC) }
-func translate(path, src string, mode outputMode) (out string, err error) {
+func translate(path, src string, mode outputMode) (string, error) {
+	out, _, err := translateWithModules(path, src, mode)
+	return out, err
+}
+
+func translateWithModules(path, src string, mode outputMode) (out string, modules *moduleSet, err error) {
 	defer func() {
 		if x := recover(); x != nil {
 			if e, ok := x.(diagnostic); ok {
@@ -255,6 +266,8 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 		}
 	}()
 	p := &parser{ts: lex(path, src), classes: map[string]*decl{}, funcs: map[string]*decl{}}
+	p.startModules(path, src)
+	modules = p.modules
 	p.imports()
 	p.collect()
 	main := p.funcs["main"]
@@ -294,7 +307,7 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 			p.function(d)
 			p.ir = nil
 			if e := f.verify(p.funcs); e != nil {
-				return "", e
+				return "", modules, e
 			}
 			p.irs[d.name.text] = f
 			p.irList = append(p.irList, f)
@@ -312,7 +325,7 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 		for _, f := range p.irList {
 			f.dump(&dump)
 		}
-		return dump.String(), nil
+		return dump.String(), modules, nil
 	}
 	if mode == legacyC {
 		// The old generator keeps every declared function for differential tests.
@@ -322,13 +335,13 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 		p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
 		native, err := p.nativeCode(nil)
 		if err != nil {
-			return "", err
+			return "", modules, err
 		}
-		return runtimeC + stringsC + p.header.String() + native + p.String(), nil
+		return runtimeC + stringsC + p.header.String() + native + p.String(), modules, nil
 	}
 	reachable, err := reachableIR("main", p.funcs, p.irs, nativeCallbacks)
 	if err != nil {
-		return "", err
+		return "", modules, err
 	}
 	for _, d := range p.declared {
 		if d.start != nativeBody && reachable[d.name.text] {
@@ -337,7 +350,7 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 	}
 	native, err := p.nativeCode(reachable)
 	if err != nil {
-		return "", err
+		return "", modules, err
 	}
 	for _, f := range p.irList {
 		if reachable[f.decl.name.text] {
@@ -345,5 +358,5 @@ func translate(path, src string, mode outputMode) (out string, err error) {
 		}
 	}
 	p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
-	return runtimeC + stringsC + p.header.String() + native + p.String(), nil
+	return runtimeC + stringsC + p.header.String() + native + p.String(), modules, nil
 }
