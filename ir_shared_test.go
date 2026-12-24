@@ -16,6 +16,23 @@ func TestIRSharedExample(t *testing.T) {
 	runCollection(t, collectionBinary(t, string(src)), "3\n4\n", "", -1)
 }
 
+func TestIRSharedNameReuse(t *testing.T) {
+	src := `class P { int x; }
+ void main() {
+   if (true) {
+     shared P p = P(1);
+     shared P q = p;
+     println(q.x);
+   }
+   int p = 2;
+   P q = P(3);
+   println(p);
+   println(q.x);
+ }`
+	requireFullIR(t, src, "shared.new", "shared.alias")
+	runCollection(t, collectionBinary(t, src), "1\n2\n3\n", "", -1)
+}
+
 func TestIRSharedCleanup(t *testing.T) {
 	src := `class P {int x;}
  void roundtrip(int i){shared P x=P(i);int[] a=new int[32];

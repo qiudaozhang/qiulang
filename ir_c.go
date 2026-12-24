@@ -35,6 +35,11 @@ func (f *functionIR) emitC(p *parser) {
 				a[i] = place
 			}
 		}
+		// A new binding can reuse a slot name from a closed scope.
+		if x.dst != "" {
+			delete(places, x.dst)
+			delete(boxes, x.dst)
+		}
 		var expr string
 		switch x.op {
 		case "collection.empty":
