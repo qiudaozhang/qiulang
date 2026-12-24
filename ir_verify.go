@@ -18,6 +18,7 @@ type slot struct {
 	root       string // storage shared by every projection of a class value
 	writable   bool
 	owned      bool
+	shared     bool   // borrowed item of a shared box
 	array      string // provenance of a checked index
 	generation int
 	depth      int // an index checked outside a loop cannot be reused in its body
@@ -40,9 +41,9 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 	// A run of drops must immediately precede a scope exit or a return.
 	// Returns unwind all scopes on that path, leaving the sibling branch intact.
 	drops, temps := 0, 0
-	// A retained local or return value must be secured before any fallible
-	// instruction. A taken byte buffer cannot be touched again on this path.
-	var local, ret, taken string
+	// A retained local, shared box or return value must be secured before any
+	// fallible instruction. A taken byte buffer cannot be touched again here.
+	var local, sharedLocal, ret, taken string
 	for _, x := range f.code {
 		scope := &stack[len(stack)-1]
 		bad := func() error { return fmt.Errorf("%s: invalid IR %s in %s", x.pos, x.op, d.name.text) }
@@ -71,13 +72,14 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 		}
 		if len(params) > 0 && x.op != "string.param.retain" ||
 			local != "" && x.op != "temp.drop" && x.op != "string.guard" && x.op != "class.guard" ||
+			sharedLocal != "" && x.op != "temp.drop" && x.op != "shared.guard" ||
 			taken != "" && x.op != "string.return.retain" ||
 			ret != "" && x.op != "temp.drop" && x.op != "guard.drop" && x.op != "return" {
 			return bad()
 		}
 		if temps != 0 {
 			switch x.op {
-			case "guard.drop", "return", "array.alloc.guarded", "string.guard", "class.guard", "loop", "while":
+			case "guard.drop", "return", "array.alloc.guarded", "string.guard", "class.guard", "shared.guard", "loop", "while":
 				return bad()
 			}
 		}
@@ -132,6 +134,25 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 			if !f.aggregate(first.typ) || !first.writable || !match(first.typ, first.typ) {
 				return bad()
 			}
+		case "shared.new":
+			// A fresh box copies a class value; only direct shared bindings alias.
+			if f.classes[x.typ] == nil || !match(x.typ) || first.shared {
+				return bad()
+			}
+			sharedLocal = x.dst
+			out = x.typ
+		case "shared.alias":
+			if f.classes[x.typ] == nil || !match(x.typ) || !first.shared {
+				return bad()
+			}
+			sharedLocal = x.dst
+			out = x.typ
+		case "shared.guard":
+			if len(a) != 1 || first.typ == "" || !first.shared || f.classes[first.typ] == nil || sharedLocal == "" || a[0] != sharedLocal || scope.kind == "loop" {
+				return bad()
+			}
+			sharedLocal = ""
+			scope.guards++
 		case "string.literal":
 			if len(a) != 1 {
 				return bad()
@@ -453,7 +474,7 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 				scope.temps = append(scope.temps, x.dst)
 				temps++
 			}
-			result := slot{typ: out, writable: x.op == "collection.empty" || x.op == "class.local" || x.op == "string.local.retain" || x.op == "local" || arrayType(out), owned: x.op == "array.alloc.guarded"}
+			result := slot{typ: out, writable: x.op == "collection.empty" || x.op == "class.local" || x.op == "string.local.retain" || x.op == "local" || arrayType(out), owned: x.op == "array.alloc.guarded", shared: x.op == "shared.new" || x.op == "shared.alias"}
 			if x.op == "class.field" {
 				result.root = first.root
 				if result.root == "" {
@@ -470,7 +491,7 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 			scope.names = append(scope.names, x.dst)
 		}
 	}
-	if len(params) != 0 || local != "" || ret != "" || taken != "" || temps != 0 || len(stack) != 1 || !stack[0].returned && drops != stack[0].guards || d.ret.text != "void" && !stack[0].returned {
+	if len(params) != 0 || local != "" || sharedLocal != "" || ret != "" || taken != "" || temps != 0 || len(stack) != 1 || !stack[0].returned && drops != stack[0].guards || d.ret.text != "void" && !stack[0].returned {
 		return fmt.Errorf("%s: invalid IR control flow", d.name.pos)
 	}
 	return nil

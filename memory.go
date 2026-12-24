@@ -54,6 +54,20 @@ func (p *parser) sharedLocal() {
 	src := p.expr(1)
 	src.check(n, typ.text)
 	p.need(";")
+	if p.ir != nil {
+		dst := value{typ: typ.text, code: "v_" + n.text, root: n.text, readonly: true, shared: true}
+		op := "shared.new"
+		if src.shared {
+			op = "shared.alias"
+		}
+		p.record(n, op, dst.code, typ.text, src.code)
+		// The box owns its item before source temporaries are released.
+		p.flush(0)
+		p.record(n, "shared.guard", "", "", dst.code)
+		p.drops[len(p.drops)-1]++
+		p.scopes[len(p.scopes)-1][n.text] = dst
+		return
+	}
 	box := "rc_" + n.text
 	c := ctype(typ.text)
 	if src.shared {

@@ -18,6 +18,7 @@ go build -o ql .
 ./ql emit-ir examples/arrays.qiu
 ./ql emit-ir examples/strings.qiu
 ./ql emit-ir examples/classes.qiu
+./ql emit-ir examples/memory.qiu
 ./ql build examples/points.qiu --release -o points
 ./points
 ```
@@ -35,6 +36,8 @@ go build -o ql .
 用 `./ql emit-ir examples/classes.qiu` 查看[嵌套泛型类示例](examples/classes.qiu)。`class.local` 复制 `Entry`，`class.field` 标出字段所属的对象。函数 `rename` 通过 `mut` 修改副本中的 `Box<String>`，原对象保持不变。含字符串的类在复制时保留字段引用，在作用域结束时递归释放。直接返回类值时，`class.return` 在清理局部变量前保存结果。
 
 用 `./ql emit-ir examples/collections.qiu` 查看[集合示例](examples/collections.qiu)。`collection.empty` 创建空集合，`call @runtime_add<String>` 调用按元素类型生成的追加函数。写入前由秋浪运行时通过 `collection.unique` 检查存储是否独占，需要扩容或复制时用 `collection.allocate` 分配新存储。集合与类共用 `class.local`、`class.guard` 和 `class.return` 等指令管理生命周期。
+
+用 `./ql emit-ir examples/memory.qiu` 查看[共享对象示例](examples/memory.qiu)。`shared.new` 把类值复制到带引用计数的共享盒，`shared.alias` 复用已有共享盒并增加引用，随后由 `shared.guard` 在当前作用域登记清理。来源表达式的临时值在登记前释放；共享绑定及其字段保持只读，可复制为普通值后修改。
 
 当前按函数迁移。标记为 `func` 的函数通过 IR 校验后交给 C 后端，`legacy` 表示沿用原有生成器，`native` 表示标准库的原生声明。`emit-ir` 只输出检查结果，不启动系统编译器。普通的 `run` 和 `build` 自动选择路径，无需修改源码。
 
@@ -275,6 +278,8 @@ python3 bench.py
 [字符串 IR 测试](ir_strings_test.go) 覆盖嵌套调用、参数重赋值、切片、短路求值和按字符串长度分配数组。让 12 次分配逐一失败并检查退出时存活分配为 0。另一个用例循环 10,000 次，共分配 20,000 次，同时存活峰值为 1 个。这里统计的是运行时管理的堆分配数量。
 
 [数组 IR 测试](ir_arrays_test.go) 让嵌套调用中的 8 次分配依次失败，检查越界、非法字节、负长度和超大长度下的清理。循环 10,000 次的用例检查累计分配 40,000 次、同时存活峰值 4 个、退出时为 0。[新旧路径对照](ir_test.go) 还检查了赋值左侧越界时不会执行右侧函数。
+
+[共享对象 IR 测试](ir_shared_test.go) 检查 `shared.new`、`shared.alias` 和 `shared.guard` 的只读访问、引用计数与失败清理。含嵌套共享的循环 10,000 轮，累计分配 35,000 次、增加共享引用 5,000 次、同时存活峰值 4 个、退出时为 0。短用例逐一模拟 5 个分配点失败，含字符串字段的返回用例模拟 3 个分配点，退出时存活分配均为 0。校验器还会拒绝写入共享字段、把普通值当作共享别名、未登记清理或遗漏释放。
 
 [内存专项测试](memory_test.go) 在生成的 C 中启用分配计数，并可通过上面的 QIU_SANITIZE 命令开启 AddressSanitizer 和 UndefinedBehaviorSanitizer。压力用例循环 10,000 次，断言累计分配 35,000 次、增加共享引用 5,000 次、同时存活分配峰值 4 个、最终为 0。故障注入用例让第三次堆分配失败，验证数组和共享对象失败时均能清理先前资源。计数仅覆盖秋浪运行时的堆分配，测试通过并不构成内存安全证明。
 

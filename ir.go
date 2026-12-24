@@ -53,8 +53,6 @@ func (p *parser) irBody(d *decl) bool {
 			if depth == 0 {
 				return true
 			}
-		case "shared":
-			return false
 		}
 		if f := p.funcs[t.text]; f != nil && f.start == nativeBody {
 			return false

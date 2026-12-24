@@ -59,7 +59,7 @@ func TestIRDifferential(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dump, e := translate("ir.qiu", tc.src, outputIR)
-			if e != nil || !strings.Contains(dump, "func ") || strings.Contains(dump, "legacy ") != (tc.name == "mixed" || tc.name == "reverse") {
+			if e != nil || !strings.Contains(dump, "func ") || strings.Contains(dump, "legacy ") {
 				t.Fatalf("%v %s", e, dump)
 			}
 			var reference string

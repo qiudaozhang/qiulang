@@ -11,6 +11,7 @@ func (f *functionIR) emitC(p *parser) {
 	p.emit("%s {", f.decl.signature())
 	types := map[string]string{}
 	places := map[string]string{}
+	boxes := map[string]string{} // shared slot -> owning box variable
 	for _, b := range f.decl.fields {
 		name := "v_" + b.name.text
 		types[name] = b.typ.text
@@ -58,6 +59,30 @@ func (f *functionIR) emitC(p *parser) {
 			} else {
 				p.emit("%s = %s;", a[0], a[1])
 			}
+		case "shared.new":
+			c, box := ctype(x.typ), "rc_"+x.dst
+			p.emit("box_%s *%s = allocate(1,sizeof(box_%s),%d);", c, box, c, x.pos.Line)
+			p.emit("%s->refs=1; %s->item=%s;", box, box, p.keep(x.typ, a[0]))
+			boxes[x.dst], types[x.dst], places[x.dst] = box, x.typ, box+"->item"
+			continue
+		case "shared.alias":
+			c, box, src := ctype(x.typ), "rc_"+x.dst, boxes[x.args[0]]
+			if src == "" {
+				panic("unknown shared source " + x.args[0])
+			}
+			p.emit("box_%s *%s = %s;", c, box, src)
+			p.emit("retain(&%s->refs,%d);", box, x.pos.Line)
+			boxes[x.dst], types[x.dst], places[x.dst] = box, x.typ, box+"->item"
+			continue
+		case "shared.guard":
+			slot := x.args[0]
+			box := boxes[slot]
+			if box == "" {
+				panic("unknown shared guard " + slot)
+			}
+			p.emit("rt_guard g_%s; push_guard(&g_%s,%s,&%s->refs);", slot, slot, box, box)
+			p.emit("g_%s.drop=release_%s;", slot, ctype(types[slot]))
+			continue
 		case "array.alloc.guarded":
 			// Register the binding before any subsequent operation can fail.
 			if x.typ == "byte[]" {
