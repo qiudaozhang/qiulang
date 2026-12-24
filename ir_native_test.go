@@ -300,6 +300,10 @@ func TestIRNativeVerifier(t *testing.T) {
 			start: nativeBody, name: typ("badNative"), ret: typ("void"),
 			fields: []binding{mutField("n", "int")},
 		},
+		"goodNative": {
+			start: nativeBody, name: typ("goodNative"), ret: typ("void"),
+			fields: []binding{field("n", "int")},
+		},
 		"plain": {
 			start: 1, name: typ("plain"), ret: typ("int"), fields: []binding{field("n", "int")},
 		},
@@ -363,14 +367,29 @@ func TestIRNativeVerifier(t *testing.T) {
 		{d, []instruction{call("now", "t", "Result<int>", "one")}},
 		{d, []instruction{one, call("now", "t", "int")}},
 		{d, []instruction{one, call("nope", "t", "int", "one")}},
-		{d, []instruction{call("badNative", "", "void", "one")}},
 	} {
 		if err := (&functionIR{decl: tc.decl, classes: classes, managed: managed, code: tc.code}).verify(funcs); err == nil {
 			t.Fatalf("accepted invalid native call IR %d", i)
 		}
 	}
-	native := funcs["now"]
-	if err := (&functionIR{decl: native, classes: classes, managed: managed}).verify(funcs); err == nil {
+	localInt := op("local", "v_i", "int", "one")
+	badCall := call("badNative", "", "void", "v_i")
+	if err := (&functionIR{decl: d, classes: classes, managed: managed,
+		code: []instruction{one, localInt, badCall, ret}}).verify(funcs); err == nil {
+		t.Fatal("accepted native declaration with mut primitive parameter")
+	}
+	goodCall := call("goodNative", "", "void", "v_i")
+	if err := (&functionIR{decl: d, classes: classes, managed: managed,
+		code: []instruction{one, localInt, goodCall, ret}}).verify(funcs); err != nil {
+		t.Fatalf("rejected valid native call with writable int argument: %v", err)
+	}
+	nativeVoid := &decl{start: nativeBody, name: typ("nativeVoid"), ret: typ("void")}
+	irVoid := &decl{start: 1, name: typ("irVoid"), ret: typ("void")}
+	validBody := []instruction{ret}
+	if err := (&functionIR{decl: nativeVoid, classes: classes, managed: managed, code: validBody}).verify(funcs); err == nil {
 		t.Fatal("native declaration verified as an IR function body")
+	}
+	if err := (&functionIR{decl: irVoid, classes: classes, managed: managed, code: validBody}).verify(funcs); err != nil {
+		t.Fatalf("rejected valid void IR function body: %v", err)
 	}
 }
