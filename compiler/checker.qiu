@@ -1,0 +1,2873 @@
+// Qiu implementation of the compiler type and borrow checker. It consumes the
+// flat AST from compiler/parser.qiu and mirrors the Go frontend: type pattern
+// validation, concrete class/function specialization, collection runtime
+// specialization, statement/expression typing, entry checks, return paths,
+// one-time shared bindings, and call-scoped borrow loans.
+//
+// The checker receives already parsed modules. Module private names are
+// qualified with ModuleInput.prefix exactly as the Go frontend qualifies its
+// token stream, so internal type and declaration keys are identical. Public
+// diagnostics strip the reporting module's private prefix like Go's attach.
+//
+// CheckedProgram stores display names and, per module and AST node, the
+// expression type, resolved target, borrow root, and flags: 1 readonly,
+// 2 shared, 4 resizable local byte array. Generic templates are checked on
+// concrete instantiation. When a module with kind "runtime" is present,
+// collection operations specialize and validate its generic functions.
+
+import local.ast;
+import local.lexer;
+import local.parser;
+
+class ModuleInput {
+    String id;
+    String kind;
+    String file;
+    String prefix;
+    Program program;
+    int eofLine;
+    int eofColumn;
+    int eofOffset;
+}
+
+class ModuleResult {
+    String id;
+    String file;
+    Program program;
+    List<String> types;
+    List<String> targets;
+    List<String> roots;
+    List<int> flags;
+}
+
+class CheckedProgram {
+    List<ModuleResult> modules;
+    List<String> checkedFunctions;
+    List<String> definedOrder;
+    List<String> managedOrder;
+    List<String> nativeFunctions;
+}
+
+class CheckResult {
+    bool ok;
+    String file;
+    int line;
+    int column;
+    int offset;
+    String message;
+    bool hasRelated;
+    String relatedFile;
+    int relatedLine;
+    int relatedColumn;
+    int relatedOffset;
+    String relatedMessage;
+    CheckedProgram program;
+}
+
+class _TypeParts {
+    String base;
+    List<String> args;
+}
+
+class _ClassDef {
+    String key;
+    String name;
+    String prefix;
+    int module;
+    int node;
+    List<String> params;
+    List<String> fieldNames;
+    List<String> rawFieldTypes;
+    List<String> fieldTypes;
+    List<int> fieldNodes;
+    bool fieldsResolved;
+    bool templateDef;
+}
+
+class _FuncDef {
+    String key;
+    String name;
+    String prefix;
+    int module;
+    int node;
+    bool native;
+    bool genericTemplate;
+    List<String> typeParams;
+    List<String> paramNames;
+    List<String> rawParams;
+    List<int> paramNodes;
+    List<int> paramMut;
+    int retNode;
+    String rawRet;
+    List<String> concreteParams;
+    String concreteRet;
+    bool signatureResolved;
+    int bodyNode;
+    String templateKey;
+    List<String> envNames;
+    List<String> envValues;
+}
+
+class _DeclRef {
+    String kind;
+    int index;
+}
+
+class _Value {
+    String typ;
+    String root;
+    bool readonly;
+    bool isShared;
+    bool localBytes;
+}
+
+class _Local {
+    String name;
+    String typ;
+    String root;
+    bool readonly;
+    bool isShared;
+    bool localBytes;
+}
+
+class _Loan {
+    String root;
+    bool isMut;
+    int module;
+    int node;
+}
+
+class _LValue {
+    String typ;
+    String root;
+    String kind;
+    String containerType;
+    String keyType;
+    String itemType;
+    int indexNode;
+    bool localBytes;
+}
+
+class _InvokeResult {
+    String typ;
+    String target;
+}
+
+class _Diag {
+    bool failed;
+    int module;
+    String file;
+    int line;
+    int column;
+    int offset;
+    String message;
+    bool hasRelated;
+    int relModule;
+    String relFile;
+    int relLine;
+    int relColumn;
+    int relOffset;
+    String relMessage;
+}
+
+class _Checker {
+    List<ModuleInput> modules;
+    List<_ClassDef> classes;
+    List<_FuncDef> funcs;
+    List<_DeclRef> order;
+    List<int> queue;
+    List<String> checked;
+    List<String> definedOrder;
+    List<String> managedOrder;
+    Map<String, int> classTemplates;
+    Map<String, int> classMap;
+    Map<String, int> funcTemplates;
+    Map<String, int> instances;
+    Map<String, int> defined;
+    Map<String, int> defining;
+    Map<String, int> managed;
+    List<String> nativeFunctions;
+    List<ModuleResult> results;
+    int runtimeModule;
+    int depth;
+    int module;
+    Map<String, String> env;
+    String ret;
+    int currentFunc;
+    List<List<_Local>> scopes;
+    List<_Loan> loans;
+    int stringReturnNode;
+    _Diag diag;
+}
+
+_Diag _noDiag() {
+    return _Diag(false, -1, "", 0, 0, 0, "", false, -1, "", 0, 0, 0, "");
+}
+
+ModuleResult _newModuleResult(ModuleInput m) {
+    List<String> types = [];
+    List<String> targets = [];
+    List<String> roots = [];
+    List<int> flags = [];
+    int i = 0;
+    int n = m.program.nodes.length;
+    while (i < n) {
+        types.add("");
+        targets.add("");
+        roots.add("");
+        flags.add(0);
+        i = i + 1;
+    }
+    return ModuleResult(m.id, m.file, m.program, types, targets, roots, flags);
+}
+
+_Checker _newChecker(List<ModuleInput> modules) {
+    List<_ClassDef> classes = [];
+    List<_FuncDef> funcs = [];
+    List<_DeclRef> order = [];
+    List<int> queue = [];
+    List<String> checked = [];
+    List<String> definedOrder = [];
+    List<String> managedOrder = [];
+    Map<String, int> classTemplates = {};
+    Map<String, int> classMap = {};
+    Map<String, int> funcTemplates = {};
+    Map<String, int> instances = {};
+    Map<String, int> defined = {};
+    Map<String, int> defining = {};
+    Map<String, int> managed = {};
+    List<String> nativeFunctions = [];
+    List<ModuleResult> results = [];
+    int i = 0;
+    while (i < modules.length) {
+        results.add(_newModuleResult(modules[i]));
+        i = i + 1;
+    }
+    Map<String, String> env = {};
+    List<List<_Local>> scopes = [];
+    List<_Loan> loans = [];
+    return _Checker(modules, classes, funcs, order, queue, checked,
+        definedOrder, managedOrder, classTemplates, classMap, funcTemplates,
+        instances, defined, defining, managed, nativeFunctions, results, -1, 0,
+        0, env, "", -1, scopes, loans, -1, _noDiag());
+}
+
+int _flagReadonly() { return 1; }
+int _flagShared() { return 2; }
+int _flagLocalBytes() { return 4; }
+
+bool _isPrimitive(String s) {
+    return s == "int" || s == "bool" || s == "String";
+}
+
+bool _isArrayType(String s) {
+    return s == "int[]" || s == "byte[]";
+}
+
+bool _startsWith(String s, String prefix) {
+    if (prefix.byteLength > s.byteLength) { return false; }
+    int i = 0;
+    while (i < prefix.byteLength) {
+        if (s.byteAt(i) != prefix.byteAt(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool _isContainer(String s) {
+    return _startsWith(s, "List<") || _startsWith(s, "Map<");
+}
+
+bool _isPrivateName(String s) {
+    return s.byteLength > 0 && s.byteAt(0) == 95;
+}
+
+String _replaceAll(String s, String before, String after) {
+    if (before.byteLength == 0) { return s; }
+    String out = "";
+    int start = 0;
+    int i = 0;
+    bool found = false;
+    while (i + before.byteLength <= s.byteLength) {
+        int j = 0;
+        bool same = true;
+        while (j < before.byteLength) {
+            if (s.byteAt(i + j) != before.byteAt(j)) {
+                same = false;
+                j = before.byteLength;
+            } else {
+                j = j + 1;
+            }
+        }
+        if (same) {
+            out = out + s.byteSlice(start, i) + after;
+            i = i + before.byteLength;
+            start = i;
+            found = true;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (!found) { return s; }
+    return out + s.byteSlice(start, s.byteLength);
+}
+
+String _modulePrefix(_Checker c, int mi) {
+    if (mi < 0 || mi >= c.modules.length) { return ""; }
+    return c.modules[mi].prefix;
+}
+
+String _stripAllPrefixes(_Checker c, String s) {
+    String out = s;
+    int i = 0;
+    while (i < c.modules.length) {
+        String prefix = c.modules[i].prefix;
+        if (prefix.length > 0) {
+            out = _replaceAll(out, prefix + "_", "_");
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+String _stripModulePrefix(_Checker c, int mi, String s) {
+    if (mi < 0 || mi >= c.modules.length) { return s; }
+    String prefix = c.modules[mi].prefix;
+    if (prefix.length == 0) { return s; }
+    return _replaceAll(s, prefix + "_", "_");
+}
+
+Node _node(_Checker c, int mi, int ni) {
+    ModuleInput m = c.modules[mi];
+    Program p = m.program;
+    return p.nodes[ni];
+}
+
+Map<String, String> _emptyEnv() {
+    Map<String, String> env = {};
+    return env;
+}
+
+String _makeDeclKey(String name, String prefix) {
+    if (_isPrivateName(name)) { return prefix + name; }
+    return name;
+}
+
+_TypeParts _splitType(String s) {
+    int open = -1;
+    int i = 0;
+    while (i < s.byteLength) {
+        if (s.byteAt(i) == 60) {
+            open = i;
+            i = s.byteLength;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (open < 0) {
+        List<String> none = [];
+        return _TypeParts(s, none);
+    }
+    int depth = 0;
+    int start = open + 1;
+    List<String> parts = [];
+    int j = start;
+    while (j < s.byteLength) {
+        int ch = s.byteAt(j);
+        if (ch == 60) {
+            depth = depth + 1;
+        } else {
+            if (ch == 62) {
+                if (depth == 0) {
+                    parts.add(s.byteSlice(start, j));
+                    return _TypeParts(s.byteSlice(0, open), parts);
+                }
+                depth = depth - 1;
+            } else {
+                if (ch == 44 && depth == 0) {
+                    parts.add(s.byteSlice(start, j));
+                    start = j + 1;
+                }
+            }
+        }
+        j = j + 1;
+    }
+    List<String> none = [];
+    return _TypeParts(s, none);
+}
+
+String _joinArgs(List<String> args) {
+    String out = "";
+    int i = 0;
+    while (i < args.length) {
+        if (i > 0) { out = out + ","; }
+        out = out + args[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+String _joinType(String base, List<String> args) {
+    if (args.length == 0) { return base; }
+    return base + "<" + _joinArgs(args) + ">";
+}
+
+Map<String, String> _makeEnv(List<String> names, List<String> values) {
+    Map<String, String> env = {};
+    int i = 0;
+    while (i < names.length && i < values.length) {
+        env[names[i]] = values[i];
+        i = i + 1;
+    }
+    return env;
+}
+
+String _resolveType(String raw, Map<String, String> env, String prefix) {
+    if (env.containsKey(raw)) { return env[raw]; }
+    _TypeParts parts = _splitType(raw);
+    String base = parts.base;
+    if (_isPrivateName(base)) { base = prefix + base; }
+    List<String> args = [];
+    int i = 0;
+    while (i < parts.args.length) {
+        args.add(_resolveType(parts.args[i], env, prefix));
+        i = i + 1;
+    }
+    return _joinType(base, args);
+}
+
+void _failAt(mut _Checker c, int mi, String file, int line, int column, int offset, String message) {
+    if (c.diag.failed) { return; }
+    c.diag = _Diag(true, mi, file, line, column, offset, message, false, -1, "", 0, 0, 0, "");
+}
+
+void _failNode(mut _Checker c, int mi, int ni, String message) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, mi, ni);
+    c.diag = _Diag(true, mi, n.file, n.line, n.column, n.offset, message, false, -1, "", 0, 0, 0, "");
+}
+
+void _failEOF(mut _Checker c, int mi, String message) {
+    if (c.diag.failed) { return; }
+    ModuleInput m = c.modules[mi];
+    c.diag = _Diag(true, mi, m.file, m.eofLine, m.eofColumn, m.eofOffset, message, false, -1, "", 0, 0, 0, "");
+}
+
+void _failNodeRelated(mut _Checker c, int mi, int ni, int rmi, int rni, String message, String relMessage) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, mi, ni);
+    Node r = _node(c, rmi, rni);
+    c.diag = _Diag(true, mi, n.file, n.line, n.column, n.offset, message,
+        true, rmi, r.file, r.line, r.column, r.offset, relMessage);
+}
+
+void _annotate(mut _Checker c, int mi, int ni, _Value v, String target) {
+    if (mi < 0 || mi >= c.results.length || ni < 0) { return; }
+    ModuleResult r = c.results[mi];
+    if (ni >= r.types.length) { return; }
+    List<String> types = r.types;
+    List<String> targets = r.targets;
+    List<String> roots = r.roots;
+    List<int> flags = r.flags;
+    types[ni] = v.typ;
+    if (target.length > 0) { targets[ni] = target; }
+    roots[ni] = v.root;
+    int f = 0;
+    if (v.readonly) { f = f + _flagReadonly(); }
+    if (v.isShared) { f = f + _flagShared(); }
+    if (v.localBytes) { f = f + _flagLocalBytes(); }
+    flags[ni] = f;
+    r.types = types;
+    r.targets = targets;
+    r.roots = roots;
+    r.flags = flags;
+    c.results[mi] = r;
+}
+
+void _failCur(mut _Checker c, int ni, String message) {
+    int mi = c.module;
+    _failNode(c, mi, ni, message);
+}
+
+void _annotateCur(mut _Checker c, int ni, _Value v, String target) {
+    int mi = c.module;
+    _annotate(c, mi, ni, v, target);
+}
+
+bool _expectCur(mut _Checker c, int ni, _Value v, String want) {
+    int mi = c.module;
+    return _expectType(c, mi, ni, v, want);
+}
+
+bool _checkAccessCur(mut _Checker c, int ni, _Value v, bool write) {
+    int mi = c.module;
+    return _checkAccess(c, mi, ni, v, write);
+}
+
+List<int> _methodArgsCur(mut _Checker c, int ni) {
+    int mi = c.module;
+    return _methodArgs(c, mi, ni);
+}
+
+bool _argsCountCur(mut _Checker c, int ni, List<int> args, int want) {
+    int mi = c.module;
+    return _argsCount(c, mi, ni, args, want);
+}
+
+_InvokeResult _collectionInvokeCur(mut _Checker c, int ni, String receiverType, String opName, String fallback) {
+    int mi = c.module;
+    return _collectionInvoke(c, mi, ni, receiverType, opName, fallback);
+}
+
+_Value _dispatchMethodCallCur(mut _Checker c, int ni, _Value recv, List<int> args) {
+    int mi = c.module;
+    return _dispatchMethodCall(c, mi, ni, recv, args);
+}
+
+bool _validTypeCur(mut _Checker c, String text, int ni) {
+    int mi = c.module;
+    return _validType(c, text, mi, ni);
+}
+
+_Value _emptyValue() {
+    return _Value("", "", false, false, false);
+}
+
+_Value _snapshot(_Value v) {
+    if (_isPrimitive(v.typ)) {
+        return _Value(v.typ, "", false, false, false);
+    }
+    return v;
+}
+
+void _markManaged(mut _Checker c, String key) {
+    if (!c.managed.containsKey(key)) {
+        c.managed[key] = 1;
+        c.managedOrder.add(key);
+    }
+}
+
+bool _validatePattern(mut _Checker c, String text, List<String> params, int mi, int ni) {
+    if (c.diag.failed) { return false; }
+    if (params.contains(text)) { return true; }
+    _TypeParts parts = _splitType(text);
+    String base = parts.base;
+    List<String> args = parts.args;
+    int arity = 0;
+    if (_isPrimitive(base) || _isArrayType(base)) {
+        arity = 0;
+    } else {
+        if (base == "List") {
+            arity = 1;
+        } else {
+            if (base == "Map") {
+                arity = 2;
+            } else {
+                String key = base;
+                if (_isPrivateName(base)) { key = _modulePrefix(c, mi) + base; }
+                if (!c.classTemplates.containsKey(key)) {
+                    _failNode(c, mi, ni, "未知类型 " + text);
+                    return false;
+                }
+                arity = c.classes[c.classTemplates[key]].params.length;
+            }
+        }
+    }
+    if (arity != args.length) {
+        _failNode(c, mi, ni, base + " 需要 " + arity + " 个类型参数");
+        return false;
+    }
+    int i = 0;
+    while (i < args.length) {
+        if (!_validatePattern(c, args[i], params, mi, ni)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool _validateInternalPattern(mut _Checker c, String text, int mi, int ni) {
+    if (c.diag.failed) { return false; }
+    _TypeParts parts = _splitType(text);
+    String base = parts.base;
+    List<String> args = parts.args;
+    int arity = 0;
+    if (_isPrimitive(base) || _isArrayType(base)) {
+        arity = 0;
+    } else {
+        if (base == "List") {
+            arity = 1;
+        } else {
+            if (base == "Map") {
+                arity = 2;
+            } else {
+                if (!c.classTemplates.containsKey(base)) {
+                    _failNode(c, mi, ni, "未知类型 " + text);
+                    return false;
+                }
+                arity = c.classes[c.classTemplates[base]].params.length;
+            }
+        }
+    }
+    if (arity != args.length) {
+        _failNode(c, mi, ni, base + " 需要 " + arity + " 个类型参数");
+        return false;
+    }
+    int i = 0;
+    while (i < args.length) {
+        if (!_validateInternalPattern(c, args[i], mi, ni)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool _validType(mut _Checker c, String text, int mi, int ni) {
+    if (c.diag.failed) { return false; }
+    if (_isPrimitive(text) || _isArrayType(text) || c.defined.containsKey(text)) { return true; }
+    if (text.byteLength > 2048 || c.depth > 64 || c.defined.length > 2048) {
+        _failNode(c, mi, ni, "类型展开过深或过多");
+        return false;
+    }
+    if (c.defining.containsKey(text)) {
+        _failNode(c, mi, ni, "值类型 " + text + " 循环嵌套");
+        return false;
+    }
+    if (!_validateInternalPattern(c, text, mi, ni)) { return false; }
+    c.defining[text] = 1;
+    c.depth = c.depth + 1;
+    _TypeParts parts = _splitType(text);
+    String base = parts.base;
+    List<String> args = parts.args;
+    int i = 0;
+    while (i < args.length) {
+        if (!_validType(c, args[i], mi, ni)) { return false; }
+        i = i + 1;
+    }
+    if (base == "List" || base == "Map") {
+        if (base == "Map" && !_isPrimitive(args[0])) {
+            _failNode(c, mi, ni, "Map 键必须是 int、bool 或 String");
+            return false;
+        }
+        _markManaged(c, text);
+        c.definedOrder.add(text);
+        c.defined[text] = 1;
+        c.defining.remove(text);
+        c.depth = c.depth - 1;
+        return true;
+    }
+    int templateIdx = c.classTemplates[base];
+    _ClassDef template = c.classes[templateIdx];
+    int recIdx = -1;
+    if (template.params.length == 0 && template.key == text) {
+        recIdx = templateIdx;
+        if (!template.fieldsResolved) {
+            List<String> resolved = [];
+            int j = 0;
+            while (j < template.rawFieldTypes.length) {
+                resolved.add(_resolveType(template.rawFieldTypes[j], _emptyEnv(), template.prefix));
+                j = j + 1;
+            }
+            template.fieldTypes = resolved;
+            template.fieldsResolved = true;
+            c.classes[templateIdx] = template;
+        }
+    } else {
+        if (c.classMap.containsKey(text)) {
+            recIdx = c.classMap[text];
+        } else {
+            Map<String, String> env = _makeEnv(template.params, args);
+            List<String> resolved = [];
+            int j = 0;
+            while (j < template.rawFieldTypes.length) {
+                resolved.add(_resolveType(template.rawFieldTypes[j], env, template.prefix));
+                j = j + 1;
+            }
+            List<String> params = [];
+            _ClassDef concrete = _ClassDef(text, template.name, template.prefix,
+                template.module, template.node, params, template.fieldNames,
+                template.rawFieldTypes, resolved, template.fieldNodes, true, false);
+            c.classes.add(concrete);
+            recIdx = c.classes.length - 1;
+            c.classMap[text] = recIdx;
+        }
+    }
+    _ClassDef def = c.classes[recIdx];
+    bool hasManaged = false;
+    int f = 0;
+    while (f < def.fieldTypes.length) {
+        if (!_validType(c, def.fieldTypes[f], def.module, def.fieldNodes[f])) { return false; }
+        if (c.managed.containsKey(def.fieldTypes[f])) { hasManaged = true; }
+        f = f + 1;
+    }
+    if (hasManaged) { _markManaged(c, text); }
+    c.definedOrder.add(text);
+    c.defined[text] = 1;
+    c.defining.remove(text);
+    c.depth = c.depth - 1;
+    return true;
+}
+
+void _collectClass(mut _Checker c, int mi, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, mi, ni);
+    ModuleInput mod = c.modules[mi];
+    String name = n.text;
+    if (name == "main" && mod.id != "main") {
+        _failNode(c, mi, ni, "入口 main 只能定义在入口文件中");
+        return;
+    }
+    String key = _makeDeclKey(name, mod.prefix);
+    if (c.classTemplates.containsKey(key)) {
+        _ClassDef prev = c.classes[c.classTemplates[key]];
+        _failNodeRelated(c, mi, ni, prev.module, prev.node, "重复定义 " + key, "注：首次定义在这里");
+        return;
+    }
+    if (c.funcTemplates.containsKey(key)) {
+        _FuncDef prev = c.funcs[c.funcTemplates[key]];
+        _failNodeRelated(c, mi, ni, prev.module, prev.node, "重复定义 " + key, "注：首次定义在这里");
+        return;
+    }
+    List<String> params = [];
+    List<String> fieldNames = [];
+    List<String> rawFieldTypes = [];
+    List<int> fieldNodes = [];
+    List<int> kids = n.children;
+    int i = 0;
+    while (i < kids.length) {
+        int ci = kids[i];
+        Node cn = _node(c, mi, ci);
+        if (cn.kind == "TypeParam") {
+            params.add(cn.text);
+        } else {
+            if (cn.kind == "Field") {
+                fieldNames.add(cn.text);
+                int ti = cn.children[0];
+                Node tn = _node(c, mi, ti);
+                fieldNodes.add(ti);
+                rawFieldTypes.add(tn.text);
+            }
+        }
+        i = i + 1;
+    }
+    List<String> none = [];
+    List<String> fieldTypes = [];
+    i = 0;
+    while (i < rawFieldTypes.length) {
+        fieldTypes.add(rawFieldTypes[i]);
+        i = i + 1;
+    }
+    _ClassDef def = _ClassDef(key, name, mod.prefix, mi, ni, params,
+        fieldNames, rawFieldTypes, fieldTypes, fieldNodes, false, true);
+    c.classes.add(def);
+    int idx = c.classes.length - 1;
+    c.classTemplates[key] = idx;
+    c.classMap[key] = idx;
+    c.order.add(_DeclRef("class", idx));
+}
+
+void _collectFunc(mut _Checker c, int mi, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, mi, ni);
+    ModuleInput mod = c.modules[mi];
+    String name = n.text;
+    if (name == "main" && mod.id != "main") {
+        _failNode(c, mi, ni, "入口 main 只能定义在入口文件中");
+        return;
+    }
+    String key = _makeDeclKey(name, mod.prefix);
+    if (c.classTemplates.containsKey(key)) {
+        _ClassDef prev = c.classes[c.classTemplates[key]];
+        _failNodeRelated(c, mi, ni, prev.module, prev.node, "重复定义 " + key, "注：首次定义在这里");
+        return;
+    }
+    if (c.funcTemplates.containsKey(key)) {
+        _FuncDef prev = c.funcs[c.funcTemplates[key]];
+        _failNodeRelated(c, mi, ni, prev.module, prev.node, "重复定义 " + key, "注：首次定义在这里");
+        return;
+    }
+    List<String> typeParams = [];
+    List<String> paramNames = [];
+    List<String> rawParams = [];
+    List<int> paramNodes = [];
+    List<int> paramMut = [];
+    int retNode = -1;
+    int bodyNode = -1;
+    List<int> kids = n.children;
+    int i = 0;
+    while (i < kids.length) {
+        int ci = kids[i];
+        Node cn = _node(c, mi, ci);
+        if (cn.kind == "TypeParam") {
+            typeParams.add(cn.text);
+        } else {
+            if (cn.kind == "Type") {
+                if (retNode < 0) { retNode = ci; }
+            } else {
+                if (cn.kind == "Param") {
+                    paramNames.add(cn.text);
+                    int ti = cn.children[0];
+                    Node tn = _node(c, mi, ti);
+                    paramNodes.add(ti);
+                    rawParams.add(tn.text);
+                    if (cn.flag) { paramMut.add(1); } else { paramMut.add(0); }
+                } else {
+                    if (cn.kind == "Block") { bodyNode = ci; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    String rawRet = "void";
+    if (retNode >= 0) { rawRet = _node(c, mi, retNode).text; }
+    List<String> concreteParams = [];
+    List<String> envNames = [];
+    List<String> envValues = [];
+    bool generic = typeParams.length > 0;
+    _FuncDef def = _FuncDef(key, name, mod.prefix, mi, ni, n.flag, generic,
+        typeParams, paramNames, rawParams, paramNodes, paramMut, retNode, rawRet,
+        concreteParams, "", false, bodyNode, key, envNames, envValues);
+    c.funcs.add(def);
+    int idx = c.funcs.length - 1;
+    c.funcTemplates[key] = idx;
+    c.order.add(_DeclRef("func", idx));
+}
+
+void _collectAll(mut _Checker c) {
+    _markManaged(c, "String");
+    int mi = 0;
+    while (mi < c.modules.length && !c.diag.failed) {
+        ModuleInput mod = c.modules[mi];
+        if (mod.kind == "runtime" && c.runtimeModule < 0) { c.runtimeModule = mi; }
+        Program prog = mod.program;
+        if (prog.root >= 0) {
+            Node root = prog.nodes[prog.root];
+            List<int> top = root.children;
+            int k = 0;
+            while (k < top.length && !c.diag.failed) {
+                int ni = top[k];
+                Node n = prog.nodes[ni];
+                if (n.kind == "ClassDecl") {
+                    _collectClass(c, mi, ni);
+                } else {
+                    if (n.kind == "FuncDecl") {
+                        _collectFunc(c, mi, ni);
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        mi = mi + 1;
+    }
+}
+
+void _checkEntry(mut _Checker c) {
+    if (c.diag.failed) { return; }
+    if (!c.funcTemplates.containsKey("main")) {
+        _failEOF(c, 0, "入口应为 void main()");
+        return;
+    }
+    _FuncDef main = c.funcs[c.funcTemplates["main"]];
+    if (main.rawRet != "void" || main.paramNames.length != 0) {
+        _failNode(c, main.module, main.node, "入口应为 void main()");
+        return;
+    }
+    if (main.typeParams.length > 0) {
+        _failNode(c, main.module, main.node, "入口不能是泛型函数");
+        return;
+    }
+}
+
+void _resolveFuncSignature(mut _Checker c, int fi) {
+    _FuncDef d = c.funcs[fi];
+    Map<String, String> env = _makeEnv(d.envNames, d.envValues);
+    List<String> cp = [];
+    int i = 0;
+    while (i < d.rawParams.length) {
+        cp.add(_resolveType(d.rawParams[i], env, d.prefix));
+        i = i + 1;
+    }
+    d.concreteParams = cp;
+    d.concreteRet = _resolveType(d.rawRet, env, d.prefix);
+    d.signatureResolved = true;
+    c.funcs[fi] = d;
+}
+
+bool _declareConcreteFunction(mut _Checker c, int fi) {
+    if (c.diag.failed) { return false; }
+    _FuncDef d = c.funcs[fi];
+    if (d.concreteRet != "void") {
+        if (!_validType(c, d.concreteRet, d.module, d.retNode)) { return false; }
+    }
+    int i = 0;
+    while (i < d.concreteParams.length) {
+        String pt = d.concreteParams[i];
+        if (!_validType(c, pt, d.module, d.paramNodes[i])) { return false; }
+        if (d.paramMut[i] == 1 && _isPrimitive(pt)) {
+            _failNode(c, d.module, d.paramNodes[i], "mut 仅用于类、容器和数组参数");
+            return false;
+        }
+        i = i + 1;
+    }
+    if (d.native) {
+        c.nativeFunctions.add(d.key);
+    } else {
+        c.queue.add(fi);
+    }
+    return true;
+}
+
+void _checkInitialDecls(mut _Checker c) {
+    int oi = 0;
+    while (oi < c.order.length && !c.diag.failed) {
+        _DeclRef ref = c.order[oi];
+        if (ref.kind == "class") {
+            _ClassDef d = c.classes[ref.index];
+            int i = 0;
+            while (i < d.rawFieldTypes.length && !c.diag.failed) {
+                _validatePattern(c, d.rawFieldTypes[i], d.params, d.module, d.fieldNodes[i]);
+                i = i + 1;
+            }
+            if (!c.diag.failed && d.params.length == 0) {
+                _validType(c, d.key, d.module, d.node);
+            }
+        } else {
+            _FuncDef d = c.funcs[ref.index];
+            if (d.rawRet != "void") {
+                _validatePattern(c, d.rawRet, d.typeParams, d.module, d.retNode);
+            }
+            int i = 0;
+            while (i < d.rawParams.length && !c.diag.failed) {
+                _validatePattern(c, d.rawParams[i], d.typeParams, d.module, d.paramNodes[i]);
+                i = i + 1;
+            }
+            if (!c.diag.failed && d.typeParams.length == 0) {
+                if (!d.signatureResolved) {
+                    _resolveFuncSignature(c, ref.index);
+                }
+                _declareConcreteFunction(c, ref.index);
+            }
+        }
+        oi = oi + 1;
+    }
+}
+
+bool _infer(mut _Checker c, int mi, int ni, String pattern, String actual,
+    mut Map<String, String> env, int tplModule, String tplPrefix) {
+    if (c.diag.failed) { return false; }
+    if (env.containsKey(pattern)) {
+        if (_isArrayType(actual)) {
+            _failNode(c, mi, ni, "泛型不能持有数组借用");
+            return false;
+        }
+        String bound = env[pattern];
+        if (bound.length > 0 && bound != actual) {
+            _failNode(c, mi, ni, "类型参数 " + pattern + " 冲突，得到 " + bound + " 和 " + actual);
+            return false;
+        }
+        env[pattern] = actual;
+        return true;
+    }
+    _TypeParts p = _splitType(pattern);
+    _TypeParts a = _splitType(actual);
+    String pbase = p.base;
+    if (_isPrivateName(pbase)) { pbase = tplPrefix + pbase; }
+    if (pbase != a.base || p.args.length != a.args.length) {
+        _failNode(c, mi, ni, "需要 " + pattern + "，得到 " + actual);
+        return false;
+    }
+    int i = 0;
+    while (i < p.args.length) {
+        if (!_infer(c, mi, ni, p.args[i], a.args[i], env, tplModule, tplPrefix)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+String _specializeClass(mut _Checker c, int callMi, int callNi, int tplIdx, Map<String, String> env) {
+    _ClassDef tpl = c.classes[tplIdx];
+    List<String> args = [];
+    int i = 0;
+    while (i < tpl.params.length) {
+        String param = tpl.params[i];
+        if (!env.containsKey(param) || env[param].length == 0) {
+            _failNode(c, callMi, callNi, "无法推断类型参数 " + param);
+            return "";
+        }
+        String arg = env[param];
+        if (!_validType(c, arg, callMi, callNi)) { return ""; }
+        args.add(arg);
+        i = i + 1;
+    }
+    String key = tpl.key + "<" + _joinArgs(args) + ">";
+    if (!_validType(c, key, callMi, callNi)) { return ""; }
+    return key;
+}
+
+int _specializeFunc(mut _Checker c, int callMi, int callNi, int tplIdx, Map<String, String> env) {
+    _FuncDef tpl = c.funcs[tplIdx];
+    List<String> args = [];
+    int i = 0;
+    while (i < tpl.typeParams.length) {
+        String param = tpl.typeParams[i];
+        if (!env.containsKey(param) || env[param].length == 0) {
+            _failNode(c, callMi, callNi, "无法推断类型参数 " + param);
+            return -1;
+        }
+        String arg = env[param];
+        if (!_validType(c, arg, callMi, callNi)) { return -1; }
+        args.add(arg);
+        i = i + 1;
+    }
+    String key = tpl.key + "<" + _joinArgs(args) + ">";
+    if (key.byteLength > 2048 || c.instances.length > 1024) {
+        _failNode(c, callMi, callNi, "泛型实例展开过多");
+        return -1;
+    }
+    if (c.instances.containsKey(key)) {
+        return c.instances[key];
+    }
+    Map<String, String> concreteEnv = _makeEnv(tpl.typeParams, args);
+    List<String> concreteParams = [];
+    i = 0;
+    while (i < tpl.rawParams.length) {
+        concreteParams.add(_resolveType(tpl.rawParams[i], concreteEnv, tpl.prefix));
+        i = i + 1;
+    }
+    String concreteRet = _resolveType(tpl.rawRet, concreteEnv, tpl.prefix);
+    List<String> typeParams = [];
+    List<String> envNames = [];
+    i = 0;
+    while (i < tpl.typeParams.length) {
+        envNames.add(tpl.typeParams[i]);
+        i = i + 1;
+    }
+    List<String> envValues = [];
+    i = 0;
+    while (i < args.length) {
+        envValues.add(args[i]);
+        i = i + 1;
+    }
+    List<String> paramNames = [];
+    List<String> rawParams = [];
+    List<int> paramNodes = [];
+    List<int> paramMut = [];
+    i = 0;
+    while (i < tpl.paramNames.length) {
+        paramNames.add(tpl.paramNames[i]);
+        rawParams.add(tpl.rawParams[i]);
+        paramNodes.add(tpl.paramNodes[i]);
+        paramMut.add(tpl.paramMut[i]);
+        i = i + 1;
+    }
+    _FuncDef inst = _FuncDef(key, tpl.name, tpl.prefix, tpl.module, tpl.node,
+        tpl.native, false, typeParams, paramNames, rawParams, paramNodes,
+        paramMut, tpl.retNode, tpl.rawRet, concreteParams, concreteRet, true,
+        tpl.bodyNode, tpl.key, envNames, envValues);
+    c.funcs.add(inst);
+    int idx = c.funcs.length - 1;
+    c.instances[key] = idx;
+    if (!_declareConcreteFunction(c, idx)) { return -1; }
+    return idx;
+}
+
+void _pushScope(mut _Checker c) {
+    List<_Local> frame = [];
+    List<List<_Local>> sc = c.scopes;
+    sc.add(frame);
+    c.scopes = sc;
+}
+
+void _popScope(mut _Checker c) {
+    List<List<_Local>> sc = c.scopes;
+    if (sc.length == 0) { return; }
+    sc.remove(sc.length - 1);
+    c.scopes = sc;
+}
+
+void _addLocal(mut _Checker c, _Local loc) {
+    List<List<_Local>> sc = c.scopes;
+    if (sc.length == 0) { return; }
+    int last = sc.length - 1;
+    List<_Local> frame = sc[last];
+    frame.add(loc);
+    sc[last] = frame;
+    c.scopes = sc;
+}
+
+_Local _emptyLocal() {
+    return _Local("", "", "", false, false, false);
+}
+
+_Local _lookupLocal(_Checker c, String name) {
+    int i = c.scopes.length - 1;
+    while (i >= 0) {
+        List<_Local> frame = c.scopes[i];
+        int j = frame.length - 1;
+        while (j >= 0) {
+            _Local l = frame[j];
+            if (l.name == name) { return l; }
+            j = j - 1;
+        }
+        i = i - 1;
+    }
+    return _emptyLocal();
+}
+
+bool _checkAccess(mut _Checker c, int mi, int ni, _Value v, bool write) {
+    if (c.diag.failed) { return false; }
+    if (v.root.length == 0) { return true; }
+    int i = 0;
+    while (i < c.loans.length) {
+        _Loan l = c.loans[i];
+        if (l.root == v.root && (write || l.isMut)) {
+            _failNodeRelated(c, mi, ni, l.module, l.node,
+                v.root + " 借用冲突", "注：此前的借用从这里开始");
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool _borrow(mut _Checker c, int mi, int ni, _Value v, bool isMut) {
+    if (c.diag.failed) { return false; }
+    if (isMut && (v.readonly || v.root.length == 0)) {
+        _failNode(c, mi, ni, "mut 需要可写变量，不能传入只读对象或临时值");
+        return false;
+    }
+    if (v.root.length > 0) {
+        if (!_checkAccess(c, mi, ni, v, isMut)) { return false; }
+        List<_Loan> ls = c.loans;
+        ls.add(_Loan(v.root, isMut, mi, ni));
+        c.loans = ls;
+    }
+    return true;
+}
+
+void _restoreLoans(mut _Checker c, int saved) {
+    List<_Loan> ls = c.loans;
+    while (ls.length > saved) {
+        ls.remove(ls.length - 1);
+    }
+    c.loans = ls;
+}
+
+bool _prepareWriteRoot(mut _Checker c, int rootNi) {
+    if (c.diag.failed) { return false; }
+    Node rn = _node(c, c.module, rootNi);
+    _Local l = _lookupLocal(c, rn.text);
+    if (l.name.length == 0) {
+        _failCur(c, rootNi, "未定义变量 " + rn.text);
+        return false;
+    }
+    if (l.readonly) {
+        _failCur(c, rootNi, l.name + " 是只读借用或共享对象");
+        return false;
+    }
+    _Value v = _Value(l.typ, l.root, false, l.isShared, l.localBytes);
+    return _checkAccessCur(c, rootNi, v, true);
+}
+
+List<String> _containerArgs(String typ) {
+    _TypeParts parts = _splitType(typ);
+    List<String> out = [];
+    if (parts.base == "List") {
+        out.add("int");
+        out.add(parts.args[0]);
+    } else {
+        out.add(parts.args[0]);
+        out.add(parts.args[1]);
+    }
+    return out;
+}
+
+_InvokeResult _collectionInvoke(mut _Checker c, int mi, int ni, String receiverType,
+    String opName, String fallback) {
+    if (c.diag.failed) { return _InvokeResult("", ""); }
+    if (c.runtimeModule < 0) {
+        return _InvokeResult(fallback, "collection." + opName);
+    }
+    String prefix = c.modules[c.runtimeModule].prefix;
+    String tplKey = prefix + "_" + opName;
+    if (!c.funcTemplates.containsKey(tplKey)) {
+        _failNode(c, mi, ni, "集合运行时缺少 " + opName);
+        return _InvokeResult("", "");
+    }
+    int tplIdx = c.funcTemplates[tplKey];
+    _FuncDef tpl = c.funcs[tplIdx];
+    _TypeParts parts = _splitType(receiverType);
+    if (tpl.typeParams.length != parts.args.length) {
+        _failNode(c, mi, ni, "集合运行时缺少 " + opName);
+        return _InvokeResult("", "");
+    }
+    Map<String, String> env = _makeEnv(tpl.typeParams, parts.args);
+    int fi = _specializeFunc(c, mi, ni, tplIdx, env);
+    if (fi < 0 || c.diag.failed) { return _InvokeResult("", ""); }
+    _FuncDef inst = c.funcs[fi];
+    return _InvokeResult(inst.concreteRet, inst.key);
+}
+
+int _leftmostNode(_Checker c, int ni) {
+    int cur = ni;
+    int guard = 0;
+    bool more = true;
+    while (more && guard < 10000 && !c.diag.failed) {
+        Node n = _node(c, c.module, cur);
+        if (n.kind == "Field" || n.kind == "MethodCall" || n.kind == "Index" || n.kind == "Binary") {
+            cur = n.children[0];
+            guard = guard + 1;
+        } else {
+            more = false;
+        }
+    }
+    return cur;
+}
+
+bool _argsCount(mut _Checker c, int mi, int ni, List<int> args, int want) {
+    if (args.length == want) { return true; }
+    _failNode(c, mi, ni, "需要 " + want + " 个实参，得到 " + args.length);
+    return false;
+}
+
+List<int> _methodArgs(mut _Checker c, int mi, int ni) {
+    Node n = _node(c, mi, ni);
+    List<int> args = [];
+    int i = 1;
+    while (i < n.children.length) {
+        args.add(n.children[i]);
+        i = i + 1;
+    }
+    return args;
+}
+
+bool _expectType(mut _Checker c, int mi, int ni, _Value v, String want) {
+    if (c.diag.failed) { return false; }
+    if (v.typ == want) { return true; }
+    _failNode(c, mi, ni, "需要 " + want + "，得到 " + v.typ);
+    return false;
+}
+
+_Value _exprIdent(mut _Checker c, int ni) {
+    Node n = _node(c, c.module, ni);
+    _Local l = _lookupLocal(c, n.text);
+    if (l.name.length == 0) {
+        _failCur(c, ni, "未定义变量 " + n.text);
+        return _emptyValue();
+    }
+    _Value v = _Value(l.typ, l.root, l.readonly, l.isShared, l.localBytes);
+    if (!_checkAccessCur(c, ni, v, false)) { return _emptyValue(); }
+    v = _snapshot(v);
+    _annotateCur(c, ni, v, "");
+    return v;
+}
+
+_Value _fieldOnContainerOrString(mut _Checker c, int ni, _Value v, String member) {
+    if (c.diag.failed) { return _emptyValue(); }
+    if (_isContainer(v.typ)) {
+        if (member == "length" || member == "size") {
+            _Value r = _Value("int", "", false, false, false);
+            _annotateCur(c, ni, r, "collection.size");
+            return r;
+        }
+        _failCur(c, ni, v.typ + " 没有方法 " + member);
+        return _emptyValue();
+    }
+    if (member == "length" || member == "size") {
+        _Value r = _Value("int", "", false, false, false);
+        _annotateCur(c, ni, r, "String.length");
+        return r;
+    }
+    if (member == "byteLength") {
+        _Value r = _Value("int", "", false, false, false);
+        _annotateCur(c, ni, r, "String.byteLength");
+        return r;
+    }
+    _failCur(c, ni, "String 没有方法 " + member);
+    return _emptyValue();
+}
+
+_Value _exprField(mut _Checker c, int ni) {
+    Node n = _node(c, c.module, ni);
+    _Value v = _expr(c, n.children[0]);
+    if (c.diag.failed) { return _emptyValue(); }
+    String member = n.text;
+    if (_isArrayType(v.typ)) {
+        if (member == "length") {
+            _Value r = _Value("int", "", false, false, false);
+            _annotateCur(c, ni, r, "array.length");
+            return r;
+        }
+        _failCur(c, ni, "需要 \"length\"，得到 \"" + member + "\"");
+        return _emptyValue();
+    }
+    if (_isContainer(v.typ) || v.typ == "String") {
+        return _fieldOnContainerOrString(c, ni, v, member);
+    }
+    if (!c.classMap.containsKey(v.typ)) {
+        _failCur(c, ni, v.typ + " 没有字段 " + member);
+        return _emptyValue();
+    }
+    _ClassDef def = c.classes[c.classMap[v.typ]];
+    int found = -1;
+    int i = 0;
+    while (i < def.fieldNames.length) {
+        if (def.fieldNames[i] == member) {
+            found = i;
+            i = def.fieldNames.length;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (found < 0) {
+        _failCur(c, ni, v.typ + " 没有字段 " + member);
+        return _emptyValue();
+    }
+    String ft = def.fieldTypes[found];
+    _Value r = _Value(ft, v.root, v.readonly, false, false);
+    r = _snapshot(r);
+    _annotateCur(c, ni, r, "");
+    return r;
+}
+
+_Value _exprIndex(mut _Checker c, int ni) {
+    Node n = _node(c, c.module, ni);
+    _Value recv = _expr(c, n.children[0]);
+    if (c.diag.failed) { return _emptyValue(); }
+    int keyNi = n.children[1];
+    _Value key = _expr(c, keyNi);
+    if (c.diag.failed) { return _emptyValue(); }
+    if (_isArrayType(recv.typ)) {
+        if (!_expectCur(c, ni, key, "int")) { return _emptyValue(); }
+        _Value r = _Value("int", "", false, false, false);
+        _annotateCur(c, ni, r, "array.load");
+        return r;
+    }
+    if (_isContainer(recv.typ)) {
+        List<String> args = _containerArgs(recv.typ);
+        if (key.typ != args[0]) {
+            int emi = c.module;
+            _failAt(c, emi, n.file, n.endLine, n.endColumn, n.endOffset,
+                "需要 " + args[0] + "，得到 " + key.typ);
+            return _emptyValue();
+        }
+        String item = args[1];
+        _TypeParts parts = _splitType(recv.typ);
+        if (parts.base == "List") {
+            _Value r = _Value(item, "", false, false, false);
+            _annotateCur(c, ni, r, "collection.get");
+            return r;
+        }
+        _InvokeResult inv = _collectionInvokeCur(c, ni, recv.typ, "get", item);
+        if (c.diag.failed) { return _emptyValue(); }
+        _Value r = _Value(inv.typ, "", false, false, false);
+        _annotateCur(c, ni, r, inv.target);
+        return r;
+    }
+    _failCur(c, ni, recv.typ + " 不支持下标");
+    return _emptyValue();
+}
+
+_Value _exprUnary(mut _Checker c, int ni) {
+    Node n = _node(c, c.module, ni);
+    if (n.text == "!") {
+        _Value x = _expr(c, n.children[0]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectCur(c, ni, x, "bool")) { return _emptyValue(); }
+        _Value r = _Value("bool", "", false, false, false);
+        _annotateCur(c, ni, r, "not");
+        return r;
+    }
+    int child = n.children[0];
+    Node cn = _node(c, c.module, child);
+    if (cn.kind == "Int" && cn.text == "9223372036854775808") {
+        _Value lit = _Value("int", "", false, false, false);
+        _annotateCur(c, child, lit, "const");
+        _Value r = _Value("int", "", false, false, false);
+        _annotateCur(c, ni, r, "const");
+        return r;
+    }
+    _Value x = _expr(c, child);
+    if (c.diag.failed) { return _emptyValue(); }
+    if (!_expectCur(c, ni, x, "int")) { return _emptyValue(); }
+    _Value r = _Value("int", "", false, false, false);
+    _annotateCur(c, ni, r, "checked.neg");
+    return r;
+}
+
+int _prec(String op) {
+    if (op == "||") { return 1; }
+    if (op == "&&") { return 2; }
+    if (op == "==" || op == "!=") { return 3; }
+    if (op == "<" || op == ">" || op == "<=" || op == ">=") { return 4; }
+    if (op == "+" || op == "-") { return 5; }
+    if (op == "*" || op == "/" || op == "%") { return 6; }
+    return 0;
+}
+
+_Value _exprBinary(mut _Checker c, int ni) {
+    Node n = _node(c, c.module, ni);
+    String op = n.text;
+    int level = _prec(op);
+    _Value a = _expr(c, n.children[0]);
+    if (c.diag.failed) { return _emptyValue(); }
+    if (level <= 2) {
+        if (!_expectCur(c, ni, a, "bool")) { return _emptyValue(); }
+        _Value b = _expr(c, n.children[1]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectCur(c, ni, b, "bool")) { return _emptyValue(); }
+        _Value r = _Value("bool", "", false, false, false);
+        _annotateCur(c, ni, r, op);
+        return r;
+    }
+    _Value b = _expr(c, n.children[1]);
+    if (c.diag.failed) { return _emptyValue(); }
+    if (op == "+" && a.typ == "String") {
+        if (b.typ == "int") {
+            _Value r = _Value("String", "", false, false, false);
+            _annotateCur(c, ni, r, "string.appendInt");
+            return r;
+        }
+        if (b.typ == "bool") {
+            _Value r = _Value("String", "", false, false, false);
+            _annotateCur(c, ni, r, "string.concat");
+            return r;
+        }
+    }
+    if (b.typ != a.typ) {
+        _failCur(c, ni, "需要 " + a.typ + "，得到 " + b.typ);
+        return _emptyValue();
+    }
+    if (op == "+" && a.typ == "String") {
+        _Value r = _Value("String", "", false, false, false);
+        _annotateCur(c, ni, r, "string.concat");
+        return r;
+    }
+    if (level >= 4) {
+        if (a.typ != "int") {
+            _failCur(c, ni, "需要 int，得到 " + a.typ);
+            return _emptyValue();
+        }
+        if (level >= 5) {
+            _Value r = _Value("int", "", false, false, false);
+            _annotateCur(c, ni, r, "checked." + op);
+            return r;
+        }
+        _Value r = _Value("bool", "", false, false, false);
+        _annotateCur(c, ni, r, op);
+        return r;
+    }
+    if (_isArrayType(a.typ)) {
+        _failCur(c, ni, "数组不支持比较");
+        return _emptyValue();
+    }
+    if (!_isPrimitive(a.typ)) {
+        _failCur(c, ni, "class 不支持比较");
+        return _emptyValue();
+    }
+    _Value r = _Value("bool", "", false, false, false);
+    _annotateCur(c, ni, r, op);
+    return r;
+}
+
+_Value _exprStringCall(mut _Checker c, int ni) {
+    Node n = _node(c, c.module, ni);
+    _Value x = _expr(c, n.children[0]);
+    if (c.diag.failed) { return _emptyValue(); }
+    if (x.typ == "byte[]") {
+        String target = "string.bytes.copy";
+        if (c.stringReturnNode == ni && x.root.length > 0 && x.localBytes) {
+            target = "string.bytes.take";
+        }
+        _Value r = _Value("String", "", false, false, false);
+        _annotateCur(c, ni, r, target);
+        return r;
+    }
+    if (x.typ == "int" || x.typ == "bool") {
+        _Value r = _Value("String", "", false, false, false);
+        _annotateCur(c, ni, r, "string." + x.typ);
+        return r;
+    }
+    _failCur(c, ni, "String() 需要 int、bool 或 byte[]");
+    return _emptyValue();
+}
+
+_Value _exprCollectionEmpty(mut _Checker c, int ni) {
+    Node n = _node(c, c.module, ni);
+    String typ = _resolveType(n.text, c.env, _modulePrefix(c, c.module));
+    if (!_validTypeCur(c, typ, ni)) { return _emptyValue(); }
+    _Value r = _Value(typ, "", false, false, false);
+    _annotateCur(c, ni, r, "collection.empty");
+    return r;
+}
+
+bool _intInRange(String text) {
+    int i = 0;
+    while (i < text.byteLength && text.byteAt(i) == 48) { i = i + 1; }
+    int rest = text.byteLength - i;
+    if (rest < 19) { return true; }
+    if (rest > 19) { return false; }
+    String max = "9223372036854775807";
+    int j = 0;
+    while (j < 19) {
+        int a = text.byteAt(i + j);
+        int b = max.byteAt(j);
+        if (a < b) { return true; }
+        if (a > b) { return false; }
+        j = j + 1;
+    }
+    return true;
+}
+
+int _hexValue(int ch) {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 97 && ch <= 102) { return ch - 97 + 10; }
+    if (ch >= 65 && ch <= 70) { return ch - 65 + 10; }
+    return -1;
+}
+
+bool _validUTF8(byte[] data, int used) {
+    int i = 0;
+    while (i < used) {
+        int c = data[i];
+        i = i + 1;
+        if (c >= 128) {
+            if (c < 194 || c > 244) { return false; }
+            int count = 1;
+            if (c >= 224) { count = 2; }
+            if (c >= 240) { count = 3; }
+            if (count > used - i) { return false; }
+            int next = data[i];
+            if ((c == 224 && next < 160) || (c == 237 && next >= 160)
+                || (c == 240 && next < 144) || (c == 244 && next >= 144)) {
+                return false;
+            }
+            while (count > 0) {
+                if (data[i] < 128 || data[i] >= 192) { return false; }
+                count = count - 1;
+                i = i + 1;
+            }
+        }
+    }
+    return true;
+}
+
+int _emitRune(mut byte[] out, int used, int value) {
+    if (value < 0 || value > 1114111 || (value >= 55296 && value <= 57343)) {
+        return -1;
+    }
+    if (value < 128) {
+        out[used] = value;
+        return used + 1;
+    }
+    if (value < 2048) {
+        out[used] = 192 + value / 64;
+        out[used + 1] = 128 + value % 64;
+        return used + 2;
+    }
+    if (value < 65536) {
+        out[used] = 224 + value / 4096;
+        out[used + 1] = 128 + (value / 64) % 64;
+        out[used + 2] = 128 + value % 64;
+        return used + 3;
+    }
+    out[used] = 240 + value / 262144;
+    out[used + 1] = 128 + (value / 4096) % 64;
+    out[used + 2] = 128 + (value / 64) % 64;
+    out[used + 3] = 128 + value % 64;
+    return used + 4;
+}
+
+bool _validStringLiteral(String raw) {
+    int n = raw.byteLength;
+    if (n < 2) { return false; }
+    byte[] out = new byte[n];
+    int used = 0;
+    int i = 1;
+    bool bad = false;
+    while (i < n - 1 && !bad) {
+        int c = raw.byteAt(i);
+        i = i + 1;
+        if (c != 92) {
+            out[used] = c;
+            used = used + 1;
+        } else {
+            if (i >= n - 1) {
+                bad = true;
+            } else {
+                int e = raw.byteAt(i);
+                i = i + 1;
+                bool handled = false;
+                if (e == 97) { out[used] = 7; used = used + 1; handled = true; }
+                if (e == 98) { out[used] = 8; used = used + 1; handled = true; }
+                if (e == 102) { out[used] = 12; used = used + 1; handled = true; }
+                if (e == 110) { out[used] = 10; used = used + 1; handled = true; }
+                if (e == 114) { out[used] = 13; used = used + 1; handled = true; }
+                if (e == 116) { out[used] = 9; used = used + 1; handled = true; }
+                if (e == 118) { out[used] = 11; used = used + 1; handled = true; }
+                if (e == 92) { out[used] = 92; used = used + 1; handled = true; }
+                if (e == 34) { out[used] = 34; used = used + 1; handled = true; }
+                if (e == 39) { out[used] = 39; used = used + 1; handled = true; }
+                if (e == 120) {
+                    handled = true;
+                    if (i + 1 >= n - 1) {
+                        bad = true;
+                    } else {
+                        int h1 = _hexValue(raw.byteAt(i));
+                        int h2 = _hexValue(raw.byteAt(i + 1));
+                        if (h1 < 0 || h2 < 0) {
+                            bad = true;
+                        } else {
+                            out[used] = h1 * 16 + h2;
+                            used = used + 1;
+                            i = i + 2;
+                        }
+                    }
+                }
+                if (e == 117 || e == 85) {
+                    handled = true;
+                    int digits = 4;
+                    if (e == 85) { digits = 8; }
+                    if (i + digits >= n) {
+                        bad = true;
+                    } else {
+                        int value = 0;
+                        int d = 0;
+                        while (d < digits && !bad) {
+                            int hv = _hexValue(raw.byteAt(i + d));
+                            if (hv < 0) {
+                                bad = true;
+                            } else {
+                                value = value * 16 + hv;
+                            }
+                            d = d + 1;
+                        }
+                        if (!bad) {
+                            i = i + digits;
+                            int nextUsed = _emitRune(out, used, value);
+                            if (nextUsed < 0) {
+                                bad = true;
+                            } else {
+                                used = nextUsed;
+                            }
+                        }
+                    }
+                }
+                if (!handled && e >= 48 && e <= 55) {
+                    handled = true;
+                    if (i + 1 >= n - 1) {
+                        bad = true;
+                    } else {
+                        int o1 = raw.byteAt(i) - 48;
+                        int o2 = raw.byteAt(i + 1) - 48;
+                        if (o1 < 0 || o1 > 7 || o2 < 0 || o2 > 7) {
+                            bad = true;
+                        } else {
+                            int value = (e - 48) * 64 + o1 * 8 + o2;
+                            if (value > 255) {
+                                bad = true;
+                            } else {
+                                out[used] = value;
+                                used = used + 1;
+                                i = i + 2;
+                            }
+                        }
+                    }
+                }
+                if (!handled) { bad = true; }
+            }
+        }
+    }
+    if (bad) { return false; }
+    return _validUTF8(out, used);
+}
+
+_Value _expr(mut _Checker c, int ni) {
+    if (c.diag.failed) { return _emptyValue(); }
+    Node n = _node(c, c.module, ni);
+    String kind = n.kind;
+    if (kind == "Ident") { return _exprIdent(c, ni); }
+    if (kind == "Int") {
+        if (!_intInRange(n.text)) {
+            _failCur(c, ni, "整数超出 int64 范围");
+            return _emptyValue();
+        }
+        _Value r = _Value("int", "", false, false, false);
+        _annotateCur(c, ni, r, "const");
+        return r;
+    }
+    if (kind == "StringLit") {
+        if (!_validStringLiteral(n.text)) {
+            _failCur(c, ni, "无效 UTF-8 字符串");
+            return _emptyValue();
+        }
+        _Value r = _Value("String", "", false, false, false);
+        _annotateCur(c, ni, r, "string.literal");
+        return r;
+    }
+    if (kind == "Bool") {
+        _Value r = _Value("bool", "", false, false, false);
+        _annotateCur(c, ni, r, "const");
+        return r;
+    }
+    if (kind == "Unary") { return _exprUnary(c, ni); }
+    if (kind == "Binary") { return _exprBinary(c, ni); }
+    if (kind == "Field") { return _exprField(c, ni); }
+    if (kind == "Index") { return _exprIndex(c, ni); }
+    if (kind == "StringCall") { return _exprStringCall(c, ni); }
+    if (kind == "CollectionEmpty") { return _exprCollectionEmpty(c, ni); }
+    if (kind == "Call") {
+        _Value v = _checkCall(c, ni);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (v.typ == "void") {
+            _failCur(c, ni, "void 调用不能用作值");
+            return _emptyValue();
+        }
+        return v;
+    }
+    if (kind == "MethodCall") {
+        _Value v = _checkMethodCall(c, ni);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (v.typ == "void") {
+            int start = _leftmostNode(c, ni);
+            _failCur(c, start, "void 调用不能用作值");
+            return _emptyValue();
+        }
+        return v;
+    }
+    if (kind == "ListLit") {
+        _failCur(c, ni, "需要表达式，得到 \"[\"");
+        return _emptyValue();
+    }
+    if (kind == "MapLit" || kind == "BraceLit" || kind == "ArrayLit") {
+        _failCur(c, ni, "需要表达式，得到 \"{\"");
+        return _emptyValue();
+    }
+    if (kind == "NewArray") {
+        _failCur(c, ni, "未定义变量 new");
+        return _emptyValue();
+    }
+    _failCur(c, ni, "需要表达式，得到 \"" + kind + "\"");
+    return _emptyValue();
+}
+
+_Value _checkExpected(mut _Checker c, int ni, String want, int errNi) {
+    if (c.diag.failed) { return _emptyValue(); }
+    if (!_isContainer(want)) { return _expr(c, ni); }
+    int mi = c.module;
+    Node n = _node(c, mi, ni);
+    _TypeParts parts = _splitType(want);
+    String base = parts.base;
+    List<String> args = parts.args;
+    if (n.kind == "CollectionEmpty" && n.text == base) {
+        _Value r = _Value(want, "", false, false, false);
+        _annotateCur(c, ni, r, "collection.empty");
+        return r;
+    }
+    if (base == "List" && n.kind == "ListLit") {
+        String item = args[0];
+        List<int> elems = n.children;
+        int i = 0;
+        while (i < elems.length && !c.diag.failed) {
+            int childErr = _leftmostNode(c, elems[i]);
+            _Value e = _checkExpected(c, elems[i], item, childErr);
+            if (!c.diag.failed) {
+                if (_expectType(c, mi, errNi, e, item)) {
+                    _InvokeResult inv = _collectionInvokeCur(c, ni, want, "add", "void");
+                }
+            }
+            i = i + 1;
+        }
+        if (c.diag.failed) { return _emptyValue(); }
+        _Value r = _Value(want, "", false, false, false);
+        _annotateCur(c, ni, r, "collection.literal");
+        return r;
+    }
+    if (base == "Map" && (n.kind == "MapLit" || n.kind == "BraceLit")) {
+        String keyType = args[0];
+        String item = args[1];
+        List<int> kids = n.children;
+        int i = 0;
+        while (i + 1 < kids.length && !c.diag.failed) {
+            _Value k = _expr(c, kids[i]);
+            if (!c.diag.failed) {
+                if (_expectType(c, mi, errNi, k, keyType)) {
+                    int valErr = _leftmostNode(c, kids[i + 1]);
+                    _Value v = _checkExpected(c, kids[i + 1], item, valErr);
+                    if (!c.diag.failed) {
+                        if (_expectType(c, mi, errNi, v, item)) {
+                            _InvokeResult inv = _collectionInvokeCur(c, ni, want, "put", "void");
+                        }
+                    }
+                }
+            }
+            i = i + 2;
+        }
+        if (c.diag.failed) { return _emptyValue(); }
+        _Value r = _Value(want, "", false, false, false);
+        _annotateCur(c, ni, r, "collection.literal");
+        return r;
+    }
+    return _expr(c, ni);
+}
+
+_Value _checkCall(mut _Checker c, int ni) {
+    if (c.diag.failed) { return _emptyValue(); }
+    int mi = c.module;
+    Node n = _node(c, mi, ni);
+    String key = _makeDeclKey(n.text, _modulePrefix(c, mi));
+    bool isClass = false;
+    int classIdx = -1;
+    int funcIdx = -1;
+    if (c.classTemplates.containsKey(key)) {
+        isClass = true;
+        classIdx = c.classTemplates[key];
+    } else {
+        if (c.funcTemplates.containsKey(key)) {
+            funcIdx = c.funcTemplates[key];
+        } else {
+            _failNode(c, mi, ni, "未知函数或类 " + n.text);
+            return _emptyValue();
+        }
+    }
+    List<String> typeParams = [];
+    List<String> patterns = [];
+    List<String> paramNames = [];
+    List<int> paramMut = [];
+    int tplModule = mi;
+    String tplPrefix = _modulePrefix(c, mi);
+    String tplKey = key;
+    if (isClass) {
+        _ClassDef cd = c.classes[classIdx];
+        typeParams = cd.params;
+        patterns = cd.rawFieldTypes;
+        paramNames = cd.fieldNames;
+        int i = 0;
+        while (i < paramNames.length) {
+            paramMut.add(0);
+            i = i + 1;
+        }
+        tplModule = cd.module;
+        tplPrefix = cd.prefix;
+        tplKey = cd.key;
+    } else {
+        _FuncDef fd = c.funcs[funcIdx];
+        typeParams = fd.typeParams;
+        patterns = fd.rawParams;
+        paramNames = fd.paramNames;
+        paramMut = fd.paramMut;
+        tplModule = fd.module;
+        tplPrefix = fd.prefix;
+        tplKey = fd.key;
+    }
+    int typeCount = 0;
+    bool scanning = true;
+    while (scanning && typeCount < n.children.length) {
+        Node tn = _node(c, mi, n.children[typeCount]);
+        if (tn.kind == "Type") {
+            typeCount = typeCount + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    if (typeCount > 0 && typeParams.length == 0) {
+        _failNode(c, mi, ni, "未定义变量 " + n.text);
+        return _emptyValue();
+    }
+    if (typeCount > 0 && typeCount != typeParams.length) {
+        _failNode(c, mi, ni, "类型参数数量不匹配");
+        return _emptyValue();
+    }
+    Map<String, String> env = {};
+    int ti = 0;
+    while (ti < typeParams.length) {
+        env[typeParams[ti]] = "";
+        ti = ti + 1;
+    }
+    if (typeCount > 0) {
+        ti = 0;
+        while (ti < typeCount) {
+            Node tn = _node(c, mi, n.children[ti]);
+            env[typeParams[ti]] = _resolveType(tn.text, c.env, _modulePrefix(c, mi));
+            ti = ti + 1;
+        }
+    }
+    int savedLoans = c.loans.length;
+    int argCount = 0;
+    int valueStart = typeCount;
+    int pos = valueStart;
+    while (pos < n.children.length && !c.diag.failed) {
+        int argNi = n.children[pos];
+        int argStart = _leftmostNode(c, argNi);
+        if (argCount >= paramNames.length) {
+            _failNode(c, mi, argStart, n.text + " 实参过多");
+        } else {
+            _Value v = _expr(c, argNi);
+            if (!c.diag.failed) {
+                String pat = patterns[argCount];
+                if (_infer(c, mi, argStart, pat, v.typ, env, tplModule, tplPrefix)) {
+                    if (!isClass && !_isPrimitive(v.typ)) {
+                        bool isMut = paramMut[argCount] == 1;
+                        if (!_borrow(c, mi, argStart, v, isMut)) {
+                            // failure recorded
+                        }
+                    }
+                    argCount = argCount + 1;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    if (c.diag.failed) { return _emptyValue(); }
+    if (argCount != paramNames.length) {
+        _failNode(c, mi, ni, n.text + " 需要 " + paramNames.length + " 个实参");
+        return _emptyValue();
+    }
+    String retType = "";
+    String target = "";
+    if (typeParams.length == 0) {
+        if (isClass) {
+            retType = tplKey;
+            target = tplKey;
+        } else {
+            _FuncDef fd = c.funcs[funcIdx];
+            retType = fd.concreteRet;
+            target = fd.key;
+        }
+    } else {
+        if (isClass) {
+            retType = _specializeClass(c, mi, ni, classIdx, env);
+            target = retType;
+        } else {
+            int fi = _specializeFunc(c, mi, ni, funcIdx, env);
+            if (fi >= 0 && !c.diag.failed) {
+                _FuncDef inst = c.funcs[fi];
+                retType = inst.concreteRet;
+                target = inst.key;
+            }
+        }
+    }
+    if (c.diag.failed) { return _emptyValue(); }
+    _restoreLoans(c, savedLoans);
+    _Value result = _Value(retType, "", false, false, false);
+    _annotate(c, mi, ni, result, target);
+    return result;
+}
+
+class _StorageSig {
+    bool ok;
+    bool isMut;
+    String ret;
+    List<String> params;
+}
+
+_StorageSig _noStorage() {
+    List<String> none = [];
+    return _StorageSig(false, false, "", none);
+}
+
+_StorageSig _storageSignature(String op, String typ, bool list, String k, String item) {
+    List<String> params = [];
+    String ret = "void";
+    bool isMut = false;
+    bool ok = true;
+    if (op == "capacity") {
+        ret = "int";
+    } else {
+        if (op == "used" && !list) {
+            ret = "int";
+        } else {
+            if (op == "unique") {
+                ret = "bool";
+            } else {
+                if (op == "allocate") {
+                    isMut = true;
+                    params.add("int");
+                    params.add("int");
+                } else {
+                    if (op == "erase") {
+                        isMut = true;
+                        params.add("int");
+                    } else {
+                        if (op == "append" && list) {
+                            isMut = true;
+                            params.add(item);
+                        } else {
+                            if (op == "replace" && list) {
+                                isMut = true;
+                                params.add("int");
+                                params.add(item);
+                            } else {
+                                if (op == "require" && !list) {
+                                    ret = "int";
+                                    params.add("int");
+                                    params.add("int");
+                                } else {
+                                    if (op == "check" && list) {
+                                        params.add("int");
+                                        params.add("int");
+                                    } else {
+                                        if (op == "bucket" && !list) {
+                                            ret = "int";
+                                            params.add(k);
+                                        } else {
+                                            if (op == "state" && !list) {
+                                                ret = "int";
+                                                params.add("int");
+                                            } else {
+                                                if (op == "key" && !list) {
+                                                    ret = k;
+                                                    params.add("int");
+                                                } else {
+                                                    if (op == "value" && !list) {
+                                                        ret = item;
+                                                        params.add("int");
+                                                    } else {
+                                                        if (op == "store" && !list) {
+                                                            isMut = true;
+                                                            params.add("int");
+                                                            params.add(k);
+                                                            params.add(item);
+                                                        } else {
+                                                            ok = false;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!ok) { return _noStorage(); }
+    return _StorageSig(true, isMut, ret, params);
+}
+
+_Value _stringMethod(mut _Checker c, int mi, int ni, _Value recv, List<int> args) {
+    Node n = _node(c, mi, ni);
+    String op = n.text;
+    String target = "string." + op;
+    if (op == "isEmpty") {
+        if (!_argsCount(c, mi, ni, args, 0)) { return _emptyValue(); }
+        _Value r = _Value("bool", "", false, false, false);
+        _annotate(c, mi, ni, r, target);
+        return r;
+    }
+    if (op == "length" || op == "size") {
+        if (!_argsCount(c, mi, ni, args, 0)) { return _emptyValue(); }
+        _Value r = _Value("int", "", false, false, false);
+        _annotate(c, mi, ni, r, "string.length");
+        return r;
+    }
+    if (op == "byteLength") {
+        _failNode(c, mi, ni, "String 没有方法 byteLength");
+        return _emptyValue();
+    }
+    if (op == "contains") {
+        if (!_argsCount(c, mi, ni, args, 1)) { return _emptyValue(); }
+        _Value x = _expr(c, args[0]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectType(c, mi, ni, x, "String")) { return _emptyValue(); }
+        _Value r = _Value("bool", "", false, false, false);
+        _annotate(c, mi, ni, r, target);
+        return r;
+    }
+    if (op == "byteAt") {
+        if (!_argsCount(c, mi, ni, args, 1)) { return _emptyValue(); }
+        _Value x = _expr(c, args[0]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectType(c, mi, ni, x, "int")) { return _emptyValue(); }
+        _Value r = _Value("int", "", false, false, false);
+        _annotate(c, mi, ni, r, target);
+        return r;
+    }
+    if (op == "substring" || op == "byteSlice") {
+        if (!_argsCount(c, mi, ni, args, 2)) { return _emptyValue(); }
+        _Value a = _expr(c, args[0]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectType(c, mi, ni, a, "int")) { return _emptyValue(); }
+        _Value b = _expr(c, args[1]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectType(c, mi, ni, b, "int")) { return _emptyValue(); }
+        _Value r = _Value("String", "", false, false, false);
+        _annotate(c, mi, ni, r, target);
+        return r;
+    }
+    _failNode(c, mi, ni, "String 没有方法 " + op);
+    return _emptyValue();
+}
+
+_Value _containerMethod(mut _Checker c, int mi, int ni, _Value recv, List<int> args) {
+    Node n = _node(c, mi, ni);
+    String op = n.text;
+    String typ = recv.typ;
+    _TypeParts parts = _splitType(typ);
+    bool list = parts.base == "List";
+    List<String> ca = _containerArgs(typ);
+    String k = ca[0];
+    String item = ca[1];
+    if (op == "isEmpty") {
+        if (!_argsCount(c, mi, ni, args, 0)) { return _emptyValue(); }
+        _Value r = _Value("bool", "", false, false, false);
+        _annotate(c, mi, ni, r, "collection.isEmpty");
+        return r;
+    }
+    if (op == "length" || op == "size") {
+        if (!_argsCount(c, mi, ni, args, 0)) { return _emptyValue(); }
+        _Value r = _Value("int", "", false, false, false);
+        _annotate(c, mi, ni, r, "collection.size");
+        return r;
+    }
+    if (!list && (op == "keys" || op == "values")) {
+        if (!_argsCount(c, mi, ni, args, 0)) { return _emptyValue(); }
+        String ret = "List<" + k + ">";
+        if (op == "values") { ret = "List<" + item + ">"; }
+        _InvokeResult inv = _collectionInvoke(c, mi, ni, typ, op, ret);
+        if (c.diag.failed) { return _emptyValue(); }
+        _Value r = _Value(inv.typ, "", false, false, false);
+        _annotate(c, mi, ni, r, inv.target);
+        return r;
+    }
+    if (list && (op == "contains" || op == "indexOf") && _isPrimitive(item)) {
+        if (!_argsCount(c, mi, ni, args, 1)) { return _emptyValue(); }
+        _Value x = _expr(c, args[0]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectType(c, mi, ni, x, item)) { return _emptyValue(); }
+        _InvokeResult inv = _collectionInvoke(c, mi, ni, typ, "indexOf", "int");
+        if (c.diag.failed) { return _emptyValue(); }
+        if (op == "indexOf") {
+            _Value r = _Value("int", "", false, false, false);
+            _annotate(c, mi, ni, r, inv.target);
+            return r;
+        }
+        _Value r = _Value("bool", "", false, false, false);
+        _annotate(c, mi, ni, r, inv.target);
+        return r;
+    }
+    if (_startsWith(op, "_") && c.modules[mi].kind == "runtime") {
+        String trimmed = op.byteSlice(1, op.byteLength);
+        _StorageSig sig = _storageSignature(trimmed, typ, list, k, item);
+        if (!sig.ok) {
+            _failNode(c, mi, ni, "未知存储操作 " + trimmed);
+            return _emptyValue();
+        }
+        if (sig.isMut) {
+            if (recv.root.length == 0 || recv.readonly) {
+                _failNode(c, mi, ni, "不能修改只读容器或临时值");
+                return _emptyValue();
+            }
+            if (!_checkAccess(c, mi, ni, recv, true)) { return _emptyValue(); }
+        }
+        if (!_argsCount(c, mi, ni, args, sig.params.length)) { return _emptyValue(); }
+        int ai = 0;
+        while (ai < args.length && !c.diag.failed) {
+            int start = _leftmostNode(c, args[ai]);
+            _Value av = _checkExpected(c, args[ai], sig.params[ai], start);
+            if (!c.diag.failed) {
+                _expectType(c, mi, start, av, sig.params[ai]);
+            }
+            ai = ai + 1;
+        }
+        if (c.diag.failed) { return _emptyValue(); }
+        _Value r = _Value(sig.ret, "", false, false, false);
+        _annotate(c, mi, ni, r, "storage." + trimmed);
+        return r;
+    }
+    bool isMut = false;
+    String ret = "void";
+    String runtimeOp = op;
+    List<String> params = [];
+    bool known = true;
+    if (op == "get") {
+        params.add(k);
+        ret = item;
+    } else {
+        if (op == "getOrDefault" && !list) {
+            params.add(k);
+            params.add(item);
+            ret = item;
+        } else {
+            if ((op == "containsKey" || op == "contains") && !list) {
+                runtimeOp = "contains";
+                params.add(k);
+                ret = "bool";
+            } else {
+                if (op == "add" && list) {
+                    isMut = true;
+                    params.add(item);
+                } else {
+                    if ((op == "set" && list) || (op == "put" && !list)) {
+                        isMut = true;
+                        params.add(k);
+                        params.add(item);
+                    } else {
+                        if (op == "clear") {
+                            isMut = true;
+                            ret = "void";
+                        } else {
+                            if (op == "remove") {
+                                isMut = true;
+                                params.add(k);
+                                if (!list) { ret = "bool"; }
+                            } else {
+                                known = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!known) {
+        _failNode(c, mi, ni, typ + " 没有方法 " + op);
+        return _emptyValue();
+    }
+    if (isMut) {
+        if (recv.root.length == 0 || recv.readonly) {
+            _failNode(c, mi, ni, "不能修改只读容器或临时值");
+            return _emptyValue();
+        }
+        if (!_checkAccess(c, mi, ni, recv, true)) { return _emptyValue(); }
+    }
+    if (!_argsCount(c, mi, ni, args, params.length)) { return _emptyValue(); }
+    int ai = 0;
+    while (ai < args.length && !c.diag.failed) {
+        int start = _leftmostNode(c, args[ai]);
+        _Value av = _checkExpected(c, args[ai], params[ai], start);
+        if (!c.diag.failed) {
+            _expectType(c, mi, start, av, params[ai]);
+        }
+        ai = ai + 1;
+    }
+    if (c.diag.failed) { return _emptyValue(); }
+    if (op == "clear") {
+        _Value r = _Value("void", "", false, false, false);
+        _annotate(c, mi, ni, r, "collection.clear");
+        return r;
+    }
+    if (op == "get" && list) {
+        _Value r = _Value(item, "", false, false, false);
+        _annotate(c, mi, ni, r, "collection.get");
+        return r;
+    }
+    String runtimeName = runtimeOp;
+    if (op == "remove") {
+        if (list) { runtimeName = "removeList"; } else { runtimeName = "removeMap"; }
+    }
+    _InvokeResult inv = _collectionInvoke(c, mi, ni, typ, runtimeName, ret);
+    if (c.diag.failed) { return _emptyValue(); }
+    String outType = ret;
+    if (inv.typ.length > 0) { outType = inv.typ; }
+    _Value r = _Value(outType, "", false, false, false);
+    _annotate(c, mi, ni, r, inv.target);
+    return r;
+}
+
+_Value _dispatchMethodCall(mut _Checker c, int mi, int ni, _Value recv, List<int> args) {
+    if (c.diag.failed) { return _emptyValue(); }
+    if (recv.typ == "String") {
+        return _stringMethod(c, mi, ni, recv, args);
+    }
+    if (_isContainer(recv.typ)) {
+        return _containerMethod(c, mi, ni, recv, args);
+    }
+    Node n = _node(c, mi, ni);
+    String op = n.text;
+    if (_isArrayType(recv.typ)) {
+        _failNode(c, mi, ni, "需要 \"length\"，得到 \"" + op + "\"");
+        return _emptyValue();
+    }
+    if (c.classMap.containsKey(recv.typ)) {
+        _ClassDef def = c.classes[c.classMap[recv.typ]];
+        int i = 0;
+        while (i < def.fieldNames.length) {
+            if (def.fieldNames[i] == op) {
+                _failNode(c, mi, ni, "需要 \")\"，得到 \"(\"");
+                return _emptyValue();
+            }
+            i = i + 1;
+        }
+    }
+    _failNode(c, mi, ni, recv.typ + " 没有字段 " + op);
+    return _emptyValue();
+}
+
+_Value _checkMethodCall(mut _Checker c, int ni) {
+    if (c.diag.failed) { return _emptyValue(); }
+    Node n = _node(c, c.module, ni);
+    _Value recv = _expr(c, n.children[0]);
+    if (c.diag.failed) { return _emptyValue(); }
+    List<int> args = _methodArgsCur(c, ni);
+    _Value v = _dispatchMethodCallCur(c, ni, recv, args);
+    if (c.diag.failed) { return _emptyValue(); }
+    return v;
+}
+
+_LValue _noLValue() {
+    return _LValue("", "", "", "", "", "", -1, false);
+}
+
+_LValue _resolveLValue(mut _Checker c, int targetNi, int rootNi, _Local rootLocal) {
+    if (c.diag.failed) { return _noLValue(); }
+    Node n = _node(c, c.module, targetNi);
+    if (targetNi == rootNi) {
+        _LValue lv = _LValue(rootLocal.typ, rootLocal.root, "ident", "", "", "", -1, rootLocal.localBytes);
+        _annotateCur(c, targetNi,
+            _Value(rootLocal.typ, rootLocal.root, false, rootLocal.isShared, rootLocal.localBytes), "");
+        return lv;
+    }
+    if (n.kind == "Field") {
+        int recNi = n.children[0];
+        _LValue rv = _resolveLValue(c, recNi, rootNi, rootLocal);
+        if (c.diag.failed) { return _noLValue(); }
+        String member = n.text;
+        if (rv.kind == "container_index") {
+            _failCur(c, targetNi, "需要 \"=\"，得到 \".\"");
+            return _noLValue();
+        }
+        if (_isContainer(rv.typ)) {
+            _failCur(c, targetNi, rv.typ + " 没有方法 " + member);
+            return _noLValue();
+        }
+        if (rv.typ == "String") {
+            _failCur(c, targetNi, "需要 \"=\"，得到 \".\"");
+            return _noLValue();
+        }
+        if (_isArrayType(rv.typ)) {
+            _failCur(c, targetNi, rv.typ + " 没有字段 " + member);
+            return _noLValue();
+        }
+        if (!c.classMap.containsKey(rv.typ)) {
+            _failCur(c, targetNi, rv.typ + " 没有字段 " + member);
+            return _noLValue();
+        }
+        _ClassDef def = c.classes[c.classMap[rv.typ]];
+        int found = -1;
+        int i = 0;
+        while (i < def.fieldNames.length) {
+            if (def.fieldNames[i] == member) {
+                found = i;
+                i = def.fieldNames.length;
+            } else {
+                i = i + 1;
+            }
+        }
+        if (found < 0) {
+            _failCur(c, targetNi, rv.typ + " 没有字段 " + member);
+            return _noLValue();
+        }
+        String ft = def.fieldTypes[found];
+        _LValue lv = _LValue(ft, rv.root, "field", "", "", "", -1, false);
+        _annotateCur(c, targetNi,
+            _Value(ft, rv.root, false, false, false), "field." + member);
+        return lv;
+    }
+    if (n.kind == "Index") {
+        int recNi = n.children[0];
+        int keyNi = n.children[1];
+        _LValue rv = _resolveLValue(c, recNi, rootNi, rootLocal);
+        if (c.diag.failed) { return _noLValue(); }
+        if (rv.kind == "container_index") {
+            _failCur(c, targetNi, "需要 \"=\"，得到 \"[\"");
+            return _noLValue();
+        }
+        if (_isArrayType(rv.typ)) {
+            _Value key = _expr(c, keyNi);
+            if (c.diag.failed) { return _noLValue(); }
+            if (!_expectCur(c, targetNi, key, "int")) { return _noLValue(); }
+            _LValue lv = _LValue("int", rv.root, "array_index", "", "", "", -1, false);
+            _annotateCur(c, targetNi,
+                _Value("int", rv.root, false, false, false), "array.store");
+            return lv;
+        }
+        if (_isContainer(rv.typ)) {
+            List<String> ca = _containerArgs(rv.typ);
+            _TypeParts parts = _splitType(rv.typ);
+            String targetName = "collection.set.store";
+            if (parts.base == "Map") { targetName = "collection.put.store"; }
+            _LValue lv = _LValue(ca[1], rv.root, "container_index", rv.typ, ca[0], ca[1], keyNi, false);
+            _annotateCur(c, targetNi,
+                _Value(ca[1], rv.root, false, false, false), targetName);
+            return lv;
+        }
+        _failCur(c, targetNi, rv.typ + " 不支持下标");
+        return _noLValue();
+    }
+    _failCur(c, targetNi, "需要赋值目标");
+    return _noLValue();
+}
+
+void _checkAssign(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node a = _node(c, c.module, ni);
+    int targetNi = a.children[0];
+    int valueNi = a.children[1];
+    int rootNi = _leftmostNode(c, targetNi);
+    Node rn = _node(c, c.module, rootNi);
+    if (rn.kind != "Ident") {
+        _failCur(c, rootNi, "需要标识符");
+        return;
+    }
+    if (!_prepareWriteRoot(c, rootNi)) { return; }
+    _Local l = _lookupLocal(c, rn.text);
+    _LValue lv = _resolveLValue(c, targetNi, rootNi, l);
+    if (c.diag.failed) { return; }
+    if (lv.kind == "container_index") {
+        List<String> ca = _containerArgs(lv.containerType);
+        _Value key = _expr(c, lv.indexNode);
+        if (c.diag.failed) { return; }
+        if (!_expectCur(c, ni, key, ca[0])) { return; }
+        int valStart = _leftmostNode(c, valueNi);
+        _Value val = _checkExpected(c, valueNi, ca[1], valStart);
+        if (c.diag.failed) { return; }
+        if (!_expectCur(c, ni, val, ca[1])) { return; }
+        _TypeParts parts = _splitType(lv.containerType);
+        String op = "set";
+        if (parts.base == "Map") { op = "put"; }
+        _collectionInvokeCur(c, ni, lv.containerType, op, "void");
+        return;
+    }
+    if (lv.kind == "ident" || lv.kind == "field") {
+        if (_isArrayType(lv.typ)) {
+            _failCur(c, ni, "数组不能整体赋值");
+            return;
+        }
+    }
+    int valStart = _leftmostNode(c, valueNi);
+    _Value val = _checkExpected(c, valueNi, lv.typ, valStart);
+    if (c.diag.failed) { return; }
+    if (!_expectCur(c, ni, val, lv.typ)) { return; }
+    _annotateCur(c, ni, _Value(lv.typ, "", false, false, false), "");
+}
+
+bool _checkArrayInit(mut _Checker c, int letNi, int initNi, String arrayType) {
+    if (c.diag.failed) { return false; }
+    Node init = _node(c, c.module, initNi);
+    if (init.kind == "NewArray") {
+        int sizeNi = init.children[0];
+        _Value size = _expr(c, sizeNi);
+        if (c.diag.failed) { return false; }
+        if (!_expectCur(c, letNi, size, "int")) { return false; }
+        _Value r = _Value(arrayType, "", false, false, false);
+        _annotateCur(c, initNi, r, "array.alloc");
+        return true;
+    }
+    if (init.kind == "ArrayLit") {
+        List<int> elems = init.children;
+        int i = 0;
+        while (i < elems.length && !c.diag.failed) {
+            int el = elems[i];
+            _Value v = _expr(c, el);
+            if (!c.diag.failed) {
+                int start = _leftmostNode(c, el);
+                _expectCur(c, start, v, "int");
+            }
+            i = i + 1;
+        }
+        if (c.diag.failed) { return false; }
+        _Value r = _Value(arrayType, "", false, false, false);
+        _annotateCur(c, initNi, r, "array.literal");
+        return true;
+    }
+    _failCur(c, initNi, "需要数组初始化");
+    return false;
+}
+
+void _checkLet(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    int typeNi = n.children[0];
+    int initNi = n.children[1];
+    Node tn = _node(c, c.module, typeNi);
+    _TypeParts dtparts = _splitType(tn.text);
+    String rawBase = dtparts.base;
+    bool knownLocal = _isPrimitive(rawBase) || _isArrayType(rawBase) || rawBase == "byte"
+        || rawBase == "List" || rawBase == "Map" || c.env.containsKey(rawBase);
+    if (!knownLocal) {
+        String classKey = _makeDeclKey(rawBase, _modulePrefix(c, c.module));
+        if (c.classTemplates.containsKey(classKey)) { knownLocal = true; }
+    }
+    if (!knownLocal) {
+        _failCur(c, typeNi, "未定义变量 " + rawBase);
+        return;
+    }
+    String declType = _resolveType(tn.text, c.env, _modulePrefix(c, c.module));
+    if (!_validTypeCur(c, declType, typeNi)) { return; }
+    bool localBytes = false;
+    if (_isArrayType(declType)) {
+        if (!_checkArrayInit(c, ni, initNi, declType)) { return; }
+        Node init = _node(c, c.module, initNi);
+        if (declType == "byte[]" && init.kind == "NewArray") { localBytes = true; }
+    } else {
+        _Value v = _checkExpected(c, initNi, declType, typeNi);
+        if (c.diag.failed) { return; }
+        if (!_expectCur(c, ni, v, declType)) { return; }
+    }
+    _Local loc = _Local(n.text, declType, n.text, false, false, localBytes);
+    _addLocal(c, loc);
+    _annotateCur(c, ni, _Value(declType, n.text, false, false, localBytes), "let");
+}
+
+void _checkSharedLet(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    int typeNi = n.children[0];
+    int valNi = n.children[1];
+    Node tn = _node(c, c.module, typeNi);
+    String typ = _resolveType(tn.text, c.env, _modulePrefix(c, c.module));
+    if (!_validTypeCur(c, typ, typeNi)) { return; }
+    if (!c.classMap.containsKey(typ)) {
+        _failCur(c, typeNi, "shared 只支持类类型");
+        return;
+    }
+    _Value src = _expr(c, valNi);
+    if (c.diag.failed) { return; }
+    if (!_expectCur(c, ni, src, typ)) { return; }
+    _Local loc = _Local(n.text, typ, n.text, true, true, false);
+    _addLocal(c, loc);
+    String target = "shared.new";
+    if (src.isShared) { target = "shared.alias"; }
+    _annotateCur(c, ni, _Value(typ, n.text, true, true, false), target);
+}
+
+void _checkReturn(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    if (c.ret == "void") { return; }
+    if (n.children.length == 0) { return; }
+    int valNi = n.children[0];
+    Node vn = _node(c, c.module, valNi);
+    int saved = c.stringReturnNode;
+    if (vn.kind == "StringCall") { c.stringReturnNode = valNi; }
+    String rt = c.ret;
+    int valStart = _leftmostNode(c, valNi);
+    _Value v = _checkExpected(c, valNi, rt, valStart);
+    c.stringReturnNode = saved;
+    if (c.diag.failed) { return; }
+    _expectCur(c, ni, v, rt);
+}
+
+void _checkPrintln(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    _Value v = _expr(c, n.children[0]);
+    if (c.diag.failed) { return; }
+    if (!_isPrimitive(v.typ)) {
+        _failCur(c, ni, "println 只接受基本类型");
+    }
+}
+
+void _checkIf(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    _Value cond = _expr(c, n.children[0]);
+    if (c.diag.failed) { return; }
+    if (!_expectCur(c, ni, cond, "bool")) { return; }
+    _checkBlock(c, n.children[1]);
+    if (!c.diag.failed && n.children.length > 2) {
+        _checkBlock(c, n.children[2]);
+    }
+}
+
+void _checkWhile(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    _Value cond = _expr(c, n.children[0]);
+    if (c.diag.failed) { return; }
+    if (!_expectCur(c, ni, cond, "bool")) { return; }
+    _checkBlock(c, n.children[1]);
+}
+
+void _checkMethodStatement(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node m = _node(c, c.module, ni);
+    int recvNi = m.children[0];
+    int rootNi = _leftmostNode(c, recvNi);
+    Node rn = _node(c, c.module, rootNi);
+    if (rn.kind != "Ident") {
+        _Value recv = _expr(c, recvNi);
+        if (c.diag.failed) { return; }
+        List<int> args = _methodArgsCur(c, ni);
+        _dispatchMethodCallCur(c, ni, recv, args);
+        return;
+    }
+    if (!_prepareWriteRoot(c, rootNi)) { return; }
+    _Local l = _lookupLocal(c, rn.text);
+    if (recvNi == rootNi && _isArrayType(l.typ)) {
+        if (l.localBytes && l.typ == "byte[]" && m.text == "resize") {
+            List<int> args = _methodArgsCur(c, ni);
+            if (!_argsCountCur(c, ni, args, 1)) { return; }
+            _Value size = _expr(c, args[0]);
+            if (c.diag.failed) { return; }
+            if (!_expectCur(c, rootNi, size, "int")) { return; }
+            _annotateCur(c, rootNi,
+                _Value(l.typ, l.root, false, l.isShared, l.localBytes), "");
+            _Value r = _Value("void", "", false, false, false);
+            _annotateCur(c, ni, r, "array.resize");
+            return;
+        }
+        _failCur(c, ni, l.typ + " 没有字段 " + m.text);
+        return;
+    }
+    _Value recv = _expr(c, recvNi);
+    if (c.diag.failed) { return; }
+    List<int> args = _methodArgsCur(c, ni);
+    _dispatchMethodCallCur(c, ni, recv, args);
+}
+
+void _checkExprStmt(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    int exprNi = n.children[0];
+    Node e = _node(c, c.module, exprNi);
+    if (e.kind == "Call") {
+        _checkCall(c, exprNi);
+        return;
+    }
+    if (e.kind == "MethodCall") {
+        _checkMethodStatement(c, exprNi);
+        return;
+    }
+    _expr(c, exprNi);
+}
+
+void _checkStatement(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    Node n = _node(c, c.module, ni);
+    String kind = n.kind;
+    if (kind == "Return") {
+        _checkReturn(c, ni);
+    } else {
+        if (kind == "While") {
+            _checkWhile(c, ni);
+        } else {
+            if (kind == "If") {
+                _checkIf(c, ni);
+            } else {
+                if (kind == "Println") {
+                    _checkPrintln(c, ni);
+                } else {
+                    if (kind == "SharedLet") {
+                        _checkSharedLet(c, ni);
+                    } else {
+                        if (kind == "Let") {
+                            _checkLet(c, ni);
+                        } else {
+                            if (kind == "Assign") {
+                                _checkAssign(c, ni);
+                            } else {
+                                if (kind == "ExprStmt") {
+                                    _checkExprStmt(c, ni);
+                                } else {
+                                    _failCur(c, ni, "未知语句 " + kind);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void _checkBlock(mut _Checker c, int ni) {
+    if (c.diag.failed) { return; }
+    _pushScope(c);
+    Node b = _node(c, c.module, ni);
+    List<int> stmts = b.children;
+    int i = 0;
+    while (i < stmts.length && !c.diag.failed) {
+        _checkStatement(c, stmts[i]);
+        i = i + 1;
+    }
+    _popScope(c);
+}
+
+bool _stmtDone(_Checker c, int mi, int ni) {
+    Node n = _node(c, mi, ni);
+    if (n.kind == "Return") { return true; }
+    if (n.kind == "Block") { return _blockDone(c, mi, ni); }
+    if (n.kind == "If") {
+        if (n.children.length >= 3) {
+            return _blockDone(c, mi, n.children[1]) && _blockDone(c, mi, n.children[2]);
+        }
+        return false;
+    }
+    return false;
+}
+
+bool _blockDone(_Checker c, int mi, int ni) {
+    Node b = _node(c, mi, ni);
+    if (b.children.length == 0) { return false; }
+    return _stmtDone(c, mi, b.children[b.children.length - 1]);
+}
+
+void _checkFunctionBody(mut _Checker c, int fi) {
+    if (c.diag.failed) { return; }
+    _FuncDef d = c.funcs[fi];
+    c.module = d.module;
+    c.currentFunc = fi;
+    c.ret = d.concreteRet;
+    c.env = _makeEnv(d.envNames, d.envValues);
+    c.scopes = [];
+    c.loans = [];
+    c.stringReturnNode = -1;
+    _pushScope(c);
+    int i = 0;
+    while (i < d.paramNames.length) {
+        String pt = d.concreteParams[i];
+        bool ro = false;
+        if (!_isPrimitive(pt) && d.paramMut[i] != 1) { ro = true; }
+        _addLocal(c, _Local(d.paramNames[i], pt, d.paramNames[i], ro, false, false));
+        i = i + 1;
+    }
+    if (d.bodyNode >= 0) {
+        _checkBlock(c, d.bodyNode);
+    }
+    if (!c.diag.failed && c.ret != "void" && !_blockDone(c, d.module, d.bodyNode)) {
+        _failNode(c, d.module, d.node, "函数 " + d.key + " 存在未返回值的路径");
+    }
+    if (!c.diag.failed) {
+        c.checked.add(d.key);
+    }
+    c.scopes = [];
+    c.loans = [];
+}
+
+void _checkQueue(mut _Checker c) {
+    int q = 0;
+    while (q < c.queue.length && !c.diag.failed) {
+        int fi = c.queue[q];
+        _checkFunctionBody(c, fi);
+        q = q + 1;
+    }
+}
+
+CheckResult _emptyResultError(String file, int line, int column, int offset, String message) {
+    List<ModuleResult> mods = [];
+    List<String> names = [];
+    List<String> types = [];
+    List<String> managed = [];
+    List<String> native = [];
+    CheckedProgram prog = CheckedProgram(mods, names, types, managed, native);
+    return CheckResult(false, file, line, column, offset, message,
+        false, "", 0, 0, 0, "", prog);
+}
+
+CheckResult _errorResult(mut _Checker c) {
+    _Diag d = c.diag;
+    String msg = _stripModulePrefix(c, d.module, d.message);
+    String relMsg = "";
+    if (d.hasRelated) {
+        relMsg = _stripModulePrefix(c, d.relModule, d.relMessage);
+    }
+    return CheckResult(false, d.file, d.line, d.column, d.offset, msg,
+        d.hasRelated, d.relFile, d.relLine, d.relColumn, d.relOffset, relMsg,
+        _successProgram(c));
+}
+
+ModuleResult _finalizeModule(mut _Checker c, ModuleResult r) {
+    List<String> types = r.types;
+    List<String> targets = r.targets;
+    List<String> roots = r.roots;
+    int i = 0;
+    while (i < types.length) {
+        types[i] = _stripAllPrefixes(c, types[i]);
+        targets[i] = _stripAllPrefixes(c, targets[i]);
+        roots[i] = _stripAllPrefixes(c, roots[i]);
+        i = i + 1;
+    }
+    return ModuleResult(r.id, r.file, r.program, types, targets, roots, r.flags);
+}
+
+CheckedProgram _successProgram(mut _Checker c) {
+    List<ModuleResult> mods = [];
+    int i = 0;
+    while (i < c.results.length) {
+        ModuleResult mr = c.results[i];
+        mods.add(_finalizeModule(c, mr));
+        i = i + 1;
+    }
+    List<String> checked = [];
+    i = 0;
+    while (i < c.checked.length) {
+        checked.add(_stripAllPrefixes(c, c.checked[i]));
+        i = i + 1;
+    }
+    List<String> defined = [];
+    i = 0;
+    while (i < c.definedOrder.length) {
+        defined.add(_stripAllPrefixes(c, c.definedOrder[i]));
+        i = i + 1;
+    }
+    List<String> managed = [];
+    i = 0;
+    while (i < c.managedOrder.length) {
+        managed.add(_stripAllPrefixes(c, c.managedOrder[i]));
+        i = i + 1;
+    }
+    List<String> native = [];
+    i = 0;
+    while (i < c.nativeFunctions.length) {
+        native.add(_stripAllPrefixes(c, c.nativeFunctions[i]));
+        i = i + 1;
+    }
+    return CheckedProgram(mods, checked, defined, managed, native);
+}
+
+CheckResult _successResult(mut _Checker c) {
+    return CheckResult(true, "", 0, 0, 0, "", false, "", 0, 0, 0, "",
+        _successProgram(c));
+}
+
+CheckResult checkModules(List<ModuleInput> modules) {
+    if (modules.length == 0) {
+        return _emptyResultError("", 0, 0, 0, "没有模块");
+    }
+    _Checker c = _newChecker(modules);
+    _collectAll(c);
+    if (!c.diag.failed) { _checkEntry(c); }
+    if (!c.diag.failed) { _checkInitialDecls(c); }
+    if (!c.diag.failed) { _checkQueue(c); }
+    if (c.diag.failed) { return _errorResult(c); }
+    return _successResult(c);
+}
+
+CheckResult checkSource(String file, String src, bool allowNative) {
+    LexResult lr = lexSource(file, src);
+    if (!lr.ok) {
+        return _emptyResultError(file, lr.line, lr.column, lr.offset, lr.message);
+    }
+    int last = lr.tokens.length - 1;
+    Token eof = lr.tokens[last];
+    ParseResult pr = parseTokens(file, lr.tokens, allowNative);
+    if (!pr.ok) {
+        return _emptyResultError(pr.file, pr.line, pr.column, pr.offset, pr.message);
+    }
+    ModuleInput mod = ModuleInput("main", "main", file, "", pr.program,
+        eof.line, eof.column, eof.offset);
+    List<ModuleInput> modules = [];
+    modules.add(mod);
+    return checkModules(modules);
+}
+
+CheckResult checkBytes(String file, byte[] src, bool allowNative) {
+    LexResult lr = lexBytes(file, src);
+    if (!lr.ok) {
+        return _emptyResultError(file, lr.line, lr.column, lr.offset, lr.message);
+    }
+    int last = lr.tokens.length - 1;
+    Token eof = lr.tokens[last];
+    ParseResult pr = parseTokens(file, lr.tokens, allowNative);
+    if (!pr.ok) {
+        return _emptyResultError(pr.file, pr.line, pr.column, pr.offset, pr.message);
+    }
+    ModuleInput mod = ModuleInput("main", "main", file, "", pr.program,
+        eof.line, eof.column, eof.offset);
+    List<ModuleInput> modules = [];
+    modules.add(mod);
+    return checkModules(modules);
+}

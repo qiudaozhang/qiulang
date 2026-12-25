@@ -1,0 +1,383 @@
+import std.test;
+import local.ast;
+import local.lexer;
+import local.parser;
+import local.checker;
+
+CheckResult _check(String src) {
+    return checkSource("check.qiu", src, false);
+}
+
+Node _nodeOf(CheckResult r, int index) {
+    return r.program.modules[0].program.nodes[index];
+}
+
+int _findNode(CheckResult r, String kind, String text, int start) {
+    Program p = r.program.modules[0].program;
+    int i = start;
+    while (i < p.nodes.length) {
+        Node n = p.nodes[i];
+        if (n.kind == kind && n.text == text) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+int _findKind(CheckResult r, String kind, int start) {
+    Program p = r.program.modules[0].program;
+    int i = start;
+    while (i < p.nodes.length) {
+        if (p.nodes[i].kind == kind) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+String _typeOf(CheckResult r, int index) {
+    return r.program.modules[0].types[index];
+}
+
+String _targetOf(CheckResult r, int index) {
+    return r.program.modules[0].targets[index];
+}
+
+int _flagsOf(CheckResult r, int index) {
+    return r.program.modules[0].flags[index];
+}
+
+String _rootOf(CheckResult r, int index) {
+    return r.program.modules[0].roots[index];
+}
+
+bool _has(List<String> items, String value) {
+    int i = 0;
+    while (i < items.length) {
+        if (items[i] == value) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+int _indexOfChecked(CheckResult r, String name) {
+    int i = 0;
+    while (i < r.program.checkedFunctions.length) {
+        if (r.program.checkedFunctions[i] == name) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+void _expectError(CheckResult r, int line, int column, String message) {
+    expect(!r.ok, "check should fail: " + message);
+    expectInt(r.line, line, "error line for " + message);
+    expectInt(r.column, column, "error column for " + message);
+    expectString(r.message, message, "error message");
+}
+
+void _expectMessage(CheckResult r, String message) {
+    expect(!r.ok, "check should fail: " + message);
+    expectString(r.message, message, "error message");
+}
+
+ModuleInput _moduleInput(String id, String kind, String file, String prefix,
+    String src, bool allowNative) {
+    LexResult lr = lexSource(file, src);
+    expect(lr.ok, "module lexes: " + file);
+    int last = lr.tokens.length - 1;
+    Token eof = lr.tokens[last];
+    ParseResult pr = parseTokens(file, lr.tokens, allowNative);
+    expect(pr.ok, "module parses: " + file + " " + pr.message);
+    return ModuleInput(id, kind, file, prefix, pr.program, eof.line, eof.column, eof.offset);
+}
+
+void testTypesAndAnnotations() {
+    String src = "class Box<T> { T value; }\nvoid main() {\n    int x = 1;\n    bool b = true;\n    String s = \"a\" + x + b;\n    int[] a = {1, 2};\n    byte[] raw = new byte[2];\n    List<int> xs = [1, x];\n    Map<String,int> m = {\"k\": x};\n    Box<String> box = Box(s);\n    println(box.value.length);\n}\n";
+    CheckResult r = _check(src);
+    expect(r.ok, "program checks: " + r.message);
+    expectInt(r.program.modules.length, 1, "one result module");
+    ModuleResult mr = r.program.modules[0];
+    expectInt(mr.types.length, mr.program.nodes.length, "annotation array size");
+    expectInt(r.program.checkedFunctions.length, 1, "only main has a body");
+    expectString(r.program.checkedFunctions[0], "main", "checked main");
+
+    int letX = _findNode(r, "Let", "x", 0);
+    expectString(_typeOf(r, letX), "int", "x type");
+    expectInt(_flagsOf(r, letX), 0, "x flags");
+    int intLit = _nodeOf(r, letX).children[1];
+    expectString(_typeOf(r, intLit), "int", "literal type");
+    expectString(_targetOf(r, intLit), "const", "literal target");
+
+    int letS = _findNode(r, "Let", "s", 0);
+    expectString(_typeOf(r, letS), "String", "s type");
+    int binaryS = _nodeOf(r, letS).children[1];
+    expectString(_typeOf(r, binaryS), "String", "string expression type");
+    expectString(_targetOf(r, binaryS), "string.concat", "string bool concat");
+
+    int letA = _findNode(r, "Let", "a", 0);
+    expectString(_typeOf(r, letA), "int[]", "array type");
+    int arrayLit = _nodeOf(r, letA).children[1];
+    expectString(_typeOf(r, arrayLit), "int[]", "array literal type");
+    expectString(_targetOf(r, arrayLit), "array.literal", "array literal target");
+
+    int letRaw = _findNode(r, "Let", "raw", 0);
+    expectString(_typeOf(r, letRaw), "byte[]", "byte array type");
+    expectInt(_flagsOf(r, letRaw), 4, "new byte array is resizable");
+    int newArray = _nodeOf(r, letRaw).children[1];
+    expectString(_targetOf(r, newArray), "array.alloc", "new array target");
+
+    int letXs = _findNode(r, "Let", "xs", 0);
+    expectString(_typeOf(r, letXs), "List<int>", "list type");
+    int listLit = _nodeOf(r, letXs).children[1];
+    expectString(_targetOf(r, listLit), "collection.literal", "list literal target");
+    int letM = _findNode(r, "Let", "m", 0);
+    expectString(_typeOf(r, letM), "Map<String,int>", "map type");
+    int mapLit = _nodeOf(r, letM).children[1];
+    expectString(_targetOf(r, mapLit), "collection.literal", "map literal target");
+
+    int letBox = _findNode(r, "Let", "box", 0);
+    expectString(_typeOf(r, letBox), "Box<String>", "box type");
+    int boxCall = _nodeOf(r, letBox).children[1];
+    expectString(_typeOf(r, boxCall), "Box<String>", "constructor expression");
+    expectString(_targetOf(r, boxCall), "Box<String>", "constructor target");
+    int valueField = _findNode(r, "Field", "value", letBox);
+    expect(valueField >= 0, "value field node");
+    expectString(_typeOf(r, valueField), "String", "field type");
+    expectString(_targetOf(r, valueField), "", "class field target");
+    int lengthField = _findNode(r, "Field", "length", 0);
+    expectString(_typeOf(r, lengthField), "int", "string length type");
+    expectString(_targetOf(r, lengthField), "String.length", "string length target");
+
+    expectInt(r.program.definedOrder.length, 3, "three defined types");
+    expectString(r.program.definedOrder[0], "List<int>", "first defined type");
+    expectString(r.program.definedOrder[1], "Map<String,int>", "second defined type");
+    expectString(r.program.definedOrder[2], "Box<String>", "third defined type");
+    expect(_has(r.program.managedOrder, "String"), "String is managed");
+    expect(_has(r.program.managedOrder, "List<int>"), "List is managed");
+    expect(_has(r.program.managedOrder, "Map<String,int>"), "Map is managed");
+    expect(_has(r.program.managedOrder, "Box<String>"), "Box<String> is managed");
+    expect(_rootOf(r, letBox) == "box", "let root");
+}
+
+void testGenericsAndInstances() {
+    String src = "T id<T>(T x) { return x; }\nclass Box<T> { T value; }\nvoid main() {\n    println(id(1));\n    println(id<String>(\"x\"));\n    Box<bool> b = Box(true);\n}\n";
+    CheckResult r = _check(src);
+    expect(r.ok, "generic program checks: " + r.message);
+    expectInt(r.program.checkedFunctions.length, 3, "main and two instances");
+    expectString(r.program.checkedFunctions[0], "main", "main checked first");
+    expectString(r.program.checkedFunctions[1], "id<int>", "int instance second");
+    expectString(r.program.checkedFunctions[2], "id<String>", "string instance third");
+    expectString(r.program.definedOrder[0], "Box<bool>", "box bool defined");
+    expectInt(r.program.managedOrder.length, 1, "only String managed for Box<bool>");
+    expectString(r.program.managedOrder[0], "String", "String managed");
+
+    CheckResult conflict = _check("T pick<T>(T a, T b) { return a; }\nvoid main() { pick(1, true); }");
+    _expectMessage(conflict, "类型参数 T 冲突，得到 int 和 bool");
+    CheckResult missing = _check("T make<T>() { return 1; }\nvoid main() { make(); }");
+    _expectMessage(missing, "无法推断类型参数 T");
+    CheckResult count = _check("void f<T>(T x) {}\nvoid main() { f<int, int>(1); }");
+    _expectMessage(count, "类型参数数量不匹配");
+    CheckResult nonGeneric = _check("void f(int x) {}\nvoid main() { f<int>(1); }");
+    _expectMessage(nonGeneric, "未定义变量 f");
+    CheckResult arrayBorrow = _check("T id<T>(T x) { return x; }\nvoid main() { int[] a = {1}; id(a); }");
+    _expectMessage(arrayBorrow, "泛型不能持有数组借用");
+    CheckResult body = _check("T bad<T>(T x) { int y = true; return x; }\nvoid main() { bad(1); }");
+    _expectMessage(body, "需要 int，得到 bool");
+}
+
+void testBorrowRules() {
+    CheckResult ok = _check("class P { int x; }\nvoid read(P a, P b) {}\nvoid main() { P p = P(1); read(p, p); }");
+    expect(ok.ok, "shared borrows can overlap: " + ok.message);
+
+    CheckResult conflict = _check("class P { int x; }\nvoid both(mut P a, mut P b) {}\nvoid main() { P p = P(1); both(p, p); }");
+    expect(!conflict.ok, "mutable borrows conflict");
+    expectString(conflict.message, "p 借用冲突", "borrow conflict message");
+    expect(conflict.hasRelated, "borrow conflict has related position");
+    expectString(conflict.relatedMessage, "注：此前的借用从这里开始", "borrow note");
+    expectInt(conflict.line, 3, "conflict line");
+    expect(conflict.column > conflict.relatedColumn, "related borrow precedes conflict");
+    expectInt(conflict.relatedLine, 3, "related line");
+
+    CheckResult nested = _check("class P { int x; }\nclass Pair { P a; P b; }\nint inc(mut P p) { return p.x; }\nvoid nested(P a, int b) {}\nvoid bad(mut Pair p) { nested(p.a, inc(p.b)); }\nvoid main() {}");
+    _expectMessage(nested, "p 借用冲突");
+
+    CheckResult readonly = _check("class P { int x; }\nvoid bad(P p) { p.x = 1; }\nvoid main() {}");
+    _expectMessage(readonly, "p 是只读借用或共享对象");
+    CheckResult arrayReadonly = _check("void bad(int[] a) { a[0] = 1; }\nvoid main() {}");
+    _expectMessage(arrayReadonly, "a 是只读借用或共享对象");
+    CheckResult listReadonly = _check("void bad(List<int> a) { a.add(1); }\nvoid main() {}");
+    _expectMessage(listReadonly, "a 是只读借用或共享对象");
+    CheckResult sharedReadonly = _check("class P { List<int> x; }\nvoid main() { shared P p = P(List<int>()); p.x.add(1); }");
+    _expectMessage(sharedReadonly, "p 是只读借用或共享对象");
+    CheckResult tempMut = _check("class P { int x; }\nvoid edit(mut P p) {}\nvoid main() { edit(P(1)); }");
+    _expectMessage(tempMut, "mut 需要可写变量，不能传入只读对象或临时值");
+    CheckResult sharedMut = _check("class P { int x; }\nvoid edit(mut P p) {}\nvoid main() { shared P p = P(1); edit(p); }");
+    _expectMessage(sharedMut, "mut 需要可写变量，不能传入只读对象或临时值");
+}
+
+void testCollectionsUpdate() {
+    String src = "void main() {\n    List<int> a = [1];\n    a.add(2);\n    a[0] = 3;\n    Map<String,int> m = {};\n    m[\"k\"] = 1;\n    println(a.get(0) + m.getOrDefault(\"k\", 0));\n    println(a.length); println(String(a.isEmpty()));\n}\n";
+    CheckResult r = _check(src);
+    expect(r.ok, "collection program checks: " + r.message);
+    expectInt(r.program.checkedFunctions.length, 1, "runtime fallback has no generated bodies");
+    expectString(r.program.checkedFunctions[0], "main", "main checked");
+    expectString(r.program.definedOrder[0], "List<int>", "List defined");
+    expectString(r.program.definedOrder[1], "Map<String,int>", "Map defined");
+    expect(_has(r.program.managedOrder, "List<int>"), "List managed");
+    expect(_has(r.program.managedOrder, "Map<String,int>"), "Map managed");
+
+    int getOrDefault = _findNode(r, "MethodCall", "getOrDefault", 0);
+    expect(getOrDefault >= 0, "getOrDefault node");
+    expectString(_typeOf(r, getOrDefault), "int", "getOrDefault type");
+    expectString(_targetOf(r, getOrDefault), "collection.getOrDefault", "getOrDefault target");
+    int isEmpty = _findNode(r, "MethodCall", "isEmpty", 0);
+    expectString(_typeOf(r, isEmpty), "bool", "isEmpty type");
+    expectString(_targetOf(r, isEmpty), "collection.isEmpty", "isEmpty target");
+    int length = _findNode(r, "Field", "length", 0);
+    expectString(_typeOf(r, length), "int", "length type");
+    expectString(_targetOf(r, length), "collection.size", "length target");
+
+    CheckResult elem = _check("void main(){List<int> a=[true];}");
+    _expectError(elem, 1, 13, "需要 int，得到 bool");
+    CheckResult mapKey = _check("void main(){Map<int,int> m={true:1};}");
+    _expectError(mapKey, 1, 13, "需要 int，得到 bool");
+    CheckResult readKey = _check("void main(){List<int> a=[1];println(a[true]);}");
+    _expectError(readKey, 1, 43, "需要 int，得到 bool");
+    CheckResult flat = _check("void main(){println([1]);}");
+    _expectError(flat, 1, 21, "需要表达式，得到 \"[\"");
+    CheckResult method = _check("void main(){List<int> a=[];a.nope();}");
+    _expectMessage(method, "List<int> 没有方法 nope");
+    CheckResult voidValue = _check("void main(){List<int> a=[];println(a.add(1));}");
+    expect(!voidValue.ok, "void method result cannot be used");
+    expectString(voidValue.message, "void 调用不能用作值", "void method message");
+}
+
+void testStringsAndNumbers() {
+    CheckResult ok = _check("void main(){println(-9223372036854775808);println(000123);String s=\"\\x41\\u4e2d\\U0001F600\\101\\n\";String b=\"\\303\\251\";}");
+    expect(ok.ok, "strings and integer bounds check: " + ok.message);
+    CheckResult overflow = _check("void main(){println(9223372036854775808);}");
+    _expectError(overflow, 1, 21, "整数超出 int64 范围");
+    CheckResult overflowUnary = _check("void main(){println(-9223372036854775809);}");
+    _expectError(overflowUnary, 1, 22, "整数超出 int64 范围");
+    CheckResult invalid = _check("void main(){String s=\"\\xff\";}");
+    _expectError(invalid, 1, 22, "无效 UTF-8 字符串");
+    CheckResult invalidOctal = _check("void main(){String s=\"\\377\";}");
+    _expectMessage(invalidOctal, "无效 UTF-8 字符串");
+    CheckResult stringClass = _check("class P{int x;}\nvoid main(){P p=P(1);println(String(p));}");
+    _expectMessage(stringClass, "String() 需要 int、bool 或 byte[]");
+}
+
+void testEntryReturnAndTypes() {
+    CheckResult noMain = _check("void f(){}");
+    _expectError(noMain, 1, 11, "入口应为 void main()");
+    CheckResult badRet = _check("int main(){return 0;}");
+    _expectError(badRet, 1, 5, "入口应为 void main()");
+    CheckResult genericMain = _check("void main<T>(){}");
+    _expectError(genericMain, 1, 6, "入口不能是泛型函数");
+    CheckResult missingReturn = _check("void main(){}\nint f(bool b){if(b){return 1;}}");
+    expect(!missingReturn.ok, "missing return path fails");
+    expectString(missingReturn.message, "函数 f 存在未返回值的路径", "missing return message");
+    expectInt(missingReturn.line, 2, "missing return line");
+
+    CheckResult early = _check("int f(bool b){if(b){return 1;}else{return 2;}}void main(){}");
+    expect(early.ok, "both branches return: " + early.message);
+
+    _expectMessage(_check("void f(Bad x){}void main(){}"), "未知类型 Bad");
+    _expectMessage(_check("void main(){List<int,int> a=[];}"), "List 需要 1 个类型参数");
+    _expectMessage(_check("void main(){Map<List<int>,int> a={};}"), "Map 键必须是 int、bool 或 String");
+    _expectMessage(_check("void main(){}class A{B b;}class B{A a;}"), "值类型 A 循环嵌套");
+    _expectMessage(_check("void main(){shared int a=1;}"), "shared 只支持类类型");
+    _expectMessage(_check("void main(){}void f(mut int x){}"), "mut 仅用于类、容器和数组参数");
+    _expectMessage(_check("void main(){Bad x=1;}"), "未定义变量 Bad");
+    _expectMessage(_check("void f<T>(mut T x){}void main(){int a=1;f(a);}"), "mut 仅用于类、容器和数组参数");
+    _expectMessage(_check("class P{int x;}class Box<T>{Map<T,int> m;}void main(){Box<P> b=Box(Map());}"), "Map 键必须是 int、bool 或 String");
+}
+
+void testModulesPrivacyAndErrors() {
+    ModuleInput mainMod = _moduleInput("main", "main", "main.qiu", "", "import local.lib;\nvoid main(){println(publicFn(1));}", false);
+    ModuleInput libMod = _moduleInput("local.lib", "local", "lib.qiu", "L", "int publicFn(int x){return _secret(x);}\nint _secret(int x){return x+1;}", false);
+    List<ModuleInput> modules = [mainMod, libMod];
+    CheckResult ok = checkModules(modules);
+    expect(ok.ok, "multi-module check: " + ok.message);
+    expectInt(ok.program.checkedFunctions.length, 3, "three checked functions");
+    expectString(ok.program.checkedFunctions[0], "main", "main first");
+    expectString(ok.program.checkedFunctions[1], "publicFn", "public function second");
+    expectString(ok.program.checkedFunctions[2], "_secret", "private function display third");
+
+    ModuleInput mainPrivate = _moduleInput("main", "main", "main.qiu", "", "void main(){println(_secret(1));}", false);
+    List<ModuleInput> privateModules = [mainPrivate, libMod];
+    CheckResult privateErr = checkModules(privateModules);
+    expect(!privateErr.ok, "private function is not visible");
+    expectString(privateErr.message, "未知函数或类 _secret", "private error message");
+    expectString(privateErr.file, "main.qiu", "private error file");
+
+    ModuleInput mainDup = _moduleInput("main", "main", "main.qiu", "", "void dup(){}\nvoid main(){}", false);
+    ModuleInput libDup = _moduleInput("local.lib", "local", "lib.qiu", "L", "void dup(){}", false);
+    List<ModuleInput> dupModules = [mainDup, libDup];
+    CheckResult dup = checkModules(dupModules);
+    expect(!dup.ok, "duplicate public declarations fail");
+    expectString(dup.message, "重复定义 dup", "duplicate message");
+    expect(dup.hasRelated, "duplicate has related note");
+    expectString(dup.relatedMessage, "注：首次定义在这里", "duplicate note");
+    expectString(dup.file, "lib.qiu", "duplicate reported in later module");
+    expectString(dup.relatedFile, "main.qiu", "duplicate related in first module");
+
+    ModuleInput mainEntry = _moduleInput("main", "main", "main.qiu", "", "void main(){}", false);
+    ModuleInput libEntry = _moduleInput("local.lib", "local", "lib.qiu", "L", "void main(){}", false);
+    List<ModuleInput> entryModules = [mainEntry, libEntry];
+    CheckResult entry = checkModules(entryModules);
+    expect(!entry.ok, "local main fails");
+    expectString(entry.message, "入口 main 只能定义在入口文件中", "local main message");
+    expectString(entry.file, "lib.qiu", "local main position");
+
+    ModuleInput mainType = _moduleInput("main", "main", "main.qiu", "", "void main(){}", false);
+    ModuleInput libType = _moduleInput("local.lib", "local", "lib.qiu", "L", "int bad(){return true;}", false);
+    List<ModuleInput> typeModules = [mainType, libType];
+    CheckResult typeErr = checkModules(typeModules);
+    expect(!typeErr.ok, "local body error fails");
+    expectString(typeErr.file, "lib.qiu", "local body error file");
+    expectInt(typeErr.line, 1, "local body error line");
+    expectString(typeErr.message, "需要 int，得到 bool", "local body error message");
+}
+
+void testSourcesBytesAndSharedAnnotations() {
+    byte[] invalidUtf8 = {255};
+    CheckResult bytes = checkBytes("bytes.qiu", invalidUtf8, false);
+    expect(!bytes.ok, "invalid UTF-8 bytes fail");
+    expectInt(bytes.line, 1, "lex error line");
+    expectInt(bytes.column, 1, "lex error column");
+    expectString(bytes.message, "invalid UTF-8 encoding", "lex error message");
+
+    CheckResult syntax = checkSource("parse.qiu", "void main(){int x=1}", false);
+    expect(!syntax.ok, "parse error propagates");
+    expectInt(syntax.line, 1, "parse error line");
+    expectInt(syntax.column, 20, "parse error column");
+    expectString(syntax.message, "需要 \";\"，得到 \"}\"", "parse error message");
+
+    CheckResult nativeRejected = checkSource("std/x.qiu", "int _native(int x);\nvoid main(){}", false);
+    expect(!nativeRejected.ok, "native declaration needs allowNative");
+    CheckResult nativeAllowed = checkSource("std/x.qiu", "int _native(int x);\nvoid main(){}", true);
+    expect(nativeAllowed.ok, "native declaration allowed: " + nativeAllowed.message);
+    expectInt(nativeAllowed.program.nativeFunctions.length, 1, "native recorded");
+    expectString(nativeAllowed.program.nativeFunctions[0], "_native", "native name");
+
+    String src = "class P { int x; }\nString take() { byte[] b = new byte[1]; b[0] = 65; return String(b); }\nString copy(byte[] p) { return String(p); }\nvoid main() { P p = P(1); shared P s = p; shared P t = s; }\n";
+    CheckResult r = _check(src);
+    expect(r.ok, "shared and byte string source checks: " + r.message);
+    expectInt(r.program.checkedFunctions.length, 3, "three function bodies");
+    expectString(r.program.checkedFunctions[0], "take", "take first");
+    expectString(r.program.checkedFunctions[1], "copy", "copy second");
+    expectString(r.program.checkedFunctions[2], "main", "main third");
+    int firstCall = _findNode(r, "StringCall", "String", 0);
+    int secondCall = _findNode(r, "StringCall", "String", firstCall + 1);
+    expect(firstCall >= 0 && secondCall >= 0, "two String calls");
+    expectString(_targetOf(r, firstCall), "string.bytes.take", "local bytes are taken on direct return");
+    expectString(_targetOf(r, secondCall), "string.bytes.copy", "borrowed bytes are copied");
+    int sharedNew = _findNode(r, "SharedLet", "s", 0);
+    int sharedAlias = _findNode(r, "SharedLet", "t", 0);
+    expectString(_targetOf(r, sharedNew), "shared.new", "fresh shared binding");
+    expectString(_targetOf(r, sharedAlias), "shared.alias", "shared alias binding");
+    expectInt(_flagsOf(r, sharedNew), 3, "shared binding is readonly and shared");
+    expectInt(_flagsOf(r, sharedAlias), 3, "shared alias flags");
+    int letB = _findNode(r, "Let", "b", 0);
+    expectInt(_flagsOf(r, letB), 4, "local new byte array resizable");
+}

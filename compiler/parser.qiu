@@ -154,12 +154,12 @@ Token _name(mut _Parser p) {
 }
 
 int _emit(mut _Parser p, String kind, Token at, String text, bool flag, List<int> children) {
-    p.nodes.add(Node(kind, p.file, at.line, at.column, at.offset, text, flag, children));
+    p.nodes.add(Node(kind, p.file, at.line, at.column, at.offset, text, flag, children, 0, 0, 0));
     return p.nodes.length - 1;
 }
 
 int _emitAt(mut _Parser p, String kind, int line, int column, int offset, String text, bool flag, List<int> children) {
-    p.nodes.add(Node(kind, p.file, line, column, offset, text, flag, children));
+    p.nodes.add(Node(kind, p.file, line, column, offset, text, flag, children, 0, 0, 0));
     return p.nodes.length - 1;
 }
 
@@ -808,12 +808,18 @@ int _parsePostfix(mut _Parser p, int expr) {
             if (_eat(p, "[")) {
                 int index = _parseExpr(p, 1);
                 if (p.failed) { return -1; }
+                Token close = _peek(p);
                 _need(p, "]");
                 if (p.failed) { return -1; }
                 List<int> kids = [];
                 kids.add(expr);
                 kids.add(index);
                 expr = _emit(p, "Index", open, "", false, kids);
+                Node indexNode = p.nodes[expr];
+                indexNode.endLine = close.line;
+                indexNode.endColumn = close.column;
+                indexNode.endOffset = close.offset;
+                p.nodes[expr] = indexNode;
             } else {
                 more = false;
             }

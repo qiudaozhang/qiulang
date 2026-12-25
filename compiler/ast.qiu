@@ -30,7 +30,7 @@
 //   Call             text: function or class name; children: Type* then arguments
 //   MethodCall       text: method name; children: [receiver, arguments...]
 //   Field            text: field name; children: [receiver]
-//   Index            children: [receiver, index]
+//   Index            children: [receiver, index]; end* is the closing bracket
 //   StringCall       children: [argument]
 //   CollectionEmpty  text: type spelling; children: [Type] for List<T>()/Map<K,V>()
 //   ListLit          children: elements
@@ -47,6 +47,10 @@ class Node {
     String text;
     bool flag;
     List<int> children;
+    // Optional secondary position (closing bracket for Index); zero when unused.
+    int endLine;
+    int endColumn;
+    int endOffset;
 }
 
 class Program {
