@@ -40,12 +40,50 @@ class ModuleResult {
     List<int> flags;
 }
 
+class CheckedFunction {
+    String key;
+    int module;
+    int node;
+    int body;
+    bool native;
+    String ret;
+    List<String> params;
+    List<String> paramNames;
+    List<int> paramMut;
+    List<int> annNodes;
+    List<String> annTypes;
+    List<String> annTargets;
+    List<String> annRoots;
+    List<int> annFlags;
+}
+
+class CheckedClass {
+    String key;
+    List<String> fieldNames;
+    List<String> fieldTypes;
+}
+
+class CheckedNative {
+    String key;
+    int module;
+    int node;
+}
+
 class CheckedProgram {
     List<ModuleResult> modules;
     List<String> checkedFunctions;
     List<String> definedOrder;
     List<String> managedOrder;
     List<String> nativeFunctions;
+    // Structured internal-name metadata for later compiler stages. Names and
+    // types here keep module private prefixes and are not display strings.
+    List<CheckedFunction> functions;
+    List<CheckedFunction> bodies;
+    List<CheckedClass> classes;
+    List<CheckedNative> natives;
+    List<String> rawDefinedOrder;
+    List<String> rawManagedOrder;
+    List<String> modulePrefixes;
 }
 
 class CheckResult {
@@ -170,6 +208,17 @@ class _Diag {
     String relMessage;
 }
 
+class _BodyAnn {
+    int func;
+    int module;
+    List<int> nodes;
+    List<String> types;
+    List<String> targets;
+    List<String> roots;
+    List<int> flags;
+    Map<String, int> index;
+}
+
 class _Checker {
     List<ModuleInput> modules;
     List<_ClassDef> classes;
@@ -198,6 +247,8 @@ class _Checker {
     List<_Loan> loans;
     int stringReturnNode;
     _Diag diag;
+    List<_BodyAnn> bodyAnns;
+    int currentBody;
 }
 
 _Diag _noDiag() {
@@ -246,10 +297,11 @@ _Checker _newChecker(List<ModuleInput> modules) {
     Map<String, String> env = {};
     List<List<_Local>> scopes = [];
     List<_Loan> loans = [];
+    List<_BodyAnn> bodyAnns = [];
     return _Checker(modules, classes, funcs, order, queue, checked,
         definedOrder, managedOrder, classTemplates, classMap, funcTemplates,
         instances, defined, defining, managed, nativeFunctions, results, -1, 0,
-        0, env, "", -1, scopes, loans, -1, _noDiag());
+        0, env, "", -1, scopes, loans, -1, _noDiag(), bodyAnns, -1);
 }
 
 int _flagReadonly() { return 1; }
@@ -482,6 +534,37 @@ void _annotate(mut _Checker c, int mi, int ni, _Value v, String target) {
     r.roots = roots;
     r.flags = flags;
     c.results[mi] = r;
+    if (c.currentBody >= 0 && c.bodyAnns[c.currentBody].module == mi) {
+        _BodyAnn a = c.bodyAnns[c.currentBody];
+        Map<String, int> idx = a.index;
+        String key = String(ni);
+        int pos = -1;
+        if (idx.containsKey(key)) { pos = idx[key]; }
+        if (pos < 0) {
+            pos = a.nodes.length;
+            a.nodes.add(ni);
+            a.types.add(v.typ);
+            a.targets.add(target);
+            a.roots.add(v.root);
+            a.flags.add(f);
+            idx[key] = pos;
+        } else {
+            List<String> atypes = a.types;
+            List<String> atargets = a.targets;
+            List<String> aroots = a.roots;
+            List<int> aflags = a.flags;
+            atypes[pos] = v.typ;
+            if (target.length > 0) { atargets[pos] = target; }
+            aroots[pos] = v.root;
+            aflags[pos] = f;
+            a.types = atypes;
+            a.targets = atargets;
+            a.roots = aroots;
+            a.flags = aflags;
+        }
+        a.index = idx;
+        c.bodyAnns[c.currentBody] = a;
+    }
 }
 
 void _failCur(mut _Checker c, int ni, String message) {
@@ -2427,7 +2510,10 @@ void _checkAssign(mut _Checker c, int ni) {
         _TypeParts parts = _splitType(lv.containerType);
         String op = "set";
         if (parts.base == "Map") { op = "put"; }
-        _collectionInvokeCur(c, ni, lv.containerType, op, "void");
+        _InvokeResult inv = _collectionInvokeCur(c, ni, lv.containerType, op, "void");
+        if (!c.diag.failed) {
+            _annotateCur(c, ni, _Value("void", "", false, false, false), inv.target);
+        }
         return;
     }
     if (lv.kind == "ident" || lv.kind == "field") {
@@ -2715,6 +2801,16 @@ void _checkFunctionBody(mut _Checker c, int fi) {
     c.scopes = [];
     c.loans = [];
     c.stringReturnNode = -1;
+    List<int> annNodes = [];
+    List<String> annTypes = [];
+    List<String> annTargets = [];
+    List<String> annRoots = [];
+    List<int> annFlags = [];
+    Map<String, int> annIndex = {};
+    _BodyAnn ann = _BodyAnn(fi, d.module, annNodes, annTypes, annTargets,
+        annRoots, annFlags, annIndex);
+    c.bodyAnns.add(ann);
+    c.currentBody = c.bodyAnns.length - 1;
     _pushScope(c);
     int i = 0;
     while (i < d.paramNames.length) {
@@ -2735,6 +2831,7 @@ void _checkFunctionBody(mut _Checker c, int fi) {
     }
     c.scopes = [];
     c.loans = [];
+    c.currentBody = -1;
 }
 
 void _checkQueue(mut _Checker c) {
@@ -2746,13 +2843,25 @@ void _checkQueue(mut _Checker c) {
     }
 }
 
-CheckResult _emptyResultError(String file, int line, int column, int offset, String message) {
+CheckedProgram _emptyCheckedProgram() {
     List<ModuleResult> mods = [];
     List<String> names = [];
     List<String> types = [];
     List<String> managed = [];
     List<String> native = [];
-    CheckedProgram prog = CheckedProgram(mods, names, types, managed, native);
+    List<CheckedFunction> functions = [];
+    List<CheckedFunction> bodies = [];
+    List<CheckedClass> classes = [];
+    List<CheckedNative> natives = [];
+    List<String> rawDefined = [];
+    List<String> rawManaged = [];
+    List<String> prefixes = [];
+    return CheckedProgram(mods, names, types, managed, native,
+        functions, bodies, classes, natives, rawDefined, rawManaged, prefixes);
+}
+
+CheckResult _emptyResultError(String file, int line, int column, int offset, String message) {
+    CheckedProgram prog = _emptyCheckedProgram();
     return CheckResult(false, file, line, column, offset, message,
         false, "", 0, 0, 0, "", prog);
 }
@@ -2815,7 +2924,100 @@ CheckedProgram _successProgram(mut _Checker c) {
         native.add(_stripAllPrefixes(c, c.nativeFunctions[i]));
         i = i + 1;
     }
-    return CheckedProgram(mods, checked, defined, managed, native);
+    List<CheckedFunction> functions = [];
+    i = 0;
+    while (i < c.funcs.length) {
+        _FuncDef d = c.funcs[i];
+        if (!d.genericTemplate) {
+            List<int> noNodes = [];
+            List<String> noTypes = [];
+            List<String> noTargets = [];
+            List<String> noRoots = [];
+            List<int> noFlags = [];
+            List<String> pnames = [];
+            int pi = 0;
+            while (pi < d.paramNames.length) {
+                String pn = d.paramNames[pi];
+                if (_startsWith(pn, "_") && d.prefix.length > 0) { pn = d.prefix + pn; }
+                pnames.add(pn);
+                pi = pi + 1;
+            }
+            functions.add(CheckedFunction(d.key, d.module, d.node, d.bodyNode,
+                d.native, d.concreteRet, d.concreteParams, pnames, d.paramMut,
+                noNodes, noTypes, noTargets, noRoots, noFlags));
+        }
+        i = i + 1;
+    }
+    List<CheckedFunction> bodies = [];
+    i = 0;
+    while (i < c.bodyAnns.length) {
+        _BodyAnn a = c.bodyAnns[i];
+        _FuncDef d = c.funcs[a.func];
+        List<String> pnames = [];
+        int pi = 0;
+        while (pi < d.paramNames.length) {
+            String pn = d.paramNames[pi];
+            if (_startsWith(pn, "_") && d.prefix.length > 0) { pn = d.prefix + pn; }
+            pnames.add(pn);
+            pi = pi + 1;
+        }
+        CheckedFunction f = CheckedFunction(d.key, d.module, d.node, d.bodyNode,
+            d.native, d.concreteRet, d.concreteParams, pnames, d.paramMut,
+            a.nodes, a.types, a.targets, a.roots, a.flags);
+        bodies.add(f);
+        i = i + 1;
+    }
+    List<CheckedClass> classes = [];
+    i = 0;
+    while (i < c.classes.length) {
+        _ClassDef cl = c.classes[i];
+        List<String> fnames = [];
+        int fi = 0;
+        while (fi < cl.fieldNames.length) {
+            String fn = cl.fieldNames[fi];
+            if (_startsWith(fn, "_") && cl.prefix.length > 0) { fn = cl.prefix + fn; }
+            fnames.add(fn);
+            fi = fi + 1;
+        }
+        classes.add(CheckedClass(cl.key, fnames, cl.fieldTypes));
+        i = i + 1;
+    }
+    List<CheckedNative> natives = [];
+    i = 0;
+    while (i < c.nativeFunctions.length) {
+        String key = c.nativeFunctions[i];
+        int j = 0;
+        bool found = false;
+        while (j < c.funcs.length && !found) {
+            _FuncDef d = c.funcs[j];
+            if (d.key == key) {
+                natives.add(CheckedNative(key, d.module, d.node));
+                found = true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    List<String> rawDefined = [];
+    i = 0;
+    while (i < c.definedOrder.length) {
+        rawDefined.add(c.definedOrder[i]);
+        i = i + 1;
+    }
+    List<String> rawManaged = [];
+    i = 0;
+    while (i < c.managedOrder.length) {
+        rawManaged.add(c.managedOrder[i]);
+        i = i + 1;
+    }
+    List<String> prefixes = [];
+    i = 0;
+    while (i < c.modules.length) {
+        prefixes.add(c.modules[i].prefix);
+        i = i + 1;
+    }
+    return CheckedProgram(mods, checked, defined, managed, native,
+        functions, bodies, classes, natives, rawDefined, rawManaged, prefixes);
 }
 
 CheckResult _successResult(mut _Checker c) {

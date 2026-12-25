@@ -1,0 +1,2727 @@
+// Qiu implementation of typed intermediate representation construction,
+// verification, reachability and dumping. It consumes a successful
+// CheckedProgram from compiler/checker.qiu and mirrors the Go IR frontend:
+// slot naming, evaluation order, temporary lifetimes, guard unwinding, source
+// positions and the deterministic emit-ir text format.
+
+import local.ast;
+import local.checker;
+
+class IrInstr {
+    String file;
+    int line;
+    int column;
+    int offset;
+    String op;
+    String dst;
+    String typ;
+    String callee;
+    String field;
+    List<String> args;
+}
+
+class IrFunction {
+    String key;
+    String ret;
+    String file;
+    int line;
+    int column;
+    int offset;
+    bool native;
+    bool hasBody;
+    List<String> paramNames;
+    List<String> paramTypes;
+    List<int> paramMut;
+    List<IrInstr> code;
+}
+
+class IrClass {
+    String key;
+    List<String> fieldNames;
+    List<String> fieldTypes;
+}
+
+class IrCallback {
+    String from;
+    List<String> to;
+}
+
+class IrProgram {
+    List<IrFunction> functions;
+    List<IrFunction> natives;
+    List<IrFunction> all;
+    List<IrClass> classes;
+    List<String> managed;
+    List<String> definedOrder;
+}
+
+class IrResult {
+    bool ok;
+    String message;
+    IrProgram program;
+}
+
+class IrReachResult {
+    bool ok;
+    String message;
+    Map<String, bool> reachable;
+    List<String> order;
+}
+
+class _TypeParts {
+    String base;
+    List<String> args;
+}
+
+class _Pos {
+    String file;
+    int line;
+    int column;
+    int offset;
+}
+
+class _Val {
+    String typ;
+    String code;
+    String root;
+    bool isShared;
+    bool localBytes;
+    String checkedIndex;
+    bool byteElement;
+}
+
+class _Ann {
+    String typ;
+    String target;
+    String root;
+    int flags;
+}
+
+class _Gen {
+    CheckedProgram checked;
+    Program program;
+    CheckedFunction fn;
+    String file;
+    String prefix;
+    List<String> annTypes;
+    List<String> annTargets;
+    List<String> annRoots;
+    List<int> annFlags;
+    Map<String, int> annIndex;
+    List<CheckedFunction> functions;
+    Map<String, int> funcMap;
+    List<IrClass> classes;
+    Map<String, int> classMap;
+    Map<String, int> managedMap;
+    List<IrInstr> code;
+    int id;
+    int pending;
+    List<int> drops;
+    bool failed;
+    String error;
+}
+
+IrProgram _emptyIrProgram() {
+    List<IrFunction> functions = [];
+    List<IrFunction> natives = [];
+    List<IrFunction> all = [];
+    List<IrClass> classes = [];
+    List<String> managed = [];
+    List<String> defined = [];
+    return IrProgram(functions, natives, all, classes, managed, defined);
+}
+
+IrResult _irFail(String message) {
+    return IrResult(false, message, _emptyIrProgram());
+}
+
+_Pos _posNode(Node n) {
+    return _Pos(n.file, n.line, n.column, n.offset);
+}
+
+_Pos _posEnd(Node n) {
+    return _Pos(n.file, n.endLine, n.endColumn, n.endOffset);
+}
+
+_Pos _posAux(Node n) {
+    return _Pos(n.file, n.auxLine, n.auxColumn, n.auxOffset);
+}
+
+_Pos _posElse(Node n) {
+    return _Pos(n.file, n.elseLine, n.elseColumn, n.elseOffset);
+}
+
+_Pos _posParen(Node n) {
+    return _Pos(n.file, n.parenLine, n.parenColumn, n.parenOffset);
+}
+
+_Pos _posRel(Node n, int line, int column, int offset) {
+    return _Pos(n.file, line, column, offset);
+}
+
+_Val _mkVal(String typ, String code, String root) {
+    return _Val(typ, code, root, false, false, "", false);
+}
+
+_Val _mkValFlags(String typ, String code, String root, bool isShared, bool localBytes) {
+    return _Val(typ, code, root, isShared, localBytes, "", false);
+}
+
+_Ann _noAnn() {
+    return _Ann("", "", "", 0);
+}
+
+bool _isPrimitive(String s) {
+    return s == "int" || s == "bool" || s == "String";
+}
+
+bool _isScalar(String s) {
+    return s == "int" || s == "bool";
+}
+
+bool _isArrayType(String s) {
+    return s == "int[]" || s == "byte[]";
+}
+
+bool _hasPrefix(String s, String prefix) {
+    if (prefix.byteLength > s.byteLength) { return false; }
+    int i = 0;
+    while (i < prefix.byteLength) {
+        if (s.byteAt(i) != prefix.byteAt(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+String _stripPrefix(String s, String prefix) {
+    if (!_hasPrefix(s, prefix)) { return s; }
+    return s.byteSlice(prefix.byteLength, s.byteLength);
+}
+
+_TypeParts _splitType(String s) {
+    int open = -1;
+    int i = 0;
+    while (i < s.byteLength) {
+        if (s.byteAt(i) == 60) {
+            open = i;
+            i = s.byteLength;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (open < 0) {
+        List<String> none = [];
+        return _TypeParts(s, none);
+    }
+    int depth = 0;
+    int start = open + 1;
+    List<String> parts = [];
+    int j = start;
+    while (j < s.byteLength) {
+        int ch = s.byteAt(j);
+        if (ch == 60) {
+            depth = depth + 1;
+        } else {
+            if (ch == 62) {
+                if (depth == 0) {
+                    parts.add(s.byteSlice(start, j));
+                    return _TypeParts(s.byteSlice(0, open), parts);
+                }
+                depth = depth - 1;
+            } else {
+                if (ch == 44 && depth == 0) {
+                    parts.add(s.byteSlice(start, j));
+                    start = j + 1;
+                }
+            }
+        }
+        j = j + 1;
+    }
+    List<String> none = [];
+    return _TypeParts(s, none);
+}
+
+bool _isContainer(String s) {
+    return _hasPrefix(s, "List<") || _hasPrefix(s, "Map<");
+}
+
+String _joinArgs(List<String> args) {
+    String out = "";
+    int i = 0;
+    while (i < args.length) {
+        if (i > 0) { out = out + ","; }
+        out = out + args[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+String _joinType(String base, List<String> args) {
+    if (args.length == 0) { return base; }
+    return base + "<" + _joinArgs(args) + ">";
+}
+
+String _normalizeInt(String text) {
+    int i = 0;
+    while (i < text.byteLength && text.byteAt(i) == 48) { i = i + 1; }
+    if (i >= text.byteLength) { return "0"; }
+    return text.byteSlice(i, text.byteLength);
+}
+
+bool _managedType(_Gen g, String typ) {
+    return g.managedMap.containsKey(typ);
+}
+
+bool _temporary(_Gen g, String op, String typ) {
+    if (op == "class.field") { return false; }
+    if (_managedType(g, typ) && typ != "String") {
+        return _hasPrefix(op, "collection.") || op == "class.new" || op == "class.copy" || op == "call";
+    }
+    return typ == "String" && op != "string.literal" && op != "string.local.retain" && op != "string.return.retain";
+}
+
+void _addInstr(mut _Gen g, _Pos p, String op, String dst, String typ, String callee, String field, List<String> args) {
+    IrInstr ins = IrInstr(p.file, p.line, p.column, p.offset, op, dst, typ, callee, field, args);
+    g.code.add(ins);
+}
+
+void _fail(mut _Gen g, String message) {
+    if (g.failed) { return; }
+    g.failed = true;
+    g.error = message;
+}
+
+_Val _resultList(mut _Gen g, _Pos p, String op, String typ, List<String> args) {
+    String dst = "";
+    if (typ != "void") {
+        g.id = g.id + 1;
+        dst = "t" + String(g.id);
+    }
+    _addInstr(g, p, op, dst, typ, "", "", args);
+    if (_temporary(g, op, typ)) { g.pending = g.pending + 1; }
+    return _Val(typ, dst, "", false, false, "", false);
+}
+
+_Val _result0(mut _Gen g, _Pos p, String op, String typ) {
+    List<String> args = [];
+    return _resultList(g, p, op, typ, args);
+}
+
+_Val _result1(mut _Gen g, _Pos p, String op, String typ, String a0) {
+    List<String> args = [];
+    args.add(a0);
+    return _resultList(g, p, op, typ, args);
+}
+
+_Val _result2(mut _Gen g, _Pos p, String op, String typ, String a0, String a1) {
+    List<String> args = [];
+    args.add(a0);
+    args.add(a1);
+    return _resultList(g, p, op, typ, args);
+}
+
+_Val _result3(mut _Gen g, _Pos p, String op, String typ, String a0, String a1, String a2) {
+    List<String> args = [];
+    args.add(a0);
+    args.add(a1);
+    args.add(a2);
+    return _resultList(g, p, op, typ, args);
+}
+
+_Val _resultField1(mut _Gen g, _Pos p, String op, String typ, String field, String a0) {
+    String dst = "";
+    if (typ != "void") {
+        g.id = g.id + 1;
+        dst = "t" + String(g.id);
+    }
+    List<String> args = [];
+    args.add(a0);
+    _addInstr(g, p, op, dst, typ, "", field, args);
+    if (_temporary(g, op, typ)) { g.pending = g.pending + 1; }
+    return _Val(typ, dst, "", false, false, "", false);
+}
+
+_Val _resultCall(mut _Gen g, _Pos p, String callee, String typ, List<String> args) {
+    String dst = "";
+    if (typ != "void") {
+        g.id = g.id + 1;
+        dst = "t" + String(g.id);
+    }
+    _addInstr(g, p, "call", dst, typ, callee, "", args);
+    if (_temporary(g, "call", typ)) { g.pending = g.pending + 1; }
+    return _Val(typ, dst, "", false, false, "", false);
+}
+
+void _record0(mut _Gen g, _Pos p, String op) {
+    List<String> none = [];
+    _addInstr(g, p, op, "", "", "", "", none);
+}
+
+void _recordDst(mut _Gen g, _Pos p, String op, String dst, String typ) {
+    List<String> none = [];
+    _addInstr(g, p, op, dst, typ, "", "", none);
+}
+
+void _flush(mut _Gen g, int mark, _Pos p) {
+    while (g.pending > mark) {
+        _record0(g, p, "temp.drop");
+        g.pending = g.pending - 1;
+    }
+}
+
+void _release(mut _Gen g, int start, _Pos p) {
+    int i = start;
+    while (i < g.drops.length) {
+        int count = g.drops[i];
+        int j = 0;
+        while (j < count) {
+            _record0(g, p, "guard.drop");
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+void _dropLocal(mut _Gen g) {
+    List<int> ds = g.drops;
+    if (ds.length == 0) { return; }
+    ds.remove(ds.length - 1);
+    g.drops = ds;
+}
+
+void _addLocalGuard(mut _Gen g) {
+    List<int> ds = g.drops;
+    int last = ds.length - 1;
+    ds[last] = ds[last] + 1;
+    g.drops = ds;
+}
+
+void _pushGuardFrame(mut _Gen g) {
+    List<int> ds = g.drops;
+    ds.add(0);
+    g.drops = ds;
+}
+
+
+int _hexValue(int ch) {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 97 && ch <= 102) { return ch - 97 + 10; }
+    if (ch >= 65 && ch <= 70) { return ch - 65 + 10; }
+    return -1;
+}
+
+int _emitRune(mut byte[] out, int used, int value) {
+    if (value < 0 || value > 1114111 || (value >= 55296 && value <= 57343)) {
+        return -1;
+    }
+    if (value < 128) {
+        out[used] = value;
+        return used + 1;
+    }
+    if (value < 2048) {
+        out[used] = 192 + value / 64;
+        out[used + 1] = 128 + value % 64;
+        return used + 2;
+    }
+    if (value < 65536) {
+        out[used] = 224 + value / 4096;
+        out[used + 1] = 128 + (value / 64) % 64;
+        out[used + 2] = 128 + value % 64;
+        return used + 3;
+    }
+    out[used] = 240 + value / 262144;
+    out[used + 1] = 128 + (value / 4096) % 64;
+    out[used + 2] = 128 + (value / 64) % 64;
+    out[used + 3] = 128 + value % 64;
+    return used + 4;
+}
+
+String _decodeLiteral(String raw) {
+    int n = raw.byteLength;
+    byte[] out = new byte[n];
+    int used = 0;
+    int i = 1;
+    while (i < n - 1) {
+        int c = raw.byteAt(i);
+        i = i + 1;
+        if (c != 92) {
+            out[used] = c;
+            used = used + 1;
+        } else {
+            int e = raw.byteAt(i);
+            i = i + 1;
+            if (e == 97) { out[used] = 7; used = used + 1; }
+            if (e == 98) { out[used] = 8; used = used + 1; }
+            if (e == 102) { out[used] = 12; used = used + 1; }
+            if (e == 110) { out[used] = 10; used = used + 1; }
+            if (e == 114) { out[used] = 13; used = used + 1; }
+            if (e == 116) { out[used] = 9; used = used + 1; }
+            if (e == 118) { out[used] = 11; used = used + 1; }
+            if (e == 92) { out[used] = 92; used = used + 1; }
+            if (e == 34) { out[used] = 34; used = used + 1; }
+            if (e == 39) { out[used] = 39; used = used + 1; }
+            if (e == 120) {
+                int h1 = _hexValue(raw.byteAt(i));
+                int h2 = _hexValue(raw.byteAt(i + 1));
+                out[used] = h1 * 16 + h2;
+                used = used + 1;
+                i = i + 2;
+            }
+            if (e == 117 || e == 85) {
+                int digits = 4;
+                if (e == 85) { digits = 8; }
+                int value = 0;
+                int d = 0;
+                while (d < digits) {
+                    value = value * 16 + _hexValue(raw.byteAt(i + d));
+                    d = d + 1;
+                }
+                i = i + digits;
+                used = _emitRune(out, used, value);
+            }
+            if (e >= 48 && e <= 55) {
+                int o1 = raw.byteAt(i) - 48;
+                int o2 = raw.byteAt(i + 1) - 48;
+                out[used] = (e - 48) * 64 + o1 * 8 + o2;
+                used = used + 1;
+                i = i + 2;
+            }
+        }
+    }
+    out.resize(used);
+    return String(out);
+}
+
+int _printCharValue(int ch) {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 65 && ch <= 90) { return ch - 65 + 10; }
+    if (ch >= 97 && ch <= 122) { return ch - 97 + 36; }
+    if (ch == 45) { return 62; }
+    if (ch == 95) { return 63; }
+    return 0;
+}
+
+int _printValue(String table, int index) {
+    int pos = index * 5;
+    int value = 0;
+    int i = 0;
+    while (i < 5) {
+        value = value * 64 + _printCharValue(table.byteAt(pos + i));
+        i = i + 1;
+    }
+    return value;
+}
+
+bool _isPrintRune(int r) {
+    if (r < 0 || r > 1114111) { return false; }
+    if (r < 128) { return r >= 32 && r <= 126; }
+    String table = "0000W0001-0002X0002i0002k000Dt000Dw000D_000E4000EA000EC000EC000EE000EX000EZ000Kl000Kn000LM000LP000MA000MD000MF000MH000N7000NG000Ng000Nl000Nq000O6000OR000OT000RS000RU000SD000SG000TA000TD000Un000V0000Vw000Vz000Wj000Wm000W-000X0000XR000XU000XU000XW000Xg000Xm000YF000YN000ZX000ZZ000c3000c5000cC000cF000cG000cJ000ce000cg000cm000co000co000cs000cv000cy000d4000d7000d8000dB000dE000dN000dN000dS000dT000dV000dZ000dc000d-000e1000e3000e5000eA000eF000eG000eJ000ee000eg000em000eo000ep000er000es000eu000ev000ey000ey000e-000f2000f7000f8000fB000fD000fH000fH000fP000fS000fU000fU000fc000fs000g1000g3000g5000gD000gF000gH000gJ000ge000gg000gm000go000gp000gr000gv000gy000h5000h7000h9000hB000hD000hG000hG000hW000hZ000hc000hn000hv000h_000i1000i3000i5000iC000iF000iG000iJ000ie000ig000im000io000ip000ir000iv000iy000j4000j7000j8000jB000jD000jL000jN000jS000jT000jV000jZ000jc000jt000k2000k3000k5000kA000kE000kG000kI000kL000kP000kQ000kS000kS000kU000kV000kZ000ka000ke000kg000kk000kv000k-000l2000l6000l8000lA000lD000lG000lG000lN000lN000lc000lw000m0000mC000mE000mG000mI000me000mg000mv000my000n4000n6000n8000nA000nD000nL000nM000nO000nQ000nS000nT000nW000nZ000nc000nl000nt000oC000oE000oG000oI000oe000og000op000or000ov000oy000p4000p6000p8000pA000pD000pL000pM000pS000pU000pW000pZ000pc000pl000pn000pp000q0000qC000qE000qG000qI000r4000r6000r8000rA000rF000rK000rZ000rc000r_000s1000s3000s5000sM000sQ000sn000sp000sx000sz000sz000t0000t6000tA000tA000tF000tK000tM000tM000tO000tV000tc000tl000to000tq000u1000uw000u_000vR000w1000w2000w4000w4000w6000wA000wC000wZ000wb000wb000wd000wz000x0000x4000x6000x6000x8000xE000xG000xP000xS000xV000y0000z7000z9000zi000zn000-N000-P000-y000--000_C000_E000_Q001000013500137001370013D0013D0013G001980019A0019D0019G0019M0019O0019O0019Q0019T0019W001A8001AA001AD001AG001Am001Ao001Ar001Au001A-001B0001B0001B2001B5001B8001BM001BO001CG001CI001CL001CO001DQ001DT001Dy001E0001EP001EW001Fr001Fu001Fz001G0001P_001Q1001QS001QW001Ru001S0001SL001SV001Ss001T0001TJ001TW001Ti001Tk001Tm001To001Tp001U0001VT001VW001Vf001Vm001Vv001W0001WD001WF001WP001WW001Xu001Y0001Yg001Ym001Zr001a0001aU001aW001ah001am001ax001b0001b0001b4001bj001bm001bq001c0001ch001cm001d9001dG001dQ001dU001eR001eU001fU001fW001fy001f_001g9001gG001gP001gW001gj001gm001hT001hW001hh001i0001jC001jE001lp001ly001mt001mx001n9001nD001oA001oG001ow001oz001p7001pG001pw001q0001yL001yO001yT001yW001z5001z8001zD001zG001zN001zP001zP001zR001zR001zT001zT001zV001zz001-0001-q001-s001_4001_6001_J001_M001_R001_T001_l001_o001_q001_s001_-0020G0020d0020m0021U0021m0021n0021q0022E0022G0022S0022W002310023G0023m002400026B0026G002Gf002H0002HA002HW002jp002js002pp002pv002qb002qd002qd002qj002qj002qm002rd002rl002rm002r_002sM002sW002sc002se002sk002sm002ss002su002s-002t0002t6002t8002tE002tG002tM002tO002tU002tW002vT002w0002wP002wR002xp002y0002_L002_m002__003010030_003110032M0032P0033_003450034l0034n0036E0036G0037b0037l0038U0038W00AIC00AIG00AJ600AJG00AOh00AP000ARt00AS000AVS00AVn00AWi00AWm00AWv00AX000AXt00AY000AZ500AZE00AZP00AZW00AbJ00AbV00Aby00Ac000AdD00AdF00AdP00AdU00Ad-00Ae000Aes00Af000AfD00AfG00AfP00AfS00Ah200AhR00Ahs00Ai100Ai600Ai900AiE00AiH00AiM00AiW00Aic00Aie00Aik00Aim00Ajh00Ajm00Alj00Alm00Alv00Am000DUZ00DUm00DV600DVB00DVx00Fa000Ffj00Ffm00FhP00Fi000Fi600FiJ00FiN00FiT00Fis00Fiu00Fiy00Fi-00Fi-00Fj000Fj100Fj300Fj400Fj600FtF00Ftm00FuP00FuW00FvI00FvK00Fvc00Fve00Fvh00Fvm00Fvq00Fvs00Fxy00Fy100F--00F_200F_700F_A00F_F00F_I00F_N00F_Q00F_S00F_W00F_c00F_e00F_k00F_y00F_z00G0000G0B00G0D00G0c00G0e00G0w00G0y00G0z00G0_00G1D00G1G00G1T00G2000G3w00G4000G4200G4700G4p00G4t00G6E00G6G00G6S00G6W00G6W00G7G00G7z00GA000GAS00GAW00GBG00GBW00GBx00GC000GCZ00GCj00GDA00GDG00GDw00GE000GET00GEV00GF300GF800GFL00GG000GIT00GIW00GIf00GIm00GJJ00GJO00GJx00GK000GKd00GKm00GLZ00GLl00GLw00GLy00GMA00GMC00GMI00GMK00GML00GMN00GMX00GMZ00GMn00GMp00GMv00GMx00GMy00GN000GNp00GO000GSs00GT000GTL00GTW00GTd00GU000GU500GU700GUm00GUo00GUw00GW000GW500GW800GW800GWA00GWr00GWt00GWu00GWy00GWy00GW_00GXL00GXN00GYU00GYd00GYl00GZW00GZo00GZq00GZr00GZx00GaR00GaV00Gav00Ga_00GbP00Gc000Gct00Gcy00GdF00GdI00Ge300Ge500Ge600GeC00GeJ00GeL00GeN00GeP00Ger00Geu00Gew00Ge_00Gf800GfG00GfO00GfW00GgV00Gh000Ghc00Ghh00Ghs00Gi000Gir00Giv00GjL00GjO00Gjo00Gju00GkH00GkP00GkS00Gkf00Gkl00Gm000Gn800Go000Goo00Gp000Gpo00Gpw00Gqd00Gqm00Gqv00Gr000Grb00Grf00Gs500GsE00GsF00GvW00Gv-00Gw000Gwf00Gwh00Gwj00Gwm00Gwn00Gx200Gx700GxG00GxO00Gxw00Gyd00Gym00GzP00Gzm00G-900G-m00G_B00G_W00G_s00H0000H1D00H1I00H1r00H1_00H2y00H2-00H3200H3G00H3e00H3m00H3v00H4000H4q00H4s00H5700H5G00H5s00H6000H7V00H7X00H7q00H8000H8H00H8J00H9100HA000HA600HA800HA800HAA00HAD00HAF00HAT00HAV00HAf00HAm00HBg00HBm00HBv00HC000HC300HC500HCC00HCF00HCG00HCJ00HCe00HCg00HCm00HCo00HCp00HCr00HCv00HCx00HD400HD700HD800HDB00HDD00HDG00HDG00HDN00HDN00HDT00HDZ00HDc00HDi00HDm00HDq00HE000HE900HEB00HEB00HEE00HEE00HEG00HEr00HEt00HF000HF200HF200HF500HF500HF700HFA00HFC00HFL00HFN00HFO00HFX00HFY00HG000HHR00HHT00HHX00HI000HJ700HJG00HJP00HM000HMr00HMu00HNT00HO000HP400HPG00HPP00HPW00HPi00HQ000HQv00HR000HR900HRG00HRZ00HS000HSQ00HST00HSh00HSm00HT600HW000HWx00HYW00HZo00HZ_00Ha600Ha900Ha900HaC00HaJ00HaL00HaM00HaO00Har00Hat00Hau00Hax00Hb600HbG00HbP00HcW00Hcd00Hcg00HdN00HdQ00Hda00He000Hf700HfG00HgY00Hgm00Hhu00Hi000Hi900HjW00Hjd00Hl000HlX00Hlm00Hlv00Hm000Hm800HmA00Hms00Hmu00Hn500HnG00Hni00Hnm00HoF00HoI00Hod00Hof00Hos00Hq000Hq600Hq800Hq900HqB00Hqs00Hqw00Hqw00Hqy00Hqz00Hq_00Hr700HrG00HrP00HrW00Hrb00Hrd00Hre00Hrg00HsE00HsG00HsH00HsJ00HsO00HsW00Hsf00Hsm00HtR00HtW00Htf00HxW00Hxu00Hy000HyG00HyI00Hyw00Hy-00HzQ00H-m00H-m00H_000H_n00H__00IEP00IG000IHk00IHm00IHq00II000IL300I-G00I_o00J0000JGl00JH000JHL00JHW00KFw00KG000KP600M4000M4v00MW000Meu00Mf000MfU00MfW00Mff00Mfk00Mg-00Mh000Mh900MhG00Mhj00Mhm00Mhr00Mi000Mj500MjG00MjP00MjR00MjX00MjZ00Mjt00Mjz00MkF00Mr000Mrv00Mv000MwQ00MwW00Mwu00Mwx00MxJ00My000MzA00MzF00M-700M-F00M-V00M_W00M_a00M_m00M_s00N0000OpL00Op_00OqU00Os000Oto00Q_m00Q_p00Q_r00Q_x00Q_z00Q_-00R0000R4Y00R4o00R4o00R5G00R5I00R5L00R5L00R5a00R5d00R5m00RBx00Rm000Rng00Rnm00Rny00Ro000Ro800RoG00RoP00RoS00RoV00Sm000Spy00Sq000Swp00Sww00SxG00SxW00Sxm00Sy000Syj00Sym00Sz600SzG00S_300T0000T3r00T4000T4c00T4f00T5o00T5x00T7g00T8000T9500TB000TBJ00TBW00TBp00TC000TDM00TDW00TDu00TG000THK00THM00TIS00TIU00TIV00TIY00TIY00TIb00TIc00TIf00TIi00TIk00TIv00TIx00TIx00TIz00TJ300TJ500TK500TK700TKA00TKD00TKK00TKM00TKS00TKU00TKv00TKx00TK-00TL000TL400TL600TL600TLA00TLG00TLI00TQb00TQe00TVB00TVE00TgB00TgR00TgV00TgX00Tgl00Ty000TyU00Tyb00Tyg00U0000U0600U0800U0O00U0R00U0X00U0Z00U0a00U0c00U0g00U0m00U1j00U2F00U2F00U4000U4i00U4m00U4z00U5000U5900U5E00U5F00UAG00UAk00UB000UBv00UB_00UB_00UJG00UJv00UNG00UNw00UN_00UN_00UR000URU00URW00URr00UR-00UR_00UVW00UVc00UVe00UVh00UVj00UVk00UVm00UV-00UW000UZ400UZ700UZM00Ua000UbB00UbG00UbP00UbU00UbV00Unn00Uoq00Uq100Uqz00Uu000Uu300Uu500UuV00UuX00UuY00Uua00Uua00Uud00Uud00Uuf00Uuo00Uuq00Uut00Uuv00Uuv00Uux00Uux00Uv200Uv200Uv700Uv700Uv900Uv900UvB00UvB00UvD00UvF00UvH00UvI00UvK00UvK00UvN00UvN00UvP00UvP00UvR00UvR00UvT00UvT00UvV00UvV00UvX00UvY00Uva00Uva00Uvd00Uvg00Uvi00Uvo00Uvq00Uvt00Uvv00Uvy00Uv-00Uv-00Uw000Uw900UwB00UwR00UwX00UwZ00Uwb00Uwf00Uwh00Uwx00Uxm00Uxn00V0000V0h00V0m00V2J00V2W00V2k00V2n00V2_00V3100V3F00V3H00V3r00V4000V6j00V7c00V8200V8G00V8x00V9000V9800V9G00V9H00V9W00V9b00VC000VRO00VRS00VRi00VRm00VRy00VS000VVP00VVW00VVh00VVm00VVm00VW000VWB00VWG00VX700VXG00VXP00VXW00VY700VYG00VYj00VYm00VYx00VZ000VZ100VZG00VZO00Va000VfN00VfW00Vfj00Vfm00Vfy00Vg000VgA00VgE00Vh600Vh800Vh800VhD00VhS00VhV00Vhg00Vhl00Vhu00Vi000VkI00VkK00Vlw00W0000gRV00gS000hWT00hWW00iwj00iwm00klW00klm00kvT00lW000leT00m0000nDA00nDG00pHv03W4003W7l";
+    int lo = 0;
+    int hi = 741;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int start = _printValue(table, mid * 2);
+        int end = _printValue(table, mid * 2 + 1);
+        if (r < start) {
+            hi = mid;
+        } else {
+            if (r > end) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+String _lowerHex4(int v) {
+    String digits = "0123456789abcdef";
+    return digits.substring((v / 4096) % 16, (v / 4096) % 16 + 1)
+        + digits.substring((v / 256) % 16, (v / 256) % 16 + 1)
+        + digits.substring((v / 16) % 16, (v / 16) % 16 + 1)
+        + digits.substring(v % 16, v % 16 + 1);
+}
+
+String _quoteString(String s) {
+    String out = "\"";
+    int i = 0;
+    while (i < s.byteLength) {
+        int b0 = s.byteAt(i);
+        int r = b0;
+        int width = 1;
+        if (b0 >= 128) {
+            int b1 = s.byteAt(i + 1);
+            if (b0 < 224) {
+                r = (b0 - 192) * 64 + (b1 - 128);
+                width = 2;
+            } else {
+                int b2 = s.byteAt(i + 2);
+                if (b0 < 240) {
+                    r = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+                    width = 3;
+                } else {
+                    int b3 = s.byteAt(i + 3);
+                    r = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+                    width = 4;
+                }
+            }
+        }
+        if (r == 34) {
+            out = out + "\\\"";
+        } else {
+            if (r == 92) {
+                out = out + "\\\\";
+            } else {
+                if (_isPrintRune(r)) {
+                    out = out + s.byteSlice(i, i + width);
+                } else {
+                    if (r == 7) { out = out + "\\a"; }
+                    else { if (r == 8) { out = out + "\\b"; }
+                    else { if (r == 12) { out = out + "\\f"; }
+                    else { if (r == 10) { out = out + "\\n"; }
+                    else { if (r == 13) { out = out + "\\r"; }
+                    else { if (r == 9) { out = out + "\\t"; }
+                    else { if (r == 11) { out = out + "\\v"; }
+                    else {
+                        if (r < 32 || r == 127) {
+                            out = out + "\\x" + _lowerHex4(r).byteSlice(2, 4);
+                        } else {
+                            if (r < 65536) {
+                                out = out + "\\u" + _lowerHex4(r);
+                            } else {
+                                String hi = _lowerHex4(r / 65536);
+                                String lo = _lowerHex4(r % 65536);
+                                out = out + "\\U" + hi + lo;
+                            }
+                        }
+                    } } } } } } }
+                }
+            }
+        }
+        i = i + width;
+    }
+    return out + "\"";
+}
+
+String _qname(_Gen g, String name) {
+    if (name.byteLength > 0 && name.byteAt(0) == 95 && g.prefix.length > 0) {
+        return g.prefix + name;
+    }
+    return name;
+}
+
+_Ann _ann(_Gen g, int ni) {
+    String key = String(ni);
+    if (!g.annIndex.containsKey(key)) { return _noAnn(); }
+    int pos = g.annIndex[key];
+    return _Ann(g.annTypes[pos], g.annTargets[pos], g.annRoots[pos], g.annFlags[pos]);
+}
+
+String _annType(_Gen g, int ni) {
+    return _ann(g, ni).typ;
+}
+
+String _annTarget(_Gen g, int ni) {
+    return _ann(g, ni).target;
+}
+
+int _funcIndex(_Gen g, String key) {
+    if (g.funcMap.containsKey(key)) { return g.funcMap[key]; }
+    return -1;
+}
+
+_Pos _firstPos(_Gen g, int ni) {
+    int cur = ni;
+    int guard = 0;
+    while (guard < 10000) {
+        Node n = g.program.nodes[cur];
+        if (n.grouped) { return _posParen(n); }
+        if (n.kind == "Field" || n.kind == "MethodCall" || n.kind == "Index") {
+            cur = n.children[0];
+        } else {
+            if (n.kind == "Binary" && n.children.length > 0) {
+                cur = n.children[0];
+            } else {
+                return _posNode(n);
+            }
+        }
+        guard = guard + 1;
+    }
+    return _posNode(g.program.nodes[ni]);
+}
+
+_Gen _newGen(CheckedProgram checked, CheckedFunction fn, List<CheckedFunction> functions,
+    Map<String, int> funcMap, List<IrClass> classes, Map<String, int> classMap,
+    Map<String, int> managedMap) {
+    Node fnode = checked.modules[fn.module].program.nodes[fn.node];
+    Program prog = checked.modules[fn.module].program;
+    List<String> annTypes = [];
+    List<String> annTargets = [];
+    List<String> annRoots = [];
+    List<int> annFlags = [];
+    Map<String, int> annIndex = {};
+    int i = 0;
+    while (i < fn.annNodes.length) {
+        annIndex[String(fn.annNodes[i])] = i;
+        annTypes.add(fn.annTypes[i]);
+        annTargets.add(fn.annTargets[i]);
+        annRoots.add(fn.annRoots[i]);
+        annFlags.add(fn.annFlags[i]);
+        i = i + 1;
+    }
+    List<IrInstr> code = [];
+    List<int> drops = [];
+    drops.add(0);
+    String prefix = checked.modulePrefixes[fn.module];
+    return _Gen(checked, prog, fn, fnode.file, prefix, annTypes, annTargets, annRoots, annFlags, annIndex,
+        functions, funcMap, classes, classMap, managedMap, code, 0, 0, drops, false, "");
+}
+
+
+int _prec(String op) {
+    if (op == "||") { return 1; }
+    if (op == "&&") { return 2; }
+    if (op == "==" || op == "!=") { return 3; }
+    if (op == "<" || op == ">" || op == "<=" || op == ">=") { return 4; }
+    if (op == "+" || op == "-") { return 5; }
+    if (op == "*" || op == "/" || op == "%") { return 6; }
+    return 0;
+}
+
+void _recordArgs1(mut _Gen g, _Pos p, String op, String a0) {
+    List<String> args = [];
+    args.add(a0);
+    _addInstr(g, p, op, "", "", "", "", args);
+}
+
+void _recordArgs2(mut _Gen g, _Pos p, String op, String a0, String a1) {
+    List<String> args = [];
+    args.add(a0);
+    args.add(a1);
+    _addInstr(g, p, op, "", "", "", "", args);
+}
+
+_Val _collectionInvokeAt(mut _Gen g, _Pos p, _Val recv, String target, List<String> args) {
+    int fi = _funcIndex(g, target);
+    if (fi < 0) {
+        _fail(g, "IR 集合调用缺少函数声明 " + target);
+        return _mkVal("", "", "");
+    }
+    CheckedFunction callee = g.functions[fi];
+    List<String> actual = [];
+    actual.add(recv.code);
+    int i = 0;
+    while (i < args.length) {
+        actual.add(args[i]);
+        i = i + 1;
+    }
+    bool hasLine = false;
+    if (callee.paramNames.length > 0) {
+        if (callee.paramNames[callee.paramNames.length - 1] == "line") { hasLine = true; }
+    }
+    if (hasLine) {
+        _Val lv = _result1(g, p, "const", "int", String(p.line));
+        actual.add(lv.code);
+    }
+    return _resultCall(g, p, target, callee.ret, actual);
+}
+
+List<String> _storageParams(String typ, String op) {
+    _TypeParts parts = _splitType(typ);
+    bool list = parts.base == "List";
+    String k = "int";
+    String item = parts.args[0];
+    if (!list) {
+        k = parts.args[0];
+        item = parts.args[1];
+    }
+    List<String> params = [];
+    if (op == "allocate") {
+        params.add("int");
+        params.add("int");
+        return params;
+    }
+    if (op == "erase") {
+        params.add("int");
+        return params;
+    }
+    if (op == "append" && list) {
+        params.add(item);
+        return params;
+    }
+    if (op == "replace" && list) {
+        params.add("int");
+        params.add(item);
+        return params;
+    }
+    if (op == "require" && !list) {
+        params.add("int");
+        params.add("int");
+        return params;
+    }
+    if (op == "check" && list) {
+        params.add("int");
+        params.add("int");
+        return params;
+    }
+    if (op == "bucket" && !list) {
+        params.add(k);
+        return params;
+    }
+    if (op == "state" && !list) {
+        params.add("int");
+        return params;
+    }
+    if (op == "key" && !list) {
+        params.add("int");
+        return params;
+    }
+    if (op == "value" && !list) {
+        params.add("int");
+        return params;
+    }
+    if (op == "store" && !list) {
+        params.add("int");
+        params.add(k);
+        params.add(item);
+        return params;
+    }
+    return params;
+}
+
+_Val _genExpected(mut _Gen g, int ni, String want, _Pos expectedPos) {
+    Node n = g.program.nodes[ni];
+    if (!_isContainer(want)) {
+        return _genExpr(g, ni);
+    }
+    _TypeParts parts = _splitType(want);
+    String base = parts.base;
+    if (n.kind == "CollectionEmpty" && n.text == base) {
+        return _result0(g, expectedPos, "collection.empty", want);
+    }
+    if (base == "List" && n.kind == "ListLit") {
+        _Val v = _result0(g, expectedPos, "collection.empty", want);
+        String itemType = parts.args[0];
+        String target = "@runtime_add<" + _joinArgs(parts.args) + ">";
+        int i = 0;
+        while (i < n.children.length && !g.failed) {
+            int el = n.children[i];
+            int mark = g.pending;
+            Node en = g.program.nodes[el];
+            _Pos ep = _firstPos(g, el);
+            _Val ev = _genExpected(g, el, itemType, ep);
+            if (!g.failed) {
+                List<String> args = [];
+                args.add(ev.code);
+                _collectionInvokeAt(g, expectedPos, v, target, args);
+                _flush(g, mark, _posEnd(en));
+            }
+            i = i + 1;
+        }
+        return v;
+    }
+    if (base == "Map" && (n.kind == "MapLit" || n.kind == "BraceLit")) {
+        _Val v = _result0(g, expectedPos, "collection.empty", want);
+        String keyType = parts.args[0];
+        String itemType = parts.args[1];
+        String target = "@runtime_put<" + _joinArgs(parts.args) + ">";
+        int i = 0;
+        while (i + 1 < n.children.length && !g.failed) {
+            int keyNi = n.children[i];
+            int valNi = n.children[i + 1];
+            int mark = g.pending;
+            _Val key = _genExpr(g, keyNi);
+            _Pos vp = _firstPos(g, valNi);
+            _Val item = _genExpected(g, valNi, itemType, vp);
+            Node vn = g.program.nodes[valNi];
+            if (!g.failed) {
+                List<String> args = [];
+                args.add(key.code);
+                args.add(item.code);
+                _collectionInvokeAt(g, expectedPos, v, target, args);
+                _flush(g, mark, _posEnd(vn));
+            }
+            i = i + 2;
+        }
+        return v;
+    }
+    return _genExpr(g, ni);
+}
+
+_Val _genCall(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    _Ann a = _ann(g, ni);
+    String target = a.target;
+    bool isClass = g.classMap.containsKey(target);
+    int start = 0;
+    bool moreTypes = true;
+    while (moreTypes && start < n.children.length) {
+        int ci = n.children[start];
+        Node cn = g.program.nodes[ci];
+        if (cn.kind == "Type") { start = start + 1; } else { moreTypes = false; }
+    }
+    List<String> args = [];
+    int pos = start;
+    while (pos < n.children.length && !g.failed) {
+        int argNi = n.children[pos];
+        _Val v = _genExpr(g, argNi);
+        if (!g.failed && isClass && v.root.length > 0) {
+            _Pos cp = _firstPos(g, argNi);
+            v = _result1(g, cp, "class.copy", v.typ, v.code);
+        }
+        args.add(v.code);
+        pos = pos + 1;
+    }
+    if (g.failed) { return _mkVal("", "", ""); }
+    if (isClass) {
+        return _resultList(g, _posNode(n), "class.new", target, args);
+    }
+    int fi = _funcIndex(g, target);
+    if (fi < 0) {
+        _fail(g, "IR 调用缺少函数声明 " + target);
+        return _mkVal("", "", "");
+    }
+    CheckedFunction callee = g.functions[fi];
+    return _resultCall(g, _posNode(n), target, callee.ret, args);
+}
+
+_Val _genBinary(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    String op = n.text;
+    int level = _prec(op);
+    int leftNi = n.children[0];
+    int rightNi = n.children[1];
+    _Val a = _genExpr(g, leftNi);
+    if (g.failed) { return _mkVal("", "", ""); }
+    _Pos opPos = _posNode(n);
+    if (level <= 2) {
+        _Val slot = _result1(g, opPos, "local", "bool", a.code);
+        String branch = "if";
+        if (op == "||") { branch = "unless"; }
+        int saved = g.pending;
+        _recordArgs1(g, opPos, branch, slot.code);
+        _Val b = _genExpr(g, rightNi);
+        Node rn = g.program.nodes[rightNi];
+        _recordArgs2(g, opPos, "store", slot.code, b.code);
+        _flush(g, saved, _posEnd(rn));
+        _record0(g, opPos, "end");
+        return _mkVal("bool", slot.code, "");
+    }
+    _Val b = _genExpr(g, rightNi);
+    if (g.failed) { return _mkVal("", "", ""); }
+    if (op == "+" && a.typ == "String") {
+        if (b.typ == "int") {
+            return _result2(g, opPos, "string.appendInt", "String", a.code, b.code);
+        }
+        if (b.typ == "bool") {
+            _Val conv = _result1(g, opPos, "string.bool", "String", b.code);
+            return _result2(g, opPos, "string.concat", "String", a.code, conv.code);
+        }
+        return _result2(g, opPos, "string.concat", "String", a.code, b.code);
+    }
+    String target = _annTarget(g, ni);
+    if (target.length == 0) {
+        _fail(g, "IR 二元表达式缺少目标 " + op);
+        return _mkVal("", "", "");
+    }
+    String typ = _annType(g, ni);
+    if (target == "checked.+") { target = "checked.add"; }
+    if (target == "checked.-") { target = "checked.sub"; }
+    if (target == "checked.*") { target = "checked.mul"; }
+    if (target == "checked./") { target = "checked.divide"; }
+    if (target == "checked.%") { target = "checked.rem"; }
+    return _result2(g, opPos, target, typ, a.code, b.code);
+}
+
+_Val _genPrimary(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    String kind = n.kind;
+    _Pos p = _posNode(n);
+    if (kind == "Ident") {
+        _Ann a = _ann(g, ni);
+        bool isSh = (a.flags / 2) % 2 == 1;
+        bool localBytes = (a.flags / 4) % 2 == 1;
+        String qn = _qname(g, n.text);
+        return _Val(a.typ, "v_" + qn, qn, isSh, localBytes, "", false);
+    }
+    if (kind == "Int") {
+        return _result1(g, p, "const", "int", _normalizeInt(n.text));
+    }
+    if (kind == "Bool") {
+        return _result1(g, p, "const", "bool", n.text);
+    }
+    if (kind == "StringLit") {
+        String decoded = _decodeLiteral(n.text);
+        return _result1(g, p, "string.literal", "String", _quoteString(decoded));
+    }
+    if (kind == "Unary") {
+        int child = n.children[0];
+        if (n.text == "-") {
+            Node cn = g.program.nodes[child];
+            if (cn.kind == "Int" && cn.text == "9223372036854775808") {
+                return _result1(g, p, "const", "int", "-9223372036854775808");
+            }
+            _Val x = _genAtom(g, child);
+            return _result1(g, p, "checked.neg", "int", x.code);
+        }
+        _Val x = _genAtom(g, child);
+        return _result1(g, p, "not", "bool", x.code);
+    }
+    if (kind == "Binary") {
+        return _genBinary(g, ni);
+    }
+    if (kind == "StringCall") {
+        int argNi = n.children[0];
+        _Val x = _genExpr(g, argNi);
+        String target = _annTarget(g, ni);
+        return _result1(g, p, target, "String", x.code);
+    }
+    if (kind == "CollectionEmpty") {
+        String typ = _annType(g, ni);
+        return _result0(g, p, "collection.empty", typ);
+    }
+    if (kind == "Call") {
+        return _genCall(g, ni);
+    }
+    _fail(g, "IR 不支持的表达式 " + kind);
+    return _mkVal("", "", "");
+}
+
+_Val _genPostfixStep(mut _Gen g, _Val recv, int ni, bool write) {
+    Node n = g.program.nodes[ni];
+    _Pos p = _posNode(n);
+    _Ann a = _ann(g, ni);
+    String kind = n.kind;
+    if (kind == "Field") {
+        String target = a.target;
+        if (target == "array.length") {
+            int child = n.children[0];
+            Node cn = g.program.nodes[child];
+            return _result1(g, _posNode(cn), "array.length", "int", recv.code);
+        }
+        if (target == "String.length") { target = "string.length"; }
+        if (target == "String.byteLength") { target = "string.byteLength"; }
+        if (target == "string.length" || target == "string.byteLength" || target == "string.isEmpty"
+            || target == "collection.size" || target == "collection.isEmpty") {
+            return _result1(g, p, target, a.typ, recv.code);
+        }
+        if (target.length > 0) {
+            _fail(g, "IR 不支持的字段目标 " + target);
+            return _mkVal("", "", "");
+        }
+        String ft = a.typ;
+        String qfield = _qname(g, n.text);
+        _Val fv = _resultField1(g, p, "class.field", ft, qfield, recv.code);
+        _Val v = _Val(ft, fv.code, recv.root, false, false, "", false);
+        if (recv.root.length == 0 && _isScalar(ft)) {
+            return _result1(g, p, "load", ft, v.code);
+        }
+        return v;
+    }
+    if (kind == "MethodCall") {
+        return _genMethodStep(g, recv, ni);
+    }
+    if (kind == "Index") {
+        int keyNi = n.children[1];
+        if (_isArrayType(recv.typ)) {
+            _Val key = _genExpr(g, keyNi);
+            _Val ix = _result2(g, p, "checked.index", "@index", recv.code, key.code);
+            return _result2(g, p, "array.load", "int", recv.code, ix.code);
+        }
+        if (_isContainer(recv.typ)) {
+            _Val key = _genExpr(g, keyNi);
+            _Pos at = _posEnd(n);
+            _TypeParts parts = _splitType(recv.typ);
+            if (parts.base == "List") {
+                return _result2(g, at, "collection.get", a.typ, recv.code, key.code);
+            }
+            List<String> args = [];
+            args.add(key.code);
+            return _collectionInvokeAt(g, at, recv, a.target, args);
+        }
+        _fail(g, "IR 不支持的索引接收者 " + recv.typ);
+        return _mkVal("", "", "");
+    }
+    _fail(g, "IR 不支持的后缀节点 " + kind);
+    return _mkVal("", "", "");
+}
+
+_Val _genAtom(mut _Gen g, int ni) {
+    List<int> chain = [];
+    int cur = ni;
+    bool stop = false;
+    bool baseGrouped = false;
+    while (!stop) {
+        Node cn = g.program.nodes[cur];
+        if (cn.kind == "Field" || cn.kind == "MethodCall" || cn.kind == "Index") {
+            int child = cn.children[0];
+            chain.add(cur);
+            Node ch = g.program.nodes[child];
+            if (ch.grouped) {
+                cur = child;
+                baseGrouped = true;
+                stop = true;
+            } else {
+                cur = child;
+            }
+        } else {
+            stop = true;
+        }
+    }
+    _Val v = _mkVal("", "", "");
+    _Pos start = _Pos("", 0, 0, 0);
+    if (baseGrouped) {
+        v = _genAtom(g, cur);
+        Node bn = g.program.nodes[cur];
+        start = _posParen(bn);
+    } else {
+        Node bn = g.program.nodes[cur];
+        start = _posNode(bn);
+        v = _genPrimary(g, cur);
+    }
+    int i = chain.length - 1;
+    while (i >= 0 && !g.failed) {
+        int idx = chain[i];
+        v = _genPostfixStep(g, v, idx, false);
+        i = i - 1;
+    }
+    if (!g.failed && _isPrimitive(v.typ) && v.root.length > 0) {
+        if (v.typ == "String") {
+            v = _result1(g, start, "string.retain", "String", v.code);
+        } else {
+            v = _result1(g, start, "load", v.typ, v.code);
+        }
+    }
+    return v;
+}
+
+_Val _genExpr(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    if (n.kind == "Binary") {
+        return _genBinary(g, ni);
+    }
+    return _genAtom(g, ni);
+}
+
+
+_Val _genMethodStep(mut _Gen g, _Val recv, int ni) {
+    Node n = g.program.nodes[ni];
+    _Pos p = _posNode(n);
+    _Ann a = _ann(g, ni);
+    String target = a.target;
+    String rtyp = a.typ;
+    if (recv.typ == "String") {
+        if (target == "string.length" || target == "string.isEmpty") {
+            return _result1(g, p, target, rtyp, recv.code);
+        }
+        if (target == "string.contains" || target == "string.byteAt"
+            || target == "string.substring" || target == "string.byteSlice") {
+            _Val v = recv;
+            if (v.root.length > 0) {
+                v = _result1(g, p, "string.retain", "String", v.code);
+            }
+            List<String> args = [];
+            args.add(v.code);
+            int i = 1;
+            while (i < n.children.length && !g.failed) {
+                int argNi = n.children[i];
+                _Val x = _genExpr(g, argNi);
+                args.add(x.code);
+                i = i + 1;
+            }
+            return _resultList(g, p, target, rtyp, args);
+        }
+        _fail(g, "IR 未知 String 方法目标 " + target);
+        return _mkVal("", "", "");
+    }
+    if (_isContainer(recv.typ)) {
+        bool list = _hasPrefix(recv.typ, "List<");
+        if (target == "collection.size" || target == "collection.isEmpty") {
+            return _result1(g, p, target, rtyp, recv.code);
+        }
+        if (target == "collection.clear") {
+            return _result1(g, p, target, "void", recv.code);
+        }
+        if (target == "collection.get" && list) {
+            int argNi = n.children[1];
+            _Pos ap = _firstPos(g, argNi);
+            _Val arg = _genExpected(g, argNi, "int", ap);
+            return _result2(g, p, "collection.get", rtyp, recv.code, arg.code);
+        }
+        if (_hasPrefix(target, "storage.")) {
+            String opName = target.byteSlice(8, target.byteLength);
+            List<String> params = _storageParams(recv.typ, opName);
+            List<String> actual = [];
+            actual.add(recv.code);
+            int ai = 1;
+            int pi = 0;
+            while (ai < n.children.length && !g.failed) {
+                int argNi = n.children[ai];
+                _Pos ap = _firstPos(g, argNi);
+                String want = "";
+                if (pi < params.length) { want = params[pi]; }
+                _Val av = _genExpected(g, argNi, want, ap);
+                if (!g.failed && av.root.length > 0 && !_isPrimitive(av.typ)) {
+                    av = _result1(g, ap, "class.copy", av.typ, av.code);
+                }
+                actual.add(av.code);
+                ai = ai + 1;
+                pi = pi + 1;
+            }
+            return _resultList(g, p, "collection." + opName, rtyp, actual);
+        }
+        if (list && (n.text == "contains" || n.text == "indexOf")) {
+            int argNi = n.children[1];
+            _Val arg = _genExpr(g, argNi);
+            List<String> args = [];
+            args.add(arg.code);
+            _Val idx = _collectionInvokeAt(g, p, recv, target, args);
+            if (n.text == "contains") {
+                _Val zero = _result1(g, p, "const", "int", "0");
+                return _result2(g, p, ">=", "bool", idx.code, zero.code);
+            }
+            return idx;
+        }
+        if (_hasPrefix(target, "@runtime_")) {
+            int fi = _funcIndex(g, target);
+            if (fi < 0) {
+                _fail(g, "IR 集合调用缺少函数声明 " + target);
+                return _mkVal("", "", "");
+            }
+            CheckedFunction callee = g.functions[fi];
+            List<String> userArgs = [];
+            int ai = 1;
+            int pi = 1;
+            while (ai < n.children.length && !g.failed) {
+                int argNi = n.children[ai];
+                _Pos ap = _firstPos(g, argNi);
+                String want = "";
+                if (pi < callee.params.length) { want = callee.params[pi]; }
+                _Val av = _genExpected(g, argNi, want, ap);
+                if (!g.failed && av.root.length > 0 && !_isPrimitive(av.typ)) {
+                    av = _result1(g, ap, "class.copy", av.typ, av.code);
+                }
+                userArgs.add(av.code);
+                ai = ai + 1;
+                pi = pi + 1;
+            }
+            return _collectionInvokeAt(g, p, recv, target, userArgs);
+        }
+        _fail(g, "IR 不支持的集合方法目标 " + target);
+        return _mkVal("", "", "");
+    }
+    _fail(g, "IR 不支持的方法接收者 " + recv.typ);
+    return _mkVal("", "", "");
+}
+
+_Val _genMethodReceiver(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    if (n.kind == "Ident") {
+        _Ann a = _ann(g, ni);
+        bool isSh = (a.flags / 2) % 2 == 1;
+        bool localBytes = (a.flags / 4) % 2 == 1;
+        String qn = _qname(g, n.text);
+        return _Val(a.typ, "v_" + qn, qn, isSh, localBytes, "", false);
+    }
+    if (n.kind == "Field") {
+        int child = n.children[0];
+        _Val recv = _genMethodReceiver(g, child);
+        _Ann a = _ann(g, ni);
+        String qfield = _qname(g, n.text);
+        _Val fv = _resultField1(g, _posNode(n), "class.field", a.typ, qfield, recv.code);
+        return _Val(a.typ, fv.code, recv.root, false, false, "", false);
+    }
+    return _genExpr(g, ni);
+}
+
+void _genLet(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    int typNi = n.children[0];
+    int initNi = n.children[1];
+    Node tn = g.program.nodes[typNi];
+    Node init = g.program.nodes[initNi];
+    String declType = _annType(g, ni);
+    _Pos lp = _posNode(n);
+    String qn = _qname(g, n.text);
+    String dstCode = "v_" + qn;
+    if (_isArrayType(declType)) {
+        if (init.kind == "NewArray") {
+            int sizeNi = init.children[0];
+            _Val size = _genExpr(g, sizeNi);
+            _Pos semi = _posEnd(n);
+            _flush(g, 0, semi);
+            List<String> args = [];
+            args.add(size.code);
+            _addInstr(g, lp, "array.alloc.guarded", dstCode, declType, "", "", args);
+            _addLocalGuard(g);
+            return;
+        }
+        if (init.kind == "ArrayLit") {
+            List<String> elems = [];
+            bool byteElem = declType == "byte[]";
+            int i = 0;
+            while (i < init.children.length && !g.failed) {
+                int elNi = init.children[i];
+                _Val v = _genExpr(g, elNi);
+                if (byteElem) {
+                    _Pos ep = _firstPos(g, elNi);
+                    v = _result1(g, ep, "checked.byte", "byte", v.code);
+                }
+                elems.add(v.code);
+                i = i + 1;
+            }
+            _addInstr(g, lp, "array.literal", dstCode, declType, "", "", elems);
+            return;
+        }
+        _fail(g, "IR 数组声明缺少初始化");
+        return;
+    }
+    _Val v = _genExpected(g, initNi, declType, _posNode(tn));
+    if (g.failed) { return; }
+    if (!_isScalar(declType)) {
+        String op = "class.local";
+        if (declType == "String") { op = "string.local.retain"; }
+        List<String> args = [];
+        args.add(v.code);
+        _addInstr(g, lp, op, dstCode, declType, "", "", args);
+        if (_managedType(g, declType)) {
+            _flush(g, 0, _posEnd(n));
+            String guard = "class.guard";
+            if (declType == "String") { guard = "string.guard"; }
+            _recordArgs1(g, lp, guard, dstCode);
+            _addLocalGuard(g);
+        }
+    } else {
+        List<String> args = [];
+        args.add(v.code);
+        _addInstr(g, lp, "local", dstCode, declType, "", "", args);
+    }
+}
+
+void _genShared(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    int valNi = n.children[1];
+    String target = _annTarget(g, ni);
+    String typ = _annType(g, ni);
+    _Val src = _genExpr(g, valNi);
+    if (g.failed) { return; }
+    _Pos lp = _posNode(n);
+    String qn = _qname(g, n.text);
+    String dstCode = "v_" + qn;
+    if (target.length == 0) { target = "shared.new"; }
+    List<String> args = [];
+    args.add(src.code);
+    _addInstr(g, lp, target, dstCode, typ, "", "", args);
+    _flush(g, 0, _posEnd(n));
+    _recordArgs1(g, lp, "shared.guard", dstCode);
+    _addLocalGuard(g);
+}
+
+void _genPrintln(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    int valNi = n.children[0];
+    _Val v = _genExpr(g, valNi);
+    _recordArgs1(g, _posNode(n), "print", v.code);
+}
+
+void _genReturn(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    _Pos rp = _posNode(n);
+    _Pos semi = _posEnd(n);
+    String ret = g.fn.ret;
+    if (ret == "void") {
+        _release(g, 0, semi);
+        _record0(g, rp, "return");
+        return;
+    }
+    int valNi = n.children[0];
+    _Pos vp = _firstPos(g, valNi);
+    _Val v = _genExpected(g, valNi, ret, vp);
+    if (g.failed) { return; }
+    if (ret == "String") {
+        v = _result1(g, rp, "string.return.retain", "String", v.code);
+    } else {
+        if (!_isPrimitive(ret)) {
+            v = _result1(g, rp, "class.return", ret, v.code);
+        }
+    }
+    _flush(g, 0, semi);
+    _release(g, 0, semi);
+    _recordArgs1(g, rp, "return", v.code);
+}
+
+bool _genIf(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    _Pos p = _posNode(n);
+    int condNi = n.children[0];
+    _Val cond = _genExpr(g, condNi);
+    _flush(g, 0, _posAux(n));
+    _recordArgs1(g, p, "if", cond.code);
+    bool yesDone = _genBlock(g, n.children[1]);
+    if (n.children.length > 2) {
+        _record0(g, _posElse(n), "else");
+        bool noDone = _genBlock(g, n.children[2]);
+        _record0(g, p, "end");
+        return yesDone && noDone;
+    }
+    _record0(g, p, "end");
+    return false;
+}
+
+void _genWhile(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    _Pos p = _posNode(n);
+    _record0(g, p, "loop");
+    int condNi = n.children[0];
+    _Val cond = _genExpr(g, condNi);
+    _flush(g, 0, _posAux(n));
+    _recordArgs1(g, p, "while", cond.code);
+    _genBlock(g, n.children[1]);
+    _record0(g, p, "end");
+}
+
+_Val _genWriteChain(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    _Ann a = _ann(g, ni);
+    if (n.kind == "Ident") {
+        bool isSh = (a.flags / 2) % 2 == 1;
+        bool localBytes = (a.flags / 4) % 2 == 1;
+        String qn = _qname(g, n.text);
+        return _Val(a.typ, "v_" + qn, qn, isSh, localBytes, "", false);
+    }
+    if (n.kind == "Field") {
+        int child = n.children[0];
+        _Val recv = _genWriteChain(g, child);
+        String qfield = _qname(g, n.text);
+        _Val fv = _resultField1(g, _posNode(n), "class.field", a.typ, qfield, recv.code);
+        return _Val(a.typ, fv.code, recv.root, false, false, "", false);
+    }
+    _fail(g, "IR 不支持赋值目标 " + n.kind);
+    return _mkVal("", "", "");
+}
+
+void _genAssign(mut _Gen g, int ni) {
+    Node stmt = g.program.nodes[ni];
+    int targetNi = stmt.children[0];
+    int valueNi = stmt.children[1];
+    Node target = g.program.nodes[targetNi];
+    _Pos sp = _posNode(stmt);
+    if (target.kind == "Index") {
+        int recvNi = target.children[0];
+        int keyNi = target.children[1];
+        _Val recv = _genWriteChain(g, recvNi);
+        if (g.failed) { return; }
+        _Val key = _genExpr(g, keyNi);
+        if (g.failed) { return; }
+        if (_isArrayType(recv.typ)) {
+            _Val idx = _result2(g, _posNode(target), "checked.index", "@index", recv.code, key.code);
+            _Pos vp = _firstPos(g, valueNi);
+            _Val v = _genExpected(g, valueNi, "int", vp);
+            if (g.failed) { return; }
+            String vcode = v.code;
+            bool byteElem = recv.typ == "byte[]";
+            if (byteElem) {
+                _Val cv = _result1(g, sp, "checked.byte", "byte", v.code);
+                vcode = cv.code;
+            }
+            List<String> args = [];
+            args.add(recv.code);
+            args.add(idx.code);
+            args.add(vcode);
+            _addInstr(g, sp, "array.store", "", "", "", "", args);
+            return;
+        }
+        if (_isContainer(recv.typ)) {
+            _TypeParts parts = _splitType(recv.typ);
+            String itemType = parts.args[0];
+            if (parts.base == "Map") { itemType = parts.args[1]; }
+            _Pos vp = _firstPos(g, valueNi);
+            _Val v = _genExpected(g, valueNi, itemType, vp);
+            if (g.failed) { return; }
+            if (v.root.length > 0 && !_isPrimitive(v.typ) && v.root == recv.root) {
+                v = _result1(g, sp, "class.copy", v.typ, v.code);
+            }
+            String callee = _annTarget(g, ni);
+            if (callee.length == 0) {
+                if (parts.base == "Map") { callee = "@runtime_put<" + _joinArgs(parts.args) + ">"; }
+                else { callee = "@runtime_set<" + _joinArgs(parts.args) + ">"; }
+            }
+            List<String> uargs = [];
+            uargs.add(key.code);
+            uargs.add(v.code);
+            _collectionInvokeAt(g, sp, recv, callee, uargs);
+            return;
+        }
+        _fail(g, "IR 不支持的索引赋值 " + recv.typ);
+        return;
+    }
+    _Val dst = _genWriteChain(g, targetNi);
+    if (g.failed) { return; }
+    _Pos vp = _firstPos(g, valueNi);
+    _Val v = _genExpected(g, valueNi, dst.typ, vp);
+    if (g.failed) { return; }
+    if (dst.typ == "String") {
+        _recordArgs2(g, sp, "string.replace", dst.code, v.code);
+    } else {
+        if (!_isPrimitive(dst.typ)) {
+            _recordArgs2(g, sp, "class.replace", dst.code, v.code);
+        } else {
+            _recordArgs2(g, sp, "store", dst.code, v.code);
+        }
+    }
+}
+
+void _genExprStmt(mut _Gen g, int ni) {
+    Node stmt = g.program.nodes[ni];
+    int eNi = stmt.children[0];
+    Node e = g.program.nodes[eNi];
+    if (e.kind == "Call") {
+        _genCall(g, eNi);
+        return;
+    }
+    if (e.kind == "MethodCall") {
+        String target = _annTarget(g, eNi);
+        if (target == "array.resize") {
+            int recvNi = e.children[0];
+            _Val recv = _genMethodReceiver(g, recvNi);
+            int sizeNi = e.children[1];
+            _Val size = _genExpr(g, sizeNi);
+            _recordArgs2(g, _posNode(stmt), "array.resize", recv.code, size.code);
+            return;
+        }
+        int recvNi = e.children[0];
+        _Val recv = _genMethodReceiver(g, recvNi);
+        _genMethodStep(g, recv, eNi);
+        return;
+    }
+    _genExpr(g, eNi);
+}
+
+bool _genStatement(mut _Gen g, int ni) {
+    Node n = g.program.nodes[ni];
+    String kind = n.kind;
+    if (kind == "Return") {
+        _genReturn(g, ni);
+        return true;
+    }
+    if (kind == "While") {
+        _genWhile(g, ni);
+        return false;
+    }
+    if (kind == "If") {
+        return _genIf(g, ni);
+    }
+    if (kind == "Println") {
+        _genPrintln(g, ni);
+        return false;
+    }
+    if (kind == "SharedLet") {
+        _genShared(g, ni);
+        return false;
+    }
+    if (kind == "Let") {
+        _genLet(g, ni);
+        return false;
+    }
+    if (kind == "Assign") {
+        _genAssign(g, ni);
+        return false;
+    }
+    if (kind == "ExprStmt") {
+        _genExprStmt(g, ni);
+        return false;
+    }
+    _fail(g, "IR 不支持的语句 " + kind);
+    return false;
+}
+
+bool _genBlock(mut _Gen g, int ni) {
+    Node b = g.program.nodes[ni];
+    _pushGuardFrame(g);
+    int i = 0;
+    bool done = false;
+    while (i < b.children.length && !g.failed) {
+        int stmt = b.children[i];
+        done = _genStatement(g, stmt);
+        Node sn = g.program.nodes[stmt];
+        _flush(g, 0, _posEnd(sn));
+        i = i + 1;
+    }
+    if (!done) {
+        int lastFrame = g.drops.length - 1;
+        _release(g, lastFrame, _posEnd(b));
+    }
+    _dropLocal(g);
+    return done;
+}
+
+void _genFunctionBody(mut _Gen g) {
+    CheckedFunction fn = g.fn;
+    Node fnode = g.program.nodes[fn.node];
+    List<int> paramNodes = [];
+    int k = 0;
+    while (k < fnode.children.length) {
+        int ci = fnode.children[k];
+        Node cn = g.program.nodes[ci];
+        if (cn.kind == "Param") { paramNodes.add(ci); }
+        k = k + 1;
+    }
+    int i = 0;
+    while (i < fn.paramNames.length && !g.failed) {
+        String pt = fn.params[i];
+        if (pt == "String") {
+            int pni = fn.node;
+            if (i < paramNodes.length) { pni = paramNodes[i]; }
+            Node pn = g.program.nodes[pni];
+            _recordArgs1(g, _posNode(pn), "string.param.retain", "v_" + fn.paramNames[i]);
+            _addLocalGuard(g);
+        }
+        i = i + 1;
+    }
+    int bodyNi = fn.body;
+    Node body = g.program.nodes[bodyNi];
+    int bi = 0;
+    bool done = false;
+    while (bi < body.children.length && !g.failed) {
+        int stmt = body.children[bi];
+        done = _genStatement(g, stmt);
+        Node sn = g.program.nodes[stmt];
+        _flush(g, 0, _posEnd(sn));
+        bi = bi + 1;
+    }
+    if (!done) {
+        _release(g, 0, _posEnd(body));
+    }
+    _dropLocal(g);
+}
+
+IrFunction _functionFromChecked(_Gen g, CheckedFunction cf, bool native, List<IrInstr> code) {
+    Node n = g.program.nodes[cf.node];
+    return IrFunction(cf.key, cf.ret, n.file, n.line, n.column, n.offset, native,
+        !native, cf.paramNames, cf.params, cf.paramMut, code);
+}
+
+String _repeat(String s, int count) {
+    String out = "";
+    int i = 0;
+    while (i < count) {
+        out = out + s;
+        i = i + 1;
+    }
+    return out;
+}
+
+String _irBoolString(bool b) {
+    if (b) { return "true"; }
+    return "false";
+}
+
+String dumpIR(IrProgram p) {
+    String out = "";
+    int i = 0;
+    while (i < p.natives.length) {
+        IrFunction f = p.natives[i];
+        out = out + "native " + f.key + "  @" + f.file + ":" + String(f.line) + ":" + String(f.column) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while (i < p.functions.length) {
+        IrFunction f = p.functions[i];
+        out = out + "func " + f.key + "(";
+        int pi = 0;
+        while (pi < f.paramNames.length) {
+            if (pi > 0) { out = out + ", "; }
+            String pt = f.paramTypes[pi];
+            bool pmut = false;
+            if (pi < f.paramMut.length) { if (f.paramMut[pi] == 1) { pmut = true; } }
+            if (!_isPrimitive(pt)) {
+                if (pmut) { out = out + "mut "; } else { out = out + "borrow "; }
+            }
+            out = out + "v_" + f.paramNames[pi] + ": " + pt;
+            pi = pi + 1;
+        }
+        out = out + ") -> " + f.ret + "  @" + f.file + ":" + String(f.line) + ":" + String(f.column) + "\n";
+        int depth = 1;
+        int k = 0;
+        while (k < f.code.length) {
+            IrInstr x = f.code[k];
+            if (x.op == "else" || x.op == "end") { depth = depth - 1; }
+            out = out + _repeat("  ", depth);
+            if (x.dst.length > 0) {
+                out = out + x.dst + ": " + x.typ + " = ";
+            }
+            out = out + x.op;
+            if (x.callee.length > 0) { out = out + " " + x.callee; }
+            if (x.field.length > 0) { out = out + " ." + x.field; }
+            int ai = 0;
+            while (ai < x.args.length) {
+                out = out + " " + x.args[ai];
+                ai = ai + 1;
+            }
+            out = out + "  @" + String(x.line) + ":" + String(x.column) + "\n";
+            if (x.op == "if" || x.op == "unless" || x.op == "else" || x.op == "loop") {
+                depth = depth + 1;
+            }
+            k = k + 1;
+        }
+        out = out + "endfunc\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+IrResult buildIR(CheckedProgram checked) {
+    List<CheckedFunction> functions = checked.functions;
+    Map<String, int> funcMap = {};
+    int i = 0;
+    while (i < functions.length) {
+        funcMap[functions[i].key] = i;
+        i = i + 1;
+    }
+    List<IrClass> classes = [];
+    Map<String, int> classMap = {};
+    i = 0;
+    while (i < checked.classes.length) {
+        CheckedClass cc = checked.classes[i];
+        classes.add(IrClass(cc.key, cc.fieldNames, cc.fieldTypes));
+        classMap[cc.key] = i;
+        i = i + 1;
+    }
+    Map<String, int> managedMap = {};
+    i = 0;
+    while (i < checked.rawManagedOrder.length) {
+        managedMap[checked.rawManagedOrder[i]] = 1;
+        i = i + 1;
+    }
+    List<IrFunction> bodies = [];
+    Map<String, int> bodyMap = {};
+    i = 0;
+    while (i < checked.bodies.length) {
+        CheckedFunction fn = checked.bodies[i];
+        _Gen g = _newGen(checked, fn, functions, funcMap, classes, classMap, managedMap);
+        _genFunctionBody(g);
+        if (g.failed) {
+            return _irFail("构建 " + fn.key + " 的 IR 失败: " + g.error);
+        }
+        Node fnode = g.program.nodes[fn.node];
+        IrFunction irf = IrFunction(fn.key, fn.ret, fnode.file, fnode.line, fnode.column,
+            fnode.offset, false, true, fn.paramNames, fn.params, fn.paramMut, g.code);
+        bodyMap[fn.key] = bodies.length;
+        bodies.add(irf);
+        i = i + 1;
+    }
+    List<IrFunction> natives = [];
+    i = 0;
+    while (i < checked.natives.length) {
+        CheckedNative cn = checked.natives[i];
+        List<String> noNames = [];
+        List<String> noTypes = [];
+        List<int> noMut = [];
+        List<IrInstr> noCode = [];
+        IrFunction f = IrFunction(cn.key, "", "", 0, 0, 0, true, false, noNames, noTypes, noMut, noCode);
+        if (funcMap.containsKey(cn.key)) {
+            int fi = funcMap[cn.key];
+            CheckedFunction cf = functions[fi];
+            Program prog = checked.modules[cn.module].program;
+            Node nn = prog.nodes[cn.node];
+            f = IrFunction(cf.key, cf.ret, nn.file, nn.line, nn.column, nn.offset, true,
+                false, cf.paramNames, cf.params, cf.paramMut, noCode);
+            List<IrInstr> empty = [];
+            f.code = empty;
+        }
+        natives.add(f);
+        i = i + 1;
+    }
+    List<IrFunction> all = [];
+    i = 0;
+    while (i < functions.length) {
+        CheckedFunction cf = functions[i];
+        if (cf.native) {
+            int j = 0;
+            while (j < natives.length) {
+                if (natives[j].key == cf.key) { all.add(natives[j]); j = natives.length; } else { j = j + 1; }
+            }
+        } else {
+            if (bodyMap.containsKey(cf.key)) {
+                all.add(bodies[bodyMap[cf.key]]);
+            } else {
+                Node n = checked.modules[cf.module].program.nodes[cf.node];
+                List<IrInstr> emptyCode = [];
+                IrFunction f = IrFunction(cf.key, cf.ret, n.file, n.line, n.column, n.offset,
+                    false, false, cf.paramNames, cf.params, cf.paramMut, emptyCode);
+                all.add(f);
+            }
+        }
+        i = i + 1;
+    }
+    List<String> managed = [];
+    i = 0;
+    while (i < checked.rawManagedOrder.length) {
+        managed.add(checked.rawManagedOrder[i]);
+        i = i + 1;
+    }
+    List<String> defined = [];
+    i = 0;
+    while (i < checked.rawDefinedOrder.length) {
+        defined.add(checked.rawDefinedOrder[i]);
+        i = i + 1;
+    }
+    IrProgram prog = IrProgram(bodies, natives, all, classes, managed, defined);
+    String verr = verifyProgramIR(prog);
+    if (verr.length > 0) { return _irFail(verr); }
+    return IrResult(true, "", prog);
+}
+
+bool _validUTF8(byte[] data, int used) {
+    int i = 0;
+    while (i < used) {
+        int c = data[i];
+        i = i + 1;
+        if (c >= 128) {
+            if (c < 194 || c > 244) { return false; }
+            int count = 1;
+            if (c >= 224) { count = 2; }
+            if (c >= 240) { count = 3; }
+            if (count > used - i) { return false; }
+            int next = data[i];
+            if ((c == 224 && next < 160) || (c == 237 && next >= 160)
+                || (c == 240 && next < 144) || (c == 244 && next >= 144)) {
+                return false;
+            }
+            while (count > 0) {
+                if (data[i] < 128 || data[i] >= 192) { return false; }
+                count = count - 1;
+                i = i + 1;
+            }
+        }
+    }
+    return true;
+}
+
+bool _validRawLiteral(String raw) {
+    int n = raw.byteLength;
+    if (n < 2) { return false; }
+    if (raw.byteAt(0) != 34) { return false; }
+    if (raw.byteAt(n - 1) != 34) { return false; }
+    byte[] out = new byte[n];
+    int used = 0;
+    int i = 1;
+    bool bad = false;
+    while (i < n - 1 && !bad) {
+        int c = raw.byteAt(i);
+        i = i + 1;
+        if (c != 92) {
+            out[used] = c;
+            used = used + 1;
+        } else {
+            if (i >= n - 1) {
+                bad = true;
+            } else {
+                int e = raw.byteAt(i);
+                i = i + 1;
+                bool handled = false;
+                if (e == 97) { out[used] = 7; used = used + 1; handled = true; }
+                if (e == 98) { out[used] = 8; used = used + 1; handled = true; }
+                if (e == 102) { out[used] = 12; used = used + 1; handled = true; }
+                if (e == 110) { out[used] = 10; used = used + 1; handled = true; }
+                if (e == 114) { out[used] = 13; used = used + 1; handled = true; }
+                if (e == 116) { out[used] = 9; used = used + 1; handled = true; }
+                if (e == 118) { out[used] = 11; used = used + 1; handled = true; }
+                if (e == 92) { out[used] = 92; used = used + 1; handled = true; }
+                if (e == 34) { out[used] = 34; used = used + 1; handled = true; }
+                if (e == 39) { out[used] = 39; used = used + 1; handled = true; }
+                if (e == 120) {
+                    handled = true;
+                    if (i + 1 >= n - 1) {
+                        bad = true;
+                    } else {
+                        int h1 = _hexValue(raw.byteAt(i));
+                        int h2 = _hexValue(raw.byteAt(i + 1));
+                        if (h1 < 0 || h2 < 0) {
+                            bad = true;
+                        } else {
+                            out[used] = h1 * 16 + h2;
+                            used = used + 1;
+                            i = i + 2;
+                        }
+                    }
+                }
+                if (e == 117 || e == 85) {
+                    handled = true;
+                    int digits = 4;
+                    if (e == 85) { digits = 8; }
+                    if (i + digits >= n) {
+                        bad = true;
+                    } else {
+                        int value = 0;
+                        int d = 0;
+                        while (d < digits && !bad) {
+                            int hv = _hexValue(raw.byteAt(i + d));
+                            if (hv < 0) {
+                                bad = true;
+                            } else {
+                                value = value * 16 + hv;
+                            }
+                            d = d + 1;
+                        }
+                        if (!bad) {
+                            i = i + digits;
+                            int nextUsed = _emitRune(out, used, value);
+                            if (nextUsed < 0) {
+                                bad = true;
+                            } else {
+                                used = nextUsed;
+                            }
+                        }
+                    }
+                }
+                if (!handled && e >= 48 && e <= 55) {
+                    handled = true;
+                    if (i + 1 >= n - 1) {
+                        bad = true;
+                    } else {
+                        int o1 = raw.byteAt(i) - 48;
+                        int o2 = raw.byteAt(i + 1) - 48;
+                        if (o1 < 0 || o1 > 7 || o2 < 0 || o2 > 7) {
+                            bad = true;
+                        } else {
+                            int value = (e - 48) * 64 + o1 * 8 + o2;
+                            if (value > 255) {
+                                bad = true;
+                            } else {
+                                out[used] = value;
+                                used = used + 1;
+                                i = i + 2;
+                            }
+                        }
+                    }
+                }
+                if (!handled) { bad = true; }
+            }
+        }
+    }
+    if (bad) { return false; }
+    return _validUTF8(out, used);
+}
+
+bool _canonicalLiteral(String arg) {
+    if (!_validRawLiteral(arg)) { return false; }
+    String decoded = _decodeLiteral(arg);
+    return _quoteString(decoded) == arg;
+}
+
+bool _validIntConst(String s) {
+    if (s.byteLength == 0) { return false; }
+    int i = 0;
+    bool neg = false;
+    if (s.byteAt(0) == 45) {
+        if (s.byteLength == 1) { return false; }
+        neg = true;
+        i = 1;
+    }
+    int first = i;
+    while (i < s.byteLength) {
+        int ch = s.byteAt(i);
+        if (ch < 48 || ch > 57) { return false; }
+        i = i + 1;
+    }
+    if (s.byteAt(first) == 48 && s.byteLength - first > 1) { return false; }
+    if (neg && s.byteAt(first) == 48) { return false; }
+    String digits = s.byteSlice(first, s.byteLength);
+    String limit = "9223372036854775807";
+    if (neg) { limit = "9223372036854775808"; }
+    if (digits.byteLength < limit.byteLength) { return true; }
+    if (digits.byteLength > limit.byteLength) { return false; }
+    int j = 0;
+    while (j < digits.byteLength) {
+        int a = digits.byteAt(j);
+        int b = limit.byteAt(j);
+        if (a < b) { return true; }
+        if (a > b) { return false; }
+        j = j + 1;
+    }
+    return true;
+}
+
+class _Slot {
+    String typ;
+    String root;
+    bool writable;
+    bool owned;
+    bool isShared;
+    String array;
+    int generation;
+    int depth;
+}
+
+class _Scope {
+    String kind;
+    int guards;
+    List<String> names;
+    List<String> temps;
+    bool returned;
+    bool thenReturned;
+}
+
+class _Storage {
+    bool ok;
+    bool isMut;
+    String ret;
+    List<String> params;
+}
+
+class _Ver {
+    IrProgram p;
+    Map<String, int> funcMap;
+    Map<String, int> classMap;
+    Map<String, int> managedMap;
+}
+
+_Slot _noSlot() {
+    return _Slot("", "", false, false, false, "", 0, 0);
+}
+
+_Slot _getSlot(Map<String, _Slot> slots, String name) {
+    if (slots.containsKey(name)) { return slots[name]; }
+    return _noSlot();
+}
+
+_Scope _noScope() {
+    List<String> names = [];
+    List<String> temps = [];
+    return _Scope("", 0, names, temps, false, false);
+}
+
+_Storage _noStorage() {
+    List<String> params = [];
+    return _Storage(false, false, "", params);
+}
+
+_Storage _storageSig(String typ, String op) {
+    _TypeParts parts = _splitType(typ);
+    bool list = parts.base == "List";
+    String k = "int";
+    String item = parts.args[0];
+    if (!list) {
+        k = parts.args[0];
+        item = parts.args[1];
+    }
+    List<String> params = [];
+    String ret = "void";
+    bool isMut = false;
+    bool ok = true;
+    if (op == "size") {
+        ret = "int";
+    } else { if (op == "isEmpty") {
+        ret = "bool";
+    } else { if (op == "clear") {
+        isMut = true;
+    } else { if (list && op == "get") {
+        ret = item;
+        params.add("int");
+    } else { if (op == "capacity") {
+        ret = "int";
+    } else { if (op == "used" && !list) {
+        ret = "int";
+    } else { if (op == "unique") {
+        ret = "bool";
+    } else { if (op == "allocate") {
+        isMut = true;
+        params.add("int");
+        params.add("int");
+    } else { if (op == "erase") {
+        isMut = true;
+        params.add("int");
+    } else { if (list && op == "append") {
+        isMut = true;
+        params.add(item);
+    } else { if (list && op == "replace") {
+        isMut = true;
+        params.add("int");
+        params.add(item);
+    } else { if (!list && op == "require") {
+        ret = "int";
+        params.add("int");
+        params.add("int");
+    } else { if (list && op == "check") {
+        params.add("int");
+        params.add("int");
+    } else { if (!list && op == "bucket") {
+        ret = "int";
+        params.add(k);
+    } else { if (!list && op == "state") {
+        ret = "int";
+        params.add("int");
+    } else { if (!list && op == "key") {
+        ret = k;
+        params.add("int");
+    } else { if (!list && op == "value") {
+        ret = item;
+        params.add("int");
+    } else { if (!list && op == "store") {
+        isMut = true;
+        params.add("int");
+        params.add(k);
+        params.add(item);
+    } else {
+        ok = false;
+    } } } } } } } } } } } } } } } } } }
+    if (!ok) { return _noStorage(); }
+    return _Storage(true, isMut, ret, params);
+}
+
+bool _irAggregate(_Ver v, String t) {
+    if (v.classMap.containsKey(t)) { return true; }
+    return _isContainer(t) && v.managedMap.containsKey(t);
+}
+
+bool _irValidType(_Ver v, String t) {
+    return _isPrimitive(t) || _irAggregate(v, t);
+}
+
+bool _irCallable(_Ver v, IrFunction d) {
+    if (!d.hasBody && !d.native) { return false; }
+    if (d.ret != "void" && !_irValidType(v, d.ret)) { return false; }
+    int i = 0;
+    while (i < d.paramTypes.length) {
+        String pt = d.paramTypes[i];
+        if (!_isArrayType(pt)) {
+            if (!_irValidType(v, pt)) { return false; }
+            bool isMut = false;
+            if (i < d.paramMut.length) { if (d.paramMut[i] == 1) { isMut = true; } }
+            if (_isPrimitive(pt) && isMut) { return false; }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+String _posText(String file, int line, int column) {
+    if (file.byteLength > 0) { return file + ":" + String(line) + ":" + String(column); }
+    return String(line) + ":" + String(column);
+}
+
+String _badIR(IrFunction f, IrInstr x) {
+    return _posText(x.file, x.line, x.column) + ": invalid IR " + x.op + " in " + f.key;
+}
+
+bool _m0(IrInstr x) {
+    return x.args.length == 0;
+}
+
+bool _m1(IrInstr x, Map<String, _Slot> slots, String t) {
+    if (x.args.length != 1) { return false; }
+    return _getSlot(slots, x.args[0]).typ == t;
+}
+
+bool _m2(IrInstr x, Map<String, _Slot> slots, String t0, String t1) {
+    if (x.args.length != 2) { return false; }
+    return _getSlot(slots, x.args[0]).typ == t0 && _getSlot(slots, x.args[1]).typ == t1;
+}
+
+bool _m3(IrInstr x, Map<String, _Slot> slots, String t0, String t1, String t2) {
+    if (x.args.length != 3) { return false; }
+    return _getSlot(slots, x.args[0]).typ == t0 && _getSlot(slots, x.args[1]).typ == t1
+        && _getSlot(slots, x.args[2]).typ == t2;
+}
+
+bool _m4(IrInstr x, Map<String, _Slot> slots, String t0, String t1, String t2, String t3) {
+    if (x.args.length != 4) { return false; }
+    return _getSlot(slots, x.args[0]).typ == t0 && _getSlot(slots, x.args[1]).typ == t1
+        && _getSlot(slots, x.args[2]).typ == t2 && _getSlot(slots, x.args[3]).typ == t3;
+}
+
+String _verifyCore(_Ver v, IrFunction d) {
+    if (!d.hasBody || d.native || !_irCallable(v, d)) {
+        return _posText(d.file, d.line, d.column) + ": invalid IR signature";
+    }
+    Map<String, _Slot> slots = {};
+    List<String> params = [];
+    int pi = 0;
+    while (pi < d.paramNames.length) {
+        String pt = d.paramTypes[pi];
+        if (pt == "String") { params.add("v_" + d.paramNames[pi]); }
+        bool writable = _isPrimitive(pt);
+        if (pi < d.paramMut.length) { if (d.paramMut[pi] == 1) { writable = true; } }
+        slots["v_" + d.paramNames[pi]] = _Slot(pt, "", writable, false, false, "", 0, 0);
+        pi = pi + 1;
+    }
+    List<_Scope> stack = [];
+    List<String> initNames = [];
+    List<String> initTemps = [];
+    stack.add(_Scope("function", 0, initNames, initTemps, false, false));
+    int drops = 0;
+    int temps = 0;
+    String local = "";
+    String sharedLocal = "";
+    String ret = "";
+    String taken = "";
+    int xi = 0;
+    while (xi < d.code.length) {
+        IrInstr x = d.code[xi];
+        int last = stack.length - 1;
+        _Scope scope = stack[last];
+        if ((x.op == "class.field") != (x.field.length > 0)) { return _badIR(d, x); }
+        if (x.line <= 0 || x.column < 1) { return _badIR(d, x); }
+        if (scope.returned && x.op != "end" && x.op != "else") { return _badIR(d, x); }
+        if (x.op != "call" && x.callee.length > 0) { return _badIR(d, x); }
+        int ai = 0;
+        while (ai < x.args.length) {
+            _Slot sa = _getSlot(slots, x.args[ai]);
+            if (sa.root.length > 0) {
+                _Slot sr = _getSlot(slots, sa.root);
+                if (sr.typ.length == 0) { return _badIR(d, x); }
+            }
+            ai = ai + 1;
+        }
+        if (drops > 0 && x.op != "guard.drop" && x.op != "end" && x.op != "else" && x.op != "return") {
+            return _badIR(d, x);
+        }
+        if (params.length > 0 && x.op != "string.param.retain") { return _badIR(d, x); }
+        if (local.length > 0 && x.op != "temp.drop" && x.op != "string.guard" && x.op != "class.guard") {
+            return _badIR(d, x);
+        }
+        if (sharedLocal.length > 0 && x.op != "temp.drop" && x.op != "shared.guard") { return _badIR(d, x); }
+        if (taken.length > 0 && x.op != "string.return.retain") { return _badIR(d, x); }
+        if (ret.length > 0 && x.op != "temp.drop" && x.op != "guard.drop" && x.op != "return") {
+            return _badIR(d, x);
+        }
+        if (temps != 0) {
+            if (x.op == "guard.drop" || x.op == "return" || x.op == "array.alloc.guarded"
+                || x.op == "string.guard" || x.op == "class.guard" || x.op == "shared.guard"
+                || x.op == "loop" || x.op == "while") {
+                return _badIR(d, x);
+            }
+        }
+        _Slot first = _noSlot();
+        if (x.args.length > 0) { first = _getSlot(slots, x.args[0]); }
+        String out = "";
+        String op = x.op;
+        if (op == "collection.empty") {
+            if (!_isContainer(x.typ) || !v.managedMap.containsKey(x.typ) || !_m0(x)) { return _badIR(d, x); }
+            out = x.typ;
+        } else { if (op == "class.new") {
+            if (!v.classMap.containsKey(x.typ)) { return _badIR(d, x); }
+            IrClass c = v.p.classes[v.classMap[x.typ]];
+            if (c.fieldTypes.length != x.args.length) { return _badIR(d, x); }
+            int k = 0;
+            while (k < c.fieldTypes.length) {
+                if (_getSlot(slots, x.args[k]).typ != c.fieldTypes[k]) { return _badIR(d, x); }
+                k = k + 1;
+            }
+            out = x.typ;
+        } else { if (op == "class.field") {
+            if (x.args.length != 1 || !v.classMap.containsKey(first.typ)) { return _badIR(d, x); }
+            IrClass c = v.p.classes[v.classMap[first.typ]];
+            String ft = "";
+            int k = 0;
+            while (k < c.fieldNames.length) {
+                if (c.fieldNames[k] == x.field) { ft = c.fieldTypes[k]; }
+                k = k + 1;
+            }
+            if (ft.length == 0) { return _badIR(d, x); }
+            out = ft;
+        } else { if (op == "class.local" || op == "class.copy" || op == "class.return") {
+            if (!_irAggregate(v, x.typ) || !_m1(x, slots, x.typ)) { return _badIR(d, x); }
+            if (op == "class.local" && v.managedMap.containsKey(x.typ)) { local = x.dst; }
+            if (op == "class.return") { ret = x.dst; }
+            out = x.typ;
+        } else { if (op == "class.replace") {
+            if (!_irAggregate(v, first.typ) || !first.writable || !_m2(x, slots, first.typ, first.typ)) {
+                return _badIR(d, x);
+            }
+        } else { if (op == "shared.new") {
+            if (!v.classMap.containsKey(x.typ) || !_m1(x, slots, x.typ) || first.isShared) { return _badIR(d, x); }
+            sharedLocal = x.dst;
+            out = x.typ;
+        } else { if (op == "shared.alias") {
+            if (!v.classMap.containsKey(x.typ) || !_m1(x, slots, x.typ) || !first.isShared) { return _badIR(d, x); }
+            sharedLocal = x.dst;
+            out = x.typ;
+        } else { if (op == "shared.guard") {
+            if (x.args.length != 1 || first.typ.length == 0 || !first.isShared
+                || !v.classMap.containsKey(first.typ) || sharedLocal.length == 0
+                || x.args[0] != sharedLocal || scope.kind == "loop") {
+                return _badIR(d, x);
+            }
+            sharedLocal = "";
+            scope.guards = scope.guards + 1;
+            stack[last] = scope;
+        } else { if (op == "string.literal") {
+            if (x.args.length != 1 || !_canonicalLiteral(x.args[0])) { return _badIR(d, x); }
+            out = "String";
+        } else { if (op == "string.param.retain") {
+            if (!_m1(x, slots, "String") || params.length == 0 || params[0] != x.args[0]) { return _badIR(d, x); }
+            List<String> np = [];
+            int k = 1;
+            while (k < params.length) { np.add(params[k]); k = k + 1; }
+            params = np;
+            scope.guards = scope.guards + 1;
+            stack[last] = scope;
+        } else { if (op == "string.local.retain" || op == "string.return.retain" || op == "string.retain") {
+            if (!_m1(x, slots, "String")) { return _badIR(d, x); }
+            if (op == "string.local.retain") { local = x.dst; }
+            if (op == "string.return.retain") {
+                if (taken.length > 0 && taken != x.args[0]) { return _badIR(d, x); }
+                taken = "";
+                ret = x.dst;
+            }
+            out = "String";
+        } else { if (op == "string.guard" || op == "class.guard") {
+            bool isStr = first.typ == "String";
+            if ((op == "string.guard") != isStr || !_m1(x, slots, first.typ) || local.length == 0
+                || x.args[0] != local || scope.kind == "loop") {
+                return _badIR(d, x);
+            }
+            local = "";
+            scope.guards = scope.guards + 1;
+            stack[last] = scope;
+        } else { if (op == "string.replace") {
+            if (!_m2(x, slots, "String", "String") || !first.writable) { return _badIR(d, x); }
+        } else { if (op == "string.bytes.copy" || op == "string.bytes.take") {
+            if (!_m1(x, slots, "byte[]")) { return _badIR(d, x); }
+            if (op == "string.bytes.take") {
+                if (!first.owned) { return _badIR(d, x); }
+                taken = x.dst;
+            }
+            out = "String";
+        } else { if (op == "string.bool") {
+            if (!_m1(x, slots, "bool")) { return _badIR(d, x); }
+            out = "String";
+        } else { if (op == "string.int") {
+            if (!_m1(x, slots, "int")) { return _badIR(d, x); }
+            out = "String";
+        } else { if (op == "string.concat" || op == "string.contains") {
+            if (!_m2(x, slots, "String", "String")) { return _badIR(d, x); }
+            out = "String";
+            if (op == "string.contains") { out = "bool"; }
+        } else { if (op == "string.appendInt" || op == "string.byteAt") {
+            if (!_m2(x, slots, "String", "int")) { return _badIR(d, x); }
+            out = "String";
+            if (op == "string.byteAt") { out = "int"; }
+        } else { if (op == "string.substring" || op == "string.byteSlice") {
+            if (!_m3(x, slots, "String", "int", "int")) { return _badIR(d, x); }
+            out = "String";
+        } else { if (op == "string.length" || op == "string.byteLength" || op == "string.isEmpty") {
+            if (!_m1(x, slots, "String")) { return _badIR(d, x); }
+            out = "int";
+            if (op == "string.isEmpty") { out = "bool"; }
+        } else { if (op == "temp.drop") {
+            int n = scope.temps.length;
+            if (!_m0(x) || n == 0) { return _badIR(d, x); }
+            String tn = scope.temps[n - 1];
+            List<String> nt = scope.temps;
+            nt.remove(nt.length - 1);
+            scope.temps = nt;
+            stack[last] = scope;
+            slots[tn] = _noSlot();
+            temps = temps - 1;
+        } else { if (op == "array.alloc.guarded") {
+            if (!_isArrayType(x.typ) || !_m1(x, slots, "int") || scope.kind == "loop") { return _badIR(d, x); }
+            scope.guards = scope.guards + 1;
+            stack[last] = scope;
+            out = x.typ;
+        } else { if (op == "array.literal") {
+            if (!_isArrayType(x.typ) || x.args.length == 0) { return _badIR(d, x); }
+            String elem = "int";
+            if (x.typ == "byte[]") { elem = "byte"; }
+            int k = 0;
+            while (k < x.args.length) {
+                if (_getSlot(slots, x.args[k]).typ != elem) { return _badIR(d, x); }
+                k = k + 1;
+            }
+            out = x.typ;
+        } else { if (op == "guard.drop") {
+            if (!_m0(x)) { return _badIR(d, x); }
+            drops = drops + 1;
+        } else { if (op == "array.resize") {
+            if (!_m2(x, slots, "byte[]", "int") || !first.owned) { return _badIR(d, x); }
+            first.generation = first.generation + 1;
+            slots[x.args[0]] = first;
+        } else { if (op == "array.length") {
+            if (x.args.length != 1 || !_isArrayType(first.typ)) { return _badIR(d, x); }
+            out = "int";
+        } else { if (op == "checked.index") {
+            if (!_isArrayType(first.typ) || !_m2(x, slots, first.typ, "int")) { return _badIR(d, x); }
+            out = "@index";
+        } else { if (op == "checked.byte") {
+            if (!_m1(x, slots, "int")) { return _badIR(d, x); }
+            out = "byte";
+        } else { if (op == "array.load" || op == "array.store") {
+            if (x.args.length < 2 || !_isArrayType(first.typ)) { return _badIR(d, x); }
+            _Slot idx = _getSlot(slots, x.args[1]);
+            if (idx.typ != "@index" || idx.array != x.args[0] || idx.depth != stack.length
+                || idx.generation != first.generation) {
+                return _badIR(d, x);
+            }
+            if (op == "array.load") {
+                if (x.args.length != 2) { return _badIR(d, x); }
+                out = "int";
+            } else {
+                String elem = "int";
+                if (first.typ == "byte[]") { elem = "byte"; }
+                if (!first.writable || !_m3(x, slots, first.typ, "@index", elem)) { return _badIR(d, x); }
+            }
+        } else { if (op == "const") {
+            if (x.args.length != 1) { return _badIR(d, x); }
+            if (x.typ == "int") {
+                if (!_validIntConst(x.args[0])) { return _badIR(d, x); }
+            } else { if (x.typ == "bool") {
+                if (x.args[0] != "true" && x.args[0] != "false") { return _badIR(d, x); }
+            } else {
+                return _badIR(d, x);
+            } }
+            out = x.typ;
+        } else { if (op == "local" || op == "load") {
+            if (!_isScalar(x.typ) || !_m1(x, slots, x.typ)) { return _badIR(d, x); }
+            out = x.typ;
+        } else { if (op == "store") {
+            if (x.args.length != 2 || !_isScalar(first.typ)) { return _badIR(d, x); }
+            _Slot dst = _getSlot(slots, x.args[0]);
+            _Slot val = _getSlot(slots, x.args[1]);
+            if (!dst.writable || dst.typ != val.typ) { return _badIR(d, x); }
+        } else { if (op == "checked.neg") {
+            if (!_m1(x, slots, "int")) { return _badIR(d, x); }
+            out = "int";
+        } else { if (op == "checked.add" || op == "checked.sub" || op == "checked.mul"
+            || op == "checked.divide" || op == "checked.rem") {
+            if (!_m2(x, slots, "int", "int")) { return _badIR(d, x); }
+            out = "int";
+        } else { if (op == "not") {
+            if (!_m1(x, slots, "bool")) { return _badIR(d, x); }
+            out = "bool";
+        } else { if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+            if (!_m2(x, slots, "int", "int")) { return _badIR(d, x); }
+            out = "bool";
+        } else { if (op == "==" || op == "!=") {
+            if (!_m2(x, slots, "int", "int") && !_m2(x, slots, "bool", "bool")
+                && !_m2(x, slots, "String", "String")) {
+                return _badIR(d, x);
+            }
+            out = "bool";
+        } else { if (op == "call") {
+            if (!v.funcMap.containsKey(x.callee)) { return _badIR(d, x); }
+            IrFunction callee = v.p.all[v.funcMap[x.callee]];
+            if (!_irCallable(v, callee) || x.args.length != callee.paramTypes.length) { return _badIR(d, x); }
+            Map<String, bool> loans = {};
+            int k = 0;
+            while (k < callee.paramTypes.length) {
+                String bt = callee.paramTypes[k];
+                _Slot argSlot = _getSlot(slots, x.args[k]);
+                bool bmut = false;
+                if (k < callee.paramMut.length) { if (callee.paramMut[k] == 1) { bmut = true; } }
+                if (!_isPrimitive(bt)) {
+                    String root = argSlot.root;
+                    if (root.length == 0) { root = x.args[k]; }
+                    bool prevMut = false;
+                    bool seen = false;
+                    if (loans.containsKey(root)) { prevMut = loans[root]; seen = true; }
+                    if ((bmut && !argSlot.writable) || (seen && (bmut || prevMut))) { return _badIR(d, x); }
+                    loans[root] = bmut;
+                }
+                if (argSlot.typ != bt) { return _badIR(d, x); }
+                k = k + 1;
+            }
+            out = callee.ret;
+        } else { if (op == "print") {
+            if (!_m1(x, slots, "int") && !_m1(x, slots, "bool") && !_m1(x, slots, "String")) {
+                return _badIR(d, x);
+            }
+        } else { if (op == "return") {
+            bool needsCopy = d.ret == "String" || _irAggregate(v, d.ret);
+            if (needsCopy && (x.args.length != 1 || ret.length == 0 || x.args[0] != ret)) {
+                return _badIR(d, x);
+            }
+            if (!needsCopy && ret.length > 0) { return _badIR(d, x); }
+            if (first.root.length > 0) { return _badIR(d, x); }
+            ret = "";
+            if (d.ret == "void") {
+                if (!_m0(x)) { return _badIR(d, x); }
+            } else {
+                if (!_m1(x, slots, d.ret)) { return _badIR(d, x); }
+            }
+            int fk = 0;
+            while (fk < stack.length) {
+                _Scope frame = stack[fk];
+                drops = drops - frame.guards;
+                fk = fk + 1;
+            }
+            if (drops != 0) { return _badIR(d, x); }
+            scope.returned = true;
+            stack[last] = scope;
+        } else { if (op == "if" || op == "unless") {
+            if (!_m1(x, slots, "bool")) { return _badIR(d, x); }
+            List<String> nn = [];
+            List<String> nt = [];
+            stack.add(_Scope(op, 0, nn, nt, false, false));
+        } else { if (op == "loop") {
+            if (!_m0(x)) { return _badIR(d, x); }
+            List<String> nn = [];
+            List<String> nt = [];
+            stack.add(_Scope("loop", 0, nn, nt, false, false));
+        } else { if (op == "while") {
+            if (scope.kind != "loop" || !_m1(x, slots, "bool")) { return _badIR(d, x); }
+            scope.kind = "while";
+            stack[last] = scope;
+        } else { if (op == "else" || op == "end") {
+            if (scope.temps.length != 0 || !_m0(x) || stack.length == 1 || scope.kind == "loop") {
+                return _badIR(d, x);
+            }
+            if (!scope.returned && drops != scope.guards) { return _badIR(d, x); }
+            drops = 0;
+            int k = 0;
+            while (k < scope.names.length) {
+                String nm = scope.names[k];
+                if (slots.containsKey(nm)) { slots.remove(nm); }
+                k = k + 1;
+            }
+            if (op == "else") {
+                if (scope.kind != "if") { return _badIR(d, x); }
+                List<String> nn = [];
+                List<String> nt = [];
+                stack[last] = _Scope("else", 0, nn, nt, false, scope.returned);
+            } else {
+                bool childReturned = scope.returned;
+                bool childThen = scope.thenReturned;
+                stack.remove(stack.length - 1);
+                int pk = stack.length - 1;
+                _Scope parent = stack[pk];
+                parent.returned = childThen && childReturned;
+                stack[pk] = parent;
+            }
+        } else {
+            String cop = _stripPrefix(op, "collection.");
+            if (!_hasPrefix(op, "collection.") || !_isContainer(first.typ) || !v.managedMap.containsKey(first.typ)) {
+                return _badIR(d, x);
+            }
+            _Storage sig = _storageSig(first.typ, cop);
+            bool matched = sig.ok;
+            if (matched) {
+                if (sig.params.length == 0) { matched = _m1(x, slots, first.typ); }
+                else { if (sig.params.length == 1) { matched = _m2(x, slots, first.typ, sig.params[0]); }
+                else { if (sig.params.length == 2) { matched = _m3(x, slots, first.typ, sig.params[0], sig.params[1]); }
+                else { if (sig.params.length == 3) { matched = _m4(x, slots, first.typ, sig.params[0], sig.params[1], sig.params[2]); }
+                else { matched = false; } } }
+            }
+            if (!matched || sig.ret.length == 0 || (sig.isMut && !first.writable)) { return _badIR(d, x); }
+            if (cop != "size" && cop != "isEmpty" && cop != "clear" && cop != "get"
+                && !_hasPrefix(d.key, "@runtime_")) {
+                return _badIR(d, x);
+            }
+            out = sig.ret;
+        } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+        if (x.typ != out || ((out.length > 0 && out != "void") != (x.dst.length > 0))) {
+            return _badIR(d, x);
+        }
+        if (x.dst.length > 0) {
+            if (slots.containsKey(x.dst)) { return _badIR(d, x); }
+            if (_temporary2(v, x.op, out)) {
+                List<String> nt = scope.temps;
+                nt.add(x.dst);
+                scope.temps = nt;
+                stack[last] = scope;
+                temps = temps + 1;
+            }
+            _Slot res = _Slot(out, "", x.op == "collection.empty" || x.op == "class.local"
+                || x.op == "string.local.retain" || x.op == "local" || _isArrayType(out),
+                x.op == "array.alloc.guarded", x.op == "shared.new" || x.op == "shared.alias", "", 0, 0);
+            if (x.op == "class.field") {
+                res.root = first.root;
+                if (res.root.length == 0) { res.root = x.args[0]; }
+                res.writable = first.writable;
+            }
+            if (out == "@index") {
+                res.depth = stack.length;
+                res.array = x.args[0];
+                res.generation = first.generation;
+            }
+            slots[x.dst] = res;
+            _Scope sc2 = stack[last];
+            List<String> ns = sc2.names;
+            ns.add(x.dst);
+            sc2.names = ns;
+            stack[last] = sc2;
+        }
+        xi = xi + 1;
+    }
+    bool finalReturned = stack[0].returned;
+    if (params.length != 0 || local.length > 0 || sharedLocal.length > 0 || ret.length > 0
+        || taken.length > 0 || temps != 0 || stack.length != 1
+        || (!finalReturned && drops != stack[0].guards)
+        || (d.ret != "void" && !finalReturned)) {
+        return _posText(d.file, d.line, d.column) + ": invalid IR control flow";
+    }
+    return "";
+}
+
+bool _temporary2(_Ver v, String op, String typ) {
+    if (op == "class.field") { return false; }
+    if (v.managedMap.containsKey(typ) && typ != "String") {
+        return _hasPrefix(op, "collection.") || op == "class.new" || op == "class.copy" || op == "call";
+    }
+    return typ == "String" && op != "string.literal" && op != "string.local.retain" && op != "string.return.retain";
+}
+
+_Ver _newVer(IrProgram p) {
+    Map<String, int> funcMap = {};
+    int i = 0;
+    while (i < p.all.length) {
+        funcMap[p.all[i].key] = i;
+        i = i + 1;
+    }
+    Map<String, int> classMap = {};
+    i = 0;
+    while (i < p.classes.length) {
+        classMap[p.classes[i].key] = i;
+        i = i + 1;
+    }
+    Map<String, int> managedMap = {};
+    i = 0;
+    while (i < p.managed.length) {
+        managedMap[p.managed[i]] = 1;
+        i = i + 1;
+    }
+    return _Ver(p, funcMap, classMap, managedMap);
+}
+
+String verifyFunctionIR(IrProgram p, IrFunction f) {
+    _Ver v = _newVer(p);
+    return _verifyCore(v, f);
+}
+
+String verifyProgramIR(IrProgram p) {
+    _Ver v = _newVer(p);
+    int i = 0;
+    while (i < p.functions.length) {
+        String e = _verifyCore(v, p.functions[i]);
+        if (e.length > 0) { return e; }
+        i = i + 1;
+    }
+    return "";
+}
+
+IrReachResult _reachFail(String message) {
+    Map<String, bool> none = {};
+    List<String> order = [];
+    return IrReachResult(false, message, none, order);
+}
+
+List<IrCallback> defaultIrCallbacks() {
+    List<IrCallback> out = [];
+    List<String> a = [];
+    a.add("@files_transfer");
+    out.add(IrCallback("@files_withFile", a));
+    List<String> b = [];
+    b.add("@files_transferBytes");
+    out.add(IrCallback("@files_withBytes", b));
+    return out;
+}
+
+String _joinComma(List<String> items) {
+    String out = "";
+    int i = 0;
+    while (i < items.length) {
+        if (i > 0) { out = out + ", "; }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+IrReachResult reachableIR(IrProgram p, String entry, List<IrCallback> callbacks) {
+    Map<String, int> funcMap = {};
+    int i = 0;
+    while (i < p.all.length) {
+        funcMap[p.all[i].key] = i;
+        i = i + 1;
+    }
+    Map<String, List<String>> cbMap = {};
+    i = 0;
+    while (i < callbacks.length) {
+        IrCallback cb = callbacks[i];
+        List<String> list = [];
+        if (cbMap.containsKey(cb.from)) { list = cbMap[cb.from]; }
+        int j = 0;
+        while (j < cb.to.length) {
+            list.add(cb.to[j]);
+            j = j + 1;
+        }
+        cbMap[cb.from] = list;
+        i = i + 1;
+    }
+    Map<String, bool> seen = {};
+    seen[entry] = true;
+    List<String> queue = [];
+    queue.add(entry);
+    List<String> order = [];
+    order.add(entry);
+    int q = 0;
+    while (q < queue.length) {
+        String name = queue[q];
+        if (!funcMap.containsKey(name)) {
+            return _reachFail("可达性错误：函数 " + name + " 缺少声明");
+        }
+        IrFunction d = p.all[funcMap[name]];
+        List<String> targets = [];
+        if (cbMap.containsKey(name)) { targets = cbMap[name]; }
+        if (targets.length > 0 && !d.native) {
+            return _reachFail("可达性错误：原生回调来源 " + name + " 不是原生声明（目标 " + _joinComma(targets) + "）");
+        }
+        if (d.native) {
+            if (d.hasBody) {
+                return _reachFail("可达性错误：原生声明 " + name + " 不应具有 IR 函数体");
+            }
+            int ti = 0;
+            while (ti < targets.length) {
+                String target = targets[ti];
+                if (!funcMap.containsKey(target)) {
+                    return _reachFail("可达性错误：原生函数 " + name + " 的回调目标 " + target + " 缺少声明");
+                }
+                IrFunction td = p.all[funcMap[target]];
+                if (td.native) {
+                    return _reachFail("可达性错误：原生函数 " + name + " 的回调目标 " + target + " 不是秋浪函数");
+                }
+                if (!td.hasBody) {
+                    return _reachFail("可达性错误：原生函数 " + name + " 的回调目标 " + target + " 缺少 IR 函数体");
+                }
+                if (!seen.containsKey(target)) {
+                    seen[target] = true;
+                    order.add(target);
+                    queue.add(target);
+                }
+                ti = ti + 1;
+            }
+            q = q + 1;
+        } else {
+            if (!d.hasBody) {
+                return _reachFail("可达性错误：函数 " + name + " 缺少可执行声明");
+            }
+            int k = 0;
+            while (k < d.code.length) {
+                IrInstr x = d.code[k];
+                if (x.op == "call") {
+                    String target = x.callee;
+                    if (target.length == 0) {
+                        return _reachFail("可达性错误：函数 " + name + " 的调用缺少目标");
+                    }
+                    if (!funcMap.containsKey(target)) {
+                        return _reachFail("可达性错误：函数 " + name + " 调用的 " + target + " 缺少声明");
+                    }
+                    if (!seen.containsKey(target)) {
+                        seen[target] = true;
+                        order.add(target);
+                        queue.add(target);
+                    }
+                }
+                k = k + 1;
+            }
+            q = q + 1;
+        }
+    }
+    return IrReachResult(true, "", seen, order);
+}
+
+bool irIsReachable(IrReachResult r, String name) {
+    return r.reachable.containsKey(name);
+}

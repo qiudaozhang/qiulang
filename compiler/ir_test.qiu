@@ -1,0 +1,269 @@
+import std.test;
+import std.files;
+import local.ast;
+import local.lexer;
+import local.parser;
+import local.checker;
+import local.ir;
+
+String _readText(String path) {
+    byte[] data = new byte[256];
+    Result<int> r = readBytes(path, data);
+    while (!r.ok && r.error == "buffer too small") {
+        int need = r.value;
+        if (need < 1) { need = 1; }
+        data.resize(need);
+        r = readBytes(path, data);
+    }
+    if (!r.ok) { return ""; }
+    data.resize(r.value);
+    return String(data);
+}
+
+ModuleInput _mod(String id, String kind, String file, String prefix, String src, bool allowNative) {
+    LexResult lr = lexSource(file, src);
+    expect(lr.ok, "module lexes: " + file + " " + lr.message);
+    int last = lr.tokens.length - 1;
+    Token eof = lr.tokens[last];
+    ParseResult pr = parseTokens(file, lr.tokens, allowNative);
+    expect(pr.ok, "module parses: " + file + " " + pr.message);
+    return ModuleInput(id, kind, file, prefix, pr.program, eof.line, eof.column, eof.offset);
+}
+
+List<ModuleInput> _withRuntime(String file, String src, bool allowNative) {
+    List<ModuleInput> mods = [];
+    mods.add(_mod("main", "main", file, "", src, allowNative));
+    String rt = _readText("runtime/collections.qiu");
+    expect(rt.byteLength > 0, "runtime source readable");
+    mods.add(_mod("runtime.collections", "runtime", "runtime/collections.qiu", "@runtime", rt, false));
+    return mods;
+}
+
+IrProgram _build(String file, String src) {
+    CheckResult cr = checkModules(_withRuntime(file, src, false));
+    expect(cr.ok, "checks: " + cr.message);
+    IrResult ir = buildIR(cr.program);
+    expect(ir.ok, "builds IR: " + ir.message);
+    return ir.program;
+}
+
+IrProgram _buildNative(String file, String src) {
+    CheckResult cr = checkModules(_withRuntime(file, src, true));
+    expect(cr.ok, "checks native: " + cr.message);
+    IrResult ir = buildIR(cr.program);
+    expect(ir.ok, "builds native IR: " + ir.message);
+    return ir.program;
+}
+
+bool _contains(String text, String part) {
+    return text.contains(part);
+}
+
+IrInstr _ins(String op, String dst, String typ, String callee, String field, List<String> args) {
+    return IrInstr("bad.qiu", 1, 1, 0, op, dst, typ, callee, field, args);
+}
+
+List<String> _args1(String a) {
+    List<String> out = [];
+    out.add(a);
+    return out;
+}
+
+List<String> _args2(String a, String b) {
+    List<String> out = [];
+    out.add(a);
+    out.add(b);
+    return out;
+}
+
+IrFunction _func(String key, String ret, List<String> pnames, List<String> ptypes, List<int> pmut, List<IrInstr> code) {
+    return IrFunction(key, ret, "bad.qiu", 1, 1, 0, false, true, pnames, ptypes, pmut, code);
+}
+
+void testBuildAndDump() {
+    String src = "int add(int a, int b) { return a + b; }\nvoid main() {\n    int n = add(2, 3);\n    println(n);\n}\n";
+    IrProgram p = _build("sample.qiu", src);
+    String out = dumpIR(p);
+    expect(_contains(out, "func add(v_a: int, v_b: int) -> int  @sample.qiu:1:5"), "add header");
+    expect(_contains(out, "checked.add"), "checked add");
+    expect(_contains(out, "call add"), "call add");
+    expect(_contains(out, "v_n: int = local"), "local slot");
+    expect(_contains(out, "func main() -> void"), "main header");
+    expect(_contains(out, "endfunc"), "endfunc");
+    String again = dumpIR(p);
+    expectString(again, out, "repeat dump on same program");
+    String rebuild = dumpIR(_build("sample.qiu", src));
+    expectString(rebuild, out, "deterministic rebuild");
+}
+
+void testStringsAndBytes() {
+    String src = "String take() {\n"
+        + "    byte[] b = new byte[3];\n"
+        + "    b[0] = 65; b[1] = 66; b[2] = 67;\n"
+        + "    return String(b);\n"
+        + "}\n"
+        + "void main() {\n"
+        + "    String a = \"\\x41\\n\\u4e2d\";\n"
+        + "    String b = \"\\u00ad\\U0001F600\";\n"
+        + "    String c = take();\n"
+        + "    println(a + b + c);\n"
+        + "    println(a.length + a.byteLength + a.byteAt(0));\n"
+        + "    println(a.contains(\"中\"));\n"
+        + "    println(a.substring(1, 2) + a.byteSlice(0, 1));\n"
+        + "}\n";
+    IrProgram p = _build("strings.qiu", src);
+    String out = dumpIR(p);
+    expect(_contains(out, "string.literal \"A\\n中\""), "canonical literal quoting");
+    expect(_contains(out, "string.literal \"\\u00ad😀\""), "non-printable unicode escaping");
+    expect(_contains(out, "string.bytes.take"), "direct return takes byte storage");
+    expect(_contains(out, "string.contains"), "contains op");
+    expect(_contains(out, "string.substring"), "substring op");
+    expect(_contains(out, "string.byteSlice"), "byteSlice op");
+    expect(_contains(out, "string.byteLength"), "byteLength op");
+}
+
+void testCollectionsSharedAndReachability() {
+    String src = "class P { String s; List<int> xs; }\n"
+        + "int unused() { return 1; }\n"
+        + "int rec(int n) { if (n <= 0) { return 0; } return rec(n - 1) + 1; }\n"
+        + "T id<T>(T x) { return x; }\n"
+        + "void main() {\n"
+        + "    List<int> one = [id(1)];\n"
+        + "    Map<String, List<int>> m = {\"k\": one};\n"
+        + "    P p = P(\"a\" + 1, m[\"k\"]);\n"
+        + "    shared P a = p;\n"
+        + "    shared P b = a;\n"
+        + "    println(b.s + String(rec(one.length)));\n"
+        + "}\n";
+    IrProgram p = _build("mix.qiu", src);
+    String out = dumpIR(p);
+    expect(_contains(out, "collection.empty"), "collection literal");
+    expect(_contains(out, "call @runtime_add<int>"), "runtime add instance");
+    expect(_contains(out, "call @runtime_put<String,List<int>>"), "runtime put instance");
+    expect(_contains(out, "shared.new"), "shared new");
+    expect(_contains(out, "shared.alias"), "shared alias");
+    expect(_contains(out, "shared.guard"), "shared guard");
+    expect(_contains(out, "class.guard"), "class guard");
+    expect(_contains(out, "func id<int>"), "generic instance IR");
+    IrReachResult r = reachableIR(p, "main", defaultIrCallbacks());
+    expect(r.ok, "reachability ok: " + r.message);
+    expect(irIsReachable(r, "main"), "main reachable");
+    expect(irIsReachable(r, "rec"), "recursive function reachable");
+    expect(irIsReachable(r, "id<int>"), "generic instance reachable");
+    expect(irIsReachable(r, "@runtime_add<int>"), "runtime add reachable");
+    expect(!irIsReachable(r, "unused"), "unused function unreachable");
+    expect(!irIsReachable(r, "id<String>"), "uninstantiated instance absent");
+}
+
+void testVerifierRejectsMalformed() {
+    String src = "class P { int x; }\nvoid main() { List<int> a = []; }\n";
+    IrProgram p = _build("bad.qiu", src);
+    expectString(verifyFunctionIR(p, p.functions[0]), "", "generated main verifies");
+    List<String> noNames = [];
+    List<String> noTypes = [];
+    List<int> noMut = [];
+
+    List<IrInstr> c1 = [];
+    c1.add(_ins("const", "t1", "int", "", "", _args1("01")));
+    IrFunction bad1 = _func("bad1", "void", noNames, noTypes, noMut, c1);
+    expect(verifyFunctionIR(p, bad1) != "", "non-canonical int const rejected");
+
+    List<IrInstr> c2 = [];
+    c2.add(_ins("const", "t1", "bool", "", "", _args1("maybe")));
+    IrFunction bad2 = _func("bad2", "void", noNames, noTypes, noMut, c2);
+    expect(verifyFunctionIR(p, bad2) != "", "bad bool const rejected");
+
+    List<IrInstr> c3 = [];
+    c3.add(_ins("const", "t1", "int", "", "", _args1("1")));
+    c3.add(_ins("temp.drop", "", "", "", "", noNames));
+    IrFunction bad3 = _func("bad3", "void", noNames, noTypes, noMut, c3);
+    expect(verifyFunctionIR(p, bad3) != "", "unexpected temp.drop rejected");
+
+    List<IrInstr> c4 = [];
+    c4.add(_ins("class.field", "t1", "int", "", "x", _args1("v_p")));
+    IrFunction bad4 = _func("bad4", "void", noNames, noTypes, noMut, c4);
+    expect(verifyFunctionIR(p, bad4) != "", "class.field without receiver rejected");
+
+    List<IrInstr> c5 = [];
+    c5.add(_ins("const", "t1", "int", "", "", _args1("1")));
+    c5.add(_ins("const", "t2", "int", "", "", _args1("2")));
+    c5.add(_ins("checked.add", "t3", "bool", "", "", _args2("t1", "t2")));
+    IrFunction bad5 = _func("bad5", "void", noNames, noTypes, noMut, c5);
+    expect(verifyFunctionIR(p, bad5) != "", "checked.add wrong result type rejected");
+
+    List<IrInstr> c6 = [];
+    c6.add(_ins("const", "t1", "int", "", "", _args1("1")));
+    IrFunction bad6 = _func("bad6", "int", noNames, noTypes, noMut, c6);
+    expect(verifyFunctionIR(p, bad6) != "", "missing return rejected");
+
+    List<String> pnames = _args1("r");
+    List<String> ptypes = _args1("P");
+    List<int> pmut = [];
+    pmut.add(0);
+    List<IrInstr> c7 = [];
+    c7.add(_ins("class.field", "t1", "int", "", "x", _args1("v_r")));
+    c7.add(_ins("const", "t2", "int", "", "", _args1("2")));
+    c7.add(_ins("store", "", "", "", "", _args2("t1", "t2")));
+    IrFunction bad7 = _func("bad7", "void", pnames, ptypes, pmut, c7);
+    expect(verifyFunctionIR(p, bad7) != "", "store through read-only class rejected");
+}
+
+void testReachabilityCallbacksAndErrors() {
+    String src = "int nat();\n"
+        + "void reachable() { println(1); }\n"
+        + "void skipped() { println(2); }\n"
+        + "void main() { println(nat()); }\n";
+    IrProgram p = _buildNative("native.qiu", src);
+    List<String> targets = [];
+    targets.add("reachable");
+    List<IrCallback> cbs = [];
+    cbs.add(IrCallback("nat", targets));
+    IrReachResult ok = reachableIR(p, "main", cbs);
+    expect(ok.ok, "callback reachability ok: " + ok.message);
+    expect(irIsReachable(ok, "nat"), "native declaration reachable");
+    expect(irIsReachable(ok, "reachable"), "callback target reachable");
+    expect(!irIsReachable(ok, "skipped"), "other function unreachable");
+
+    List<String> badTarget = [];
+    badTarget.add("reachable");
+    List<IrCallback> wrongSource = [];
+    wrongSource.add(IrCallback("main", badTarget));
+    IrReachResult e1 = reachableIR(p, "main", wrongSource);
+    expect(!e1.ok, "callback from non-native rejected");
+    expect(_contains(e1.message, "不是原生声明"), "callback source diagnostic");
+
+    List<String> missingTarget = [];
+    missingTarget.add("missing");
+    List<IrCallback> missing = [];
+    missing.add(IrCallback("nat", missingTarget));
+    IrReachResult e2 = reachableIR(p, "main", missing);
+    expect(!e2.ok, "missing callback target rejected");
+    expect(_contains(e2.message, "缺少声明"), "missing callback diagnostic");
+
+    List<String> nativeTarget = [];
+    nativeTarget.add("nat");
+    List<IrCallback> toNative = [];
+    toNative.add(IrCallback("nat", nativeTarget));
+    IrReachResult e3 = reachableIR(p, "main", toNative);
+    expect(!e3.ok, "native callback target rejected");
+    expect(_contains(e3.message, "不是秋浪函数"), "native target diagnostic");
+}
+
+void testRepeatedBuildsAreDeterministic() {
+    String src = "class Box<T> { T value; }\n"
+        + "String label(int n) { return \"item\" + n; }\n"
+        + "void main() {\n"
+        + "    List<String> xs = [label(1), label(2)];\n"
+        + "    Box<List<String>> b = Box(xs);\n"
+        + "    Map<String, int> m = {\"n\": b.value.length};\n"
+        + "    String s = label(m[\"n\"]) + String(true);\n"
+        + "    println(s);\n"
+        + "}\n";
+    String first = dumpIR(_build("repeat.qiu", src));
+    int i = 0;
+    while (i < 20) {
+        String again = dumpIR(_build("repeat.qiu", src));
+        expectString(again, first, "identical dump iteration " + String(i));
+        i = i + 1;
+    }
+}

@@ -154,13 +154,68 @@ Token _name(mut _Parser p) {
 }
 
 int _emit(mut _Parser p, String kind, Token at, String text, bool flag, List<int> children) {
-    p.nodes.add(Node(kind, p.file, at.line, at.column, at.offset, text, flag, children, 0, 0, 0));
+    p.nodes.add(Node(kind, p.file, at.line, at.column, at.offset, text, flag, children,
+        at.line, at.column, at.offset, false, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     return p.nodes.length - 1;
 }
 
 int _emitAt(mut _Parser p, String kind, int line, int column, int offset, String text, bool flag, List<int> children) {
-    p.nodes.add(Node(kind, p.file, line, column, offset, text, flag, children, 0, 0, 0));
+    p.nodes.add(Node(kind, p.file, line, column, offset, text, flag, children,
+        line, column, offset, false, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     return p.nodes.length - 1;
+}
+
+void _setEnd(mut _Parser p, int index, Token t) {
+    if (index < 0) { return; }
+    Node n = p.nodes[index];
+    n.endLine = t.line;
+    n.endColumn = t.column;
+    n.endOffset = t.offset;
+    p.nodes[index] = n;
+}
+
+void _setEndLast(mut _Parser p, int index) {
+    if (index < 0) { return; }
+    Token t = p.tokens[p.i - 1];
+    _setEnd(p, index, t);
+}
+
+void _copyEnd(mut _Parser p, int index, int from) {
+    if (index < 0 || from < 0) { return; }
+    Node src = p.nodes[from];
+    Node n = p.nodes[index];
+    n.endLine = src.endLine;
+    n.endColumn = src.endColumn;
+    n.endOffset = src.endOffset;
+    p.nodes[index] = n;
+}
+
+void _setAux(mut _Parser p, int index, Token t) {
+    if (index < 0) { return; }
+    Node n = p.nodes[index];
+    n.auxLine = t.line;
+    n.auxColumn = t.column;
+    n.auxOffset = t.offset;
+    p.nodes[index] = n;
+}
+
+void _setElseTok(mut _Parser p, int index, Token t) {
+    if (index < 0) { return; }
+    Node n = p.nodes[index];
+    n.elseLine = t.line;
+    n.elseColumn = t.column;
+    n.elseOffset = t.offset;
+    p.nodes[index] = n;
+}
+
+void _setGrouped(mut _Parser p, int index, Token open) {
+    if (index < 0) { return; }
+    Node n = p.nodes[index];
+    n.grouped = true;
+    n.parenLine = open.line;
+    n.parenColumn = open.column;
+    n.parenOffset = open.offset;
+    p.nodes[index] = n;
 }
 
 String _nodeText(_Parser p, int index) {
@@ -409,7 +464,9 @@ int _parseClassDecl(mut _Parser p) {
         _fail(p, name, "class 至少需要一个字段");
         return -1;
     }
-    return _emit(p, "ClassDecl", name, name.text, false, kids);
+    int node = _emit(p, "ClassDecl", name, name.text, false, kids);
+    if (closed) { _setEndLast(p, node); }
+    return node;
 }
 
 int _parseFuncDecl(mut _Parser p) {
@@ -458,7 +515,9 @@ int _parseFuncDecl(mut _Parser p) {
         if (p.failed) { return -1; }
         kids.add(body);
     }
-    return _emit(p, "FuncDecl", name, name.text, native, kids);
+    int node = _emit(p, "FuncDecl", name, name.text, native, kids);
+    if (!native && kids.length > 0) { _copyEnd(p, node, kids[kids.length - 1]); }
+    return node;
 }
 
 void _parseDecls(mut _Parser p) {
@@ -538,7 +597,9 @@ int _parseArrayInit(mut _Parser p, String arrayType) {
         if (p.failed) { return -1; }
         List<int> kids = [];
         kids.add(size);
-        return _emit(p, "NewArray", first, elem, false, kids);
+        int node = _emit(p, "NewArray", first, elem, false, kids);
+        _setEndLast(p, node);
+        return node;
     }
     _need(p, "{");
     if (p.failed) { return -1; }
@@ -558,7 +619,9 @@ int _parseArrayInit(mut _Parser p, String arrayType) {
             elems.add(next);
         }
     }
-    return _emit(p, "ArrayLit", first, "", false, elems);
+    int node = _emit(p, "ArrayLit", first, "", false, elems);
+    _setEndLast(p, node);
+    return node;
 }
 
 int _parseLet(mut _Parser p) {
@@ -591,7 +654,9 @@ int _parseLet(mut _Parser p) {
     List<int> kids = [];
     kids.add(typ);
     kids.add(init);
-    return _emit(p, "Let", name, name.text, false, kids);
+    int node = _emit(p, "Let", name, name.text, false, kids);
+    _setEndLast(p, node);
+    return node;
 }
 
 int _parseReturn(mut _Parser p) {
@@ -608,7 +673,9 @@ int _parseReturn(mut _Parser p) {
         _need(p, ";");
         if (p.failed) { return -1; }
     }
-    return _emit(p, "Return", t, "", false, kids);
+    int node = _emit(p, "Return", t, "", false, kids);
+    _setEndLast(p, node);
+    return node;
 }
 
 int _parseWhile(mut _Parser p) {
@@ -620,12 +687,16 @@ int _parseWhile(mut _Parser p) {
     if (p.failed) { return -1; }
     _need(p, ")");
     if (p.failed) { return -1; }
+    Token condClose = p.tokens[p.i - 1];
     int body = _parseBlock(p);
     if (p.failed) { return -1; }
     List<int> kids = [];
     kids.add(cond);
     kids.add(body);
-    return _emit(p, "While", t, "", false, kids);
+    int node = _emit(p, "While", t, "", false, kids);
+    _setAux(p, node, condClose);
+    _copyEnd(p, node, body);
+    return node;
 }
 
 int _parseIf(mut _Parser p) {
@@ -637,17 +708,30 @@ int _parseIf(mut _Parser p) {
     if (p.failed) { return -1; }
     _need(p, ")");
     if (p.failed) { return -1; }
+    Token condClose = p.tokens[p.i - 1];
     int yes = _parseBlock(p);
     if (p.failed) { return -1; }
     List<int> kids = [];
     kids.add(cond);
     kids.add(yes);
+    bool hasElse = false;
+    Token elseTok = t;
     if (_eat(p, "else")) {
+        hasElse = true;
+        elseTok = p.tokens[p.i - 1];
         int no = _parseBlock(p);
         if (p.failed) { return -1; }
         kids.add(no);
     }
-    return _emit(p, "If", t, "", false, kids);
+    int node = _emit(p, "If", t, "", false, kids);
+    _setAux(p, node, condClose);
+    if (hasElse) {
+        _setElseTok(p, node, elseTok);
+        _copyEnd(p, node, kids[kids.length - 1]);
+    } else {
+        _copyEnd(p, node, yes);
+    }
+    return node;
 }
 
 int _parsePrintln(mut _Parser p) {
@@ -663,7 +747,9 @@ int _parsePrintln(mut _Parser p) {
     if (p.failed) { return -1; }
     List<int> kids = [];
     kids.add(value);
-    return _emit(p, "Println", t, "", false, kids);
+    int node = _emit(p, "Println", t, "", false, kids);
+    _setEndLast(p, node);
+    return node;
 }
 
 int _parseShared(mut _Parser p) {
@@ -687,7 +773,9 @@ int _parseShared(mut _Parser p) {
     List<int> kids = [];
     kids.add(typ);
     kids.add(value);
-    return _emit(p, "SharedLet", name, name.text, false, kids);
+    int node = _emit(p, "SharedLet", name, name.text, false, kids);
+    _setEndLast(p, node);
+    return node;
 }
 
 bool _stmtDone(_Parser p, int index) {
@@ -732,8 +820,11 @@ int _parseBlock(mut _Parser p) {
         }
     }
     if (p.failed) { return -1; }
+    Token closeTok = p.tokens[p.i - 1];
     p.scopes.remove(p.scopes.length - 1);
-    return _emit(p, "Block", open, "", false, statements);
+    int node = _emit(p, "Block", open, "", false, statements);
+    _setEnd(p, node, closeTok);
+    return node;
 }
 
 List<int> _parseCallArgs(mut _Parser p) {
@@ -778,7 +869,10 @@ int _parseCallFromName(mut _Parser p, Token name) {
         kids.add(args[i]);
         i = i + 1;
     }
-    return _emit(p, "Call", name, name.text, false, kids);
+    Token closeTok = p.tokens[p.i - 1];
+    int node = _emit(p, "Call", name, name.text, false, kids);
+    _setEnd(p, node, closeTok);
+    return node;
 }
 
 int _parsePostfix(mut _Parser p, int expr) {
@@ -798,6 +892,7 @@ int _parsePostfix(mut _Parser p, int expr) {
                     i = i + 1;
                 }
                 expr = _emit(p, "MethodCall", member, member.text, false, kids);
+                _setEndLast(p, expr);
             } else {
                 List<int> kids = [];
                 kids.add(expr);
@@ -808,18 +903,13 @@ int _parsePostfix(mut _Parser p, int expr) {
             if (_eat(p, "[")) {
                 int index = _parseExpr(p, 1);
                 if (p.failed) { return -1; }
-                Token close = _peek(p);
                 _need(p, "]");
                 if (p.failed) { return -1; }
                 List<int> kids = [];
                 kids.add(expr);
                 kids.add(index);
                 expr = _emit(p, "Index", open, "", false, kids);
-                Node indexNode = p.nodes[expr];
-                indexNode.endLine = close.line;
-                indexNode.endColumn = close.column;
-                indexNode.endOffset = close.offset;
-                p.nodes[expr] = indexNode;
+                _setEndLast(p, expr);
             } else {
                 more = false;
             }
@@ -844,13 +934,17 @@ int _parseListLiteral(mut _Parser p, Token open) {
         }
     }
     if (p.failed) { return -1; }
-    return _emit(p, "ListLit", open, "", false, elems);
+    int node = _emit(p, "ListLit", open, "", false, elems);
+    _setEndLast(p, node);
+    return node;
 }
 
 int _parseBraceLiteral(mut _Parser p, Token open) {
     if (_eat(p, "}")) {
         List<int> empty = [];
-        return _emit(p, "BraceLit", open, "", false, empty);
+        int node = _emit(p, "BraceLit", open, "", false, empty);
+        _setEndLast(p, node);
+        return node;
     }
     int first = _parseExpr(p, 1);
     if (p.failed) { return -1; }
@@ -878,7 +972,9 @@ int _parseBraceLiteral(mut _Parser p, Token open) {
             }
         }
         if (p.failed) { return -1; }
-        return _emit(p, "MapLit", open, "", false, entries);
+        int node = _emit(p, "MapLit", open, "", false, entries);
+        _setEndLast(p, node);
+        return node;
     }
     List<int> elems = [];
     elems.add(first);
@@ -895,7 +991,9 @@ int _parseBraceLiteral(mut _Parser p, Token open) {
         }
     }
     if (p.failed) { return -1; }
-    return _emit(p, "ArrayLit", open, "", false, elems);
+    int node = _emit(p, "ArrayLit", open, "", false, elems);
+    _setEndLast(p, node);
+    return node;
 }
 
 int _parseAtom(mut _Parser p) {
@@ -907,6 +1005,8 @@ int _parseAtom(mut _Parser p) {
         if (p.failed) { return -1; }
         _need(p, ")");
         if (p.failed) { return -1; }
+        _setEndLast(p, node);
+        _setGrouped(p, node, t);
     } else {
         if (t.text == "!") {
             int operand = _parseAtom(p);
@@ -914,6 +1014,7 @@ int _parseAtom(mut _Parser p) {
             List<int> kids = [];
             kids.add(operand);
             node = _emit(p, "Unary", t, "!", false, kids);
+            _copyEnd(p, node, operand);
         } else {
             if (t.text == "-") {
                 int operand = _parseAtom(p);
@@ -921,6 +1022,7 @@ int _parseAtom(mut _Parser p) {
                 List<int> kids = [];
                 kids.add(operand);
                 node = _emit(p, "Unary", t, "-", false, kids);
+                _copyEnd(p, node, operand);
             } else {
                 if (t.kind == kindInt()) {
                     List<int> kids = [];
@@ -946,6 +1048,7 @@ int _parseAtom(mut _Parser p) {
                                 kids.add(typ);
                                 String typeText = _nodeText(p, typ);
                                 node = _emit(p, "CollectionEmpty", t, typeText, false, kids);
+                                _setEndLast(p, node);
                             } else {
                                 if (t.text == "String") {
                                     if (_eat(p, "(")) {
@@ -956,6 +1059,7 @@ int _parseAtom(mut _Parser p) {
                                         List<int> kids = [];
                                         kids.add(arg);
                                         node = _emit(p, "StringCall", t, "String", false, kids);
+                                        _setEndLast(p, node);
                                     } else {
                                         List<int> kids = [];
                                         node = _emit(p, "Ident", t, t.text, false, kids);
@@ -973,6 +1077,7 @@ int _parseAtom(mut _Parser p) {
                                         List<int> kids = [];
                                         kids.add(size);
                                         node = _emit(p, "NewArray", t, elemToken.text, false, kids);
+                                        _setEndLast(p, node);
                                     } else {
                                         if (t.text == "[") {
                                             node = _parseListLiteral(p, t);
@@ -1044,6 +1149,7 @@ int _parseExpr(mut _Parser p, int min) {
             kids.add(left);
             kids.add(right);
             left = _emit(p, "Binary", op, op.text, false, kids);
+            _copyEnd(p, left, right);
         }
     }
     return left;
@@ -1067,7 +1173,9 @@ int _parseSimpleStmt(mut _Parser p) {
         if (p.failed) { return -1; }
         List<int> kids = [];
         kids.add(expr);
-        return _emit(p, "ExprStmt", name, "", false, kids);
+        int node = _emit(p, "ExprStmt", name, "", false, kids);
+        _setEndLast(p, node);
+        return node;
     }
     List<int> empty = [];
     int expr = _emit(p, "Ident", name, name.text, false, empty);
@@ -1079,7 +1187,9 @@ int _parseSimpleStmt(mut _Parser p) {
         if (p.failed) { return -1; }
         List<int> kids = [];
         kids.add(expr);
-        return _emit(p, "ExprStmt", name, "", false, kids);
+        int node = _emit(p, "ExprStmt", name, "", false, kids);
+        _setEndLast(p, node);
+        return node;
     }
     _need(p, "=");
     if (p.failed) { return -1; }
@@ -1090,7 +1200,9 @@ int _parseSimpleStmt(mut _Parser p) {
     List<int> kids = [];
     kids.add(expr);
     kids.add(value);
-    return _emit(p, "Assign", name, "", false, kids);
+    int node = _emit(p, "Assign", name, "", false, kids);
+    _setEndLast(p, node);
+    return node;
 }
 
 int _parseStatement(mut _Parser p) {

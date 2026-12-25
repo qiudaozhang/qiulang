@@ -1,0 +1,403 @@
+// Differential harness for the Qiu type and borrow checker. It loads the entry
+// file plus local and standard modules, checks them, and prints:
+//   E <line> <column> <offset> <hex message>          on failure
+//   N <line> <column> <offset> <hex related message>  when a related position exists
+// or on success:
+//   F <hex checked function>   checked body order
+//   T <hex defined type>       concrete type definition order
+//   M <hex managed type>       managed type insertion order
+//   A <hex native function>    native declarations
+//   X <module> <node> <hex kind> <hex type> <hex target> <hex root> <flags>
+import std.args;
+import std.diagnostics;
+import std.files;
+import local.ast;
+import local.lexer;
+import local.parser;
+import local.checker;
+import local.ir;
+
+String _hex(String text) {
+    String digits = "0123456789abcdef";
+    String out = "";
+    int i = 0;
+    while (i < text.byteLength) {
+        int b = text.byteAt(i);
+        int high = b / 16;
+        int low = b % 16;
+        out = out + digits.substring(high, high + 1) + digits.substring(low, low + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+String _hexId(String text) {
+    return _hex(text);
+}
+
+String _dirname(String path) {
+    int slash = -1;
+    int i = 0;
+    while (i < path.byteLength) {
+        if (path.byteAt(i) == 47) { slash = i; }
+        i = i + 1;
+    }
+    if (slash < 0) { return "."; }
+    if (slash == 0) { return "/"; }
+    return path.byteSlice(0, slash);
+}
+
+String _joinPath(String dir, String rel) {
+    if (dir == "." || dir == "") { return rel; }
+    if (dir.byteAt(dir.byteLength - 1) == 47) { return dir + rel; }
+    return dir + "/" + rel;
+}
+
+String _stdFile(String root, String name) {
+    String rel = "std/" + name + ".qiu";
+    return _joinPath(root, rel);
+}
+
+String _runtimeFile(String root) {
+    return _joinPath(root, "runtime/collections.qiu");
+}
+
+String _replaceChar(String s, String before, String after) {
+    String out = "";
+    int start = 0;
+    int i = 0;
+    while (i + before.byteLength <= s.byteLength) {
+        if (s.byteSlice(i, i + before.byteLength) == before) {
+            out = out + s.byteSlice(start, i) + after;
+            i = i + before.byteLength;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out + s.byteSlice(start, s.byteLength);
+}
+
+List<String> _stdDeps(String name) {
+    List<String> deps = [];
+    if (name == "strings" || name == "files" || name == "json" || name == "time" || name == "math") {
+        deps.add("errors");
+    }
+    if (name == "test") {
+        deps.add("args");
+        deps.add("diagnostics");
+    }
+    return deps;
+}
+
+class _Parsed {
+    bool ok;
+    String file;
+    Program program;
+    int line;
+    int column;
+    int offset;
+    String message;
+    int eofLine;
+    int eofColumn;
+    int eofOffset;
+    bool missing;
+}
+
+_Parsed _parseData(String file, byte[] data, bool allowNative) {
+    LexResult lr = lexBytes(file, data);
+    if (!lr.ok) {
+        List<Node> nodes = [];
+        Program empty = Program(nodes, -1);
+        return _Parsed(false, file, empty, lr.line, lr.column, lr.offset, lr.message, 0, 0, 0, false);
+    }
+    int last = lr.tokens.length - 1;
+    Token eof = lr.tokens[last];
+    ParseResult pr = parseTokens(file, lr.tokens, allowNative);
+    if (!pr.ok) {
+        return _Parsed(false, file, pr.program, pr.line, pr.column, pr.offset, pr.message, eof.line, eof.column, eof.offset, false);
+    }
+    return _Parsed(true, file, pr.program, 0, 0, 0, "", eof.line, eof.column, eof.offset, false);
+}
+
+_Parsed _readAndParse(String actualPath, String logicalFile, bool allowNative) {
+    byte[] data = new byte[256];
+    Result<int> read = readBytes(actualPath, data);
+    while (!read.ok && read.error == "buffer too small") {
+        int need = read.value;
+        if (need < 1) { need = 1; }
+        data.resize(need);
+        read = readBytes(actualPath, data);
+    }
+    if (!read.ok) {
+        List<Node> nodes = [];
+        Program empty = Program(nodes, -1);
+        return _Parsed(false, logicalFile, empty, 0, 0, 0, read.error, 0, 0, 0, true);
+    }
+    data.resize(read.value);
+    return _parseData(logicalFile, data, allowNative);
+}
+
+class _Loader {
+    String stdRoot;
+    String mainDir;
+    String mainPath;
+    List<ModuleInput> modules;
+    Map<String, int> index;
+    Map<String, int> loadedStd;
+    List<String> active;
+    bool hasLocal;
+    bool failed;
+    String errFile;
+    int errLine;
+    int errColumn;
+    int errOffset;
+    String errMessage;
+}
+
+_Loader _newLoader(String root, String mainPath) {
+    String dir = _dirname(mainPath);
+    List<ModuleInput> modules = [];
+    Map<String, int> index = {};
+    Map<String, int> loadedStd = {};
+    List<String> active = [];
+    return _Loader(root, dir, mainPath, modules, index, loadedStd, active, false, false, "", 0, 0, 0, "");
+}
+
+void _loaderFailNode(mut _Loader ld, int mi, int ni, String message) {
+    if (ld.failed) { return; }
+    ModuleInput m = ld.modules[mi];
+    Node n = m.program.nodes[ni];
+    ld.failed = true;
+    ld.errFile = n.file;
+    ld.errLine = n.line;
+    ld.errColumn = n.column;
+    ld.errOffset = n.offset;
+    ld.errMessage = message;
+}
+
+void _loaderFailPos(mut _Loader ld, String file, int line, int column, int offset, String message) {
+    if (ld.failed) { return; }
+    ld.failed = true;
+    ld.errFile = file;
+    ld.errLine = line;
+    ld.errColumn = column;
+    ld.errOffset = offset;
+    ld.errMessage = message;
+}
+
+String _joinStrings(List<String> items, String sep) {
+    String out = "";
+    int i = 0;
+    while (i < items.length) {
+        if (i > 0) { out = out + sep; }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+void _loadStd(mut _Loader ld, String name, int errMi, int errNi) {
+    if (ld.failed) { return; }
+    if (ld.loadedStd.containsKey(name)) { return; }
+    String file = _stdFile(ld.stdRoot, name);
+    String logical = "std/" + name + ".qiu";
+    _Parsed pr = _readAndParse(file, logical, true);
+    if (pr.missing) {
+        Node n = ld.modules[errMi].program.nodes[errNi];
+        ld.failed = true;
+        ld.errFile = n.file;
+        ld.errLine = n.line;
+        ld.errColumn = n.column;
+        ld.errOffset = n.offset;
+        ld.errMessage = "未知标准库 std." + name;
+        return;
+    }
+    if (!pr.ok) {
+        _loaderFailPos(ld, pr.file, pr.line, pr.column, pr.offset, pr.message);
+        return;
+    }
+    ld.loadedStd[name] = 1;
+    List<String> deps = _stdDeps(name);
+    int di = 0;
+    while (di < deps.length && !ld.failed) {
+        _loadStd(ld, deps[di], errMi, errNi);
+        di = di + 1;
+    }
+    if (ld.failed) { return; }
+    ModuleInput mod = ModuleInput("std." + name, "std", logical, "@" + name,
+        pr.program, pr.eofLine, pr.eofColumn, pr.eofOffset);
+    ld.modules.add(mod);
+    int idx = ld.modules.length - 1;
+    ld.index["std." + name] = idx;
+}
+
+void _loadImport(mut _Loader ld, int mi, int ni) {
+    if (ld.failed) { return; }
+    Node imp = ld.modules[mi].program.nodes[ni];
+    String id = imp.text;
+    if (id.byteLength > 4 && id.byteSlice(0, 4) == "std.") {
+        String name = id.byteSlice(4, id.byteLength);
+        _loadStd(ld, name, mi, ni);
+        return;
+    }
+    if (ld.active.contains(id)) {
+        List<String> chain = [];
+        int i = 0;
+        while (i < ld.active.length) {
+            chain.add(ld.active[i]);
+            i = i + 1;
+        }
+        chain.add(id);
+        _loaderFailNode(ld, mi, ni, "模块依赖环: " + _joinStrings(chain, " -> "));
+        return;
+    }
+    if (ld.index.containsKey(id)) { return; }
+    String rel = _replaceChar(id.byteSlice(6, id.byteLength), ".", "/") + ".qiu";
+    String path = _joinPath(ld.mainDir, rel);
+    if (path == ld.mainPath) {
+        _loaderFailNode(ld, mi, ni, "不能导入入口文件 " + path);
+        return;
+    }
+    _Parsed pr = _readAndParse(path, path, false);
+    if (pr.missing) {
+        _loaderFailNode(ld, mi, ni, "读取模块 " + id + " 失败: open " + path + ": no such file or directory");
+        return;
+    }
+    if (!pr.ok) {
+        _loaderFailPos(ld, pr.file, pr.line, pr.column, pr.offset, pr.message);
+        return;
+    }
+    String prefix = "_local" + _hexId(id);
+    ModuleInput mod = ModuleInput(id, "local", path, prefix, pr.program,
+        pr.eofLine, pr.eofColumn, pr.eofOffset);
+    ld.modules.add(mod);
+    int idx = ld.modules.length - 1;
+    ld.index[id] = idx;
+    ld.hasLocal = true;
+    List<String> stack = ld.active;
+    stack.add(id);
+    ld.active = stack;
+    _loadImportsOf(ld, idx);
+    List<String> popped = ld.active;
+    if (popped.length > 0) { popped.remove(popped.length - 1); }
+    ld.active = popped;
+}
+
+void _loadImportsOf(mut _Loader ld, int mi) {
+    if (ld.failed) { return; }
+    ModuleInput mod = ld.modules[mi];
+    Program p = mod.program;
+    if (p.root < 0) { return; }
+    Node root = p.nodes[p.root];
+    List<int> top = root.children;
+    int i = 0;
+    while (i < top.length && !ld.failed) {
+        int ni = top[i];
+        Node n = p.nodes[ni];
+        if (n.kind == "Import") {
+            _loadImport(ld, mi, ni);
+        }
+        i = i + 1;
+    }
+}
+
+void _loadAll(mut _Loader ld, String mainPath) {
+    _Parsed pr = _readAndParse(mainPath, mainPath, false);
+    if (pr.missing) {
+        _loaderFailPos(ld, mainPath, 0, 0, 0, "读取入口失败: " + pr.message);
+        return;
+    }
+    if (!pr.ok) {
+        _loaderFailPos(ld, pr.file, pr.line, pr.column, pr.offset, pr.message);
+        return;
+    }
+    ModuleInput mod = ModuleInput("main", "main", mainPath, "", pr.program,
+        pr.eofLine, pr.eofColumn, pr.eofOffset);
+    ld.modules.add(mod);
+    ld.index["main"] = 0;
+    _loadImportsOf(ld, 0);
+    if (ld.failed) { return; }
+    if (ld.hasLocal) {
+        ModuleInput m = ld.modules[0];
+        m.prefix = "_local" + _hexId("main");
+        ld.modules[0] = m;
+    }
+    String rtPath = _runtimeFile(ld.stdRoot);
+    _Parsed rp = _readAndParse(rtPath, "runtime/collections.qiu", false);
+    if (rp.missing) {
+        _loaderFailPos(ld, "runtime/collections.qiu", 0, 0, 0, "读取运行时失败: " + rp.message);
+        return;
+    }
+    if (!rp.ok) {
+        _loaderFailPos(ld, rp.file, rp.line, rp.column, rp.offset, rp.message);
+        return;
+    }
+    ModuleInput rmod = ModuleInput("runtime.collections", "runtime",
+        "runtime/collections.qiu", "@runtime", rp.program,
+        rp.eofLine, rp.eofColumn, rp.eofOffset);
+    ld.modules.add(rmod);
+    ld.index["runtime.collections"] = ld.modules.length - 1;
+}
+
+void _printError(String file, int line, int column, int offset, String message) {
+    println("E\t" + line + "\t" + column + "\t" + offset + "\t" + _hex(message));
+    reportError(file, line, column, message);
+}
+
+void main() {
+    if (argCount() < 1 || argCount() > 3) {
+        reportError("", 0, 0, "usage: ir_dump FILE [stdlib-root] [--reach]");
+        return;
+    }
+    String path = arg(0);
+    String root = ".";
+    bool reachMode = false;
+    int ai = 1;
+    while (ai < argCount()) {
+        if (arg(ai) == "--reach") {
+            reachMode = true;
+        } else {
+            root = arg(ai);
+        }
+        ai = ai + 1;
+    }
+    _Loader ld = _newLoader(root, path);
+    _loadAll(ld, path);
+    if (ld.failed) {
+        println("E\t" + ld.errLine + "\t" + ld.errColumn + "\t" + ld.errOffset + "\t" + _hex(ld.errMessage));
+        reportError(ld.errFile, ld.errLine, ld.errColumn, ld.errMessage);
+        return;
+    }
+    CheckResult result = checkModules(ld.modules);
+    if (!result.ok) {
+        println("E\t" + result.line + "\t" + result.column + "\t" + result.offset + "\t" + _hex(result.message));
+        reportError(result.file, result.line, result.column, result.message);
+        return;
+    }
+    IrResult ir = buildIR(result.program);
+    if (!ir.ok) {
+        println("E\t0\t0\t0\t" + _hex(ir.message));
+        reportError("", 0, 0, ir.message);
+        return;
+    }
+    if (reachMode) {
+        IrReachResult rr = reachableIR(ir.program, "main", defaultIrCallbacks());
+        if (!rr.ok) {
+            println("E\t0\t0\t0\t" + _hex(rr.message));
+            reportError("", 0, 0, rr.message);
+            return;
+        }
+        int i = 0;
+        while (i < rr.order.length) {
+            println("R\t" + _hex(rr.order[i]));
+            i = i + 1;
+        }
+        return;
+    }
+    String out = dumpIR(ir.program);
+    if (out.byteLength > 0 && out.byteAt(out.byteLength - 1) == 10) {
+        out = out.byteSlice(0, out.byteLength - 1);
+    }
+    println(out);
+}

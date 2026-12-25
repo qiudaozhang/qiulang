@@ -119,7 +119,7 @@ PASS testParseInt
 
 ## 编译器重写
 
-编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成词法分析器、语法分析器和类型与借用检查器。
+编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成词法分析器、语法分析器、类型与借用检查器和中间表示。
 
 [词法分析器](compiler/lexer.qiu) 的 `Token` 保留文件名、行列、字节偏移和原始文本，`LexResult` 同时返回 token 列表或首个错误的位置与消息。`lexBytes` 接受任意字节输入，按源码位置报告非法 UTF-8、NUL、未终止字符串或注释以及非法转义；`lexSource` 接受 UTF-8 `String`。行为与 Go 前端使用的 `text/scanner` 配置一致：Unicode 标识符规则、Go 风格字符串转义、跳过的 `//` 与 `/* */` 注释、合并连续十进制数字、`==`/`!=`/`<=`/`>=`/`&&`/`||` 双字符运算符、首字符 BOM、CRLF、制表符和按码点计数的列。字母与数字分类使用由 Go 1.27.1（Unicode 17.0.0）生成并内嵌的完整区间表。见[秋浪词法测试](compiler/lexer_test.qiu)、[Go 对照测试](lexer_rewrite_test.go) 和[差分输出工具](compiler/lexer_dump.qiu)。
 
@@ -127,7 +127,9 @@ PASS testParseInt
 
 [类型与借用检查器](compiler/checker.qiu) 消费已解析模块的扁平 AST。`checkModules` 检查模块列表，`checkSource`/`checkBytes` 词法、解析并检查单文件，返回 `CheckResult`；成功后 `CheckedProgram` 保存每个模块每个节点的表达式类型、解析目标、借用根和只读/共享/字节数组标志，以及已检查函数体顺序、具体类型定义顺序、受管类型和原生声明。检查覆盖类型模式与参数数量、值类型循环和展开限制、入口 `main`、缺失返回路径、类字段/构造、数组字面量与 `new`、`String()` 与字符串 UTF-8 字面量、整数范围、`shared` 仅类类型和只读别名、类/容器/数组的 `mut` 借用、调用期间持续到后续实参求值结束的根借用冲突及关联位置、集合字面量与下标/方法、`List`/`Map` 运行时泛型实例化和容器存储操作；没有加载集合运行时模块时仍检查调用方集合类型。与 Go 一致，泛型函数模板只在实例化时检查函数体，泛型类字段在具体类型使用时解析并检查。模块私有名称按 `ModuleInput.prefix` 限定，诊断按报告模块去除前缀并保留 `注：...` 关联位置。见[秋浪检查测试](compiler/checker_test.qiu)、[Go 差分测试](checker_rewrite_test.go) 和[差分输出工具](compiler/checker_dump.qiu)。为准确报告容器下标键错误，AST 的 `Index` 节点还保留右方括号的结束位置。
 
-Go 前端目前仍使用原词法分析器和解析器，生产路径尚未切换到秋浪检查器；秋浪实现独立验证，供后续中间表示阶段使用。
+[中间表示](compiler/ir.qiu) 消费 `CheckedProgram` 和每个检查函数体独立的节点类型/目标标注，构造结构化的 `IrProgram`、`IrFunction`、`IrInstr` 和 `IrClass`。构造过程按 Go 前端相同的求值顺序生成临时槽、受检算术、字符串/数组/类/集合/共享对象指令、清理栈和逐字段源码位置；为支持精确位置，[AST](compiler/ast.qiu) 节点额外记录结束 token、括号、条件右括号和 `else` 位置。模块私有名称在变量、参数、字段和函数名上按模块前缀限定。`buildIR` 为全部已检查函数（含不可达函数和具体泛型实例）生成 IR，并在返回前调用 `verifyProgramIR`；`verifyFunctionIR` 镜像 Go 校验器的槽位类型、借用冲突、临时值顺序、清理栈计数、数组下标来源、集合存储运算、字符串字面量与全部控制流规则。`reachableIR` 从入口沿 `call` 指令和显式原生回调表计算可达闭包并报告缺失声明、缺少函数体或回调来源错误；`defaultIrCallbacks` 保留 `@files_withFile -> @files_transfer` 和 `@files_withBytes -> @files_transferBytes`。`dumpIR` 输出与 `ql emit-ir` 逐字节一致的文本，包括原生声明和全部不可达函数。字符串字面量使用 Go 风格解码和规范化转义，Unicode 可打印判定使用由 Go 1.27.1 生成的区间表。见[秋浪中间表示测试](compiler/ir_test.qiu)、[Go 对照测试](ir_rewrite_test.go) 和[差分输出工具](compiler/ir_dump.qiu)（`--reach` 输出可达函数集合）。
+
+Go 前端和正式编译路径目前仍使用 Go 实现的解析器、检查器和 IR 生成器；秋浪实现独立验证，供后续机器码生成阶段使用。
 
 ```sh
 ./ql test compiler/lexer_test.qiu
@@ -136,6 +138,8 @@ go test -count=1 -run '^TestLexerRewrite' ./...
 go test -count=1 -run '^TestParserRewrite' ./...
 ./ql test compiler/checker_test.qiu
 go test -count=1 -run '^TestCheckerRewrite' ./...
+./ql test compiler/ir_test.qiu
+go test -count=1 -run '^TestIRRewrite' ./...
 ```
 
 ## 查看编译过程
@@ -628,6 +632,8 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 [词法重写测试](lexer_rewrite_test.go) 编译并运行[秋浪词法器差分工具](compiler/lexer_dump.qiu)，逐 token 对照 Go 前端的类型、文本、行列和字节偏移，并比较首个错误的位置、消息和诊断行。用例覆盖仓库中全部 `.qiu` 源文件、空输入、BOM、CRLF、注释和转义边界、数字与运算符合并、非法 UTF-8 序列、NUL、位置失效规则，以及 Unicode 字母和数字区间的全部边界。[秋浪单元测试](compiler/lexer_test.qiu) 同时验证 `lexSource`、`lexBytes` 和错误结果。
 
 [语法重写测试](parser_rewrite_test.go) 编译并运行[秋浪语法差分工具](compiler/parser_dump.qiu)，解析仓库中全部 `.qiu` 源文件并检查 AST 节点可达性、子节点范围和源码位置；对一组语法错误逐项比较 Go 前端与秋浪解析器的错误位置、消息和诊断行，并覆盖词法错误传播、BOM、泛型调用与比较表达式消歧、集合字面量、数组、`shared`、控制流和运算符优先级。[秋浪语法测试](compiler/parser_test.qiu) 验证 AST 结构、声明与表达式节点、位置和错误结果。
+
+[中间表示重写测试](ir_rewrite_test.go) 编译并运行[秋浪中间表示差分工具](compiler/ir_dump.qiu)，对全部示例、跨模块标准库、本地模块、原生与平台声明、泛型实例、集合、共享对象、字符串转义和不可达函数逐字节比较秋浪 `buildIR`/`dumpIR` 与 Go `emit-ir`，并比较两侧可达集合；同时覆盖十多次重复构建的确定性输出、输入错误的首个诊断位置和消息，以及无效 IR 校验拒绝。[秋浪中间表示测试](compiler/ir_test.qiu) 直接验证 IR 构造与文本、规范化字符串转义、清理与借用规则拒绝、可达性回调及其错误诊断、泛型实例和重复构建稳定性。
 
 [类型与借用重写测试](checker_rewrite_test.go) 编译并运行[秋浪检查差分工具](compiler/checker_dump.qiu)，逐项对照 Go 前端错误位置、消息、关联位置和诊断行，覆盖类型模式、入口、返回路径、循环类型、整数与字符串校验、泛型推断/冲突/实例体、`mut`/只读/`shared`、调用借用冲突与嵌套实参、集合与 `String()` 方法、数组调整大小、集合字面量与下标；对有效源码及示例、全部标准库导入、本地模块、`compiler/lexer_dump.qiu`、`compiler/parser_dump.qiu` 和自检的 `compiler/checker_dump.qiu` 比较已检查函数顺序、具体类型定义顺序、受管类型和原生声明，并覆盖本地模块缺失、循环、私有符号、重复定义、入口归属和模块内错误；[秋浪检查测试](compiler/checker_test.qiu) 验证类型/目标/根/标志标注、泛型实例、借用关联位置、集合回退检查和模块私有性。
 

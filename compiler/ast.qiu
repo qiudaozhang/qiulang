@@ -47,10 +47,23 @@ class Node {
     String text;
     bool flag;
     List<int> children;
-    // Optional secondary position (closing bracket for Index); zero when unused.
+    // Last token of this node's syntactic span (semicolon, closing brace, or
+    // the end of an expression). For Index this is the closing bracket.
     int endLine;
     int endColumn;
     int endOffset;
+    // Parenthesized expression marker and the outermost '(' position.
+    bool grouped;
+    int parenLine;
+    int parenColumn;
+    int parenOffset;
+    // Extra delimiters: condition ')' for If/While, else keyword for If.
+    int auxLine;
+    int auxColumn;
+    int auxOffset;
+    int elseLine;
+    int elseColumn;
+    int elseOffset;
 }
 
 class Program {
