@@ -1,5 +1,6 @@
 import std.args;
 import std.files;
+import std.diagnostics;
 
 // Copy arbitrary bytes. The destination is created or overwritten.
 void main() {
@@ -14,13 +15,13 @@ void main() {
         read = readBytes(arg(0), data);
     }
     if (!read.ok) {
-        println(read.error);
+        reportError(arg(0), 0, 0, read.error);
         return;
     }
     data.resize(read.value);
     Result<bool> written = writeBytes(arg(1), data);
     if (!written.ok) {
-        println(written.error);
+        reportError(arg(1), 0, 0, written.error);
         return;
     }
     println(read.value);

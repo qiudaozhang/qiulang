@@ -14,14 +14,18 @@ import (
 const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql run 文件.qiu [ 编译选项 ] [ -- 程序参数... ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
-	if err := cli(os.Args[1:]); err != nil {
+	os.Exit(runCLI(os.Args[1:]))
+}
+func runCLI(args []string) int {
+	if err := cli(args); err != nil {
 		var e *exec.ExitError
 		if errors.As(err, &e) && e.ExitCode() > 0 {
-			os.Exit(e.ExitCode())
+			return e.ExitCode()
 		}
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		writeDiagnostic(os.Stderr, err)
+		return 1
 	}
+	return 0
 }
 func cacheCLI(args []string) error {
 	if len(args) == 2 && args[0] == "clean" {

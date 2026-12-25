@@ -350,6 +350,8 @@ func emitNativeDeclarations(a nativeAsm, rt nativeRuntime, decls []*decl, labels
 		labels[name] = label
 		a.bind(label)
 		switch name {
+		case "@diagnostics_report":
+			emitNativeReport(a, rt)
 		case "argCount":
 			a.ldrImm(0, 28, nativeStateArgc)
 			a.ret()
@@ -416,6 +418,33 @@ func emitNativeArg(a nativeAsm, rt nativeRuntime) {
 	a.movReg(0, 20)
 	a.movReg(1, 21)
 	a.movImm(2, 0)
+	a.restoreFrame(frame, regs, 24)
+	a.ret()
+}
+
+// Diagnostics are recoverable: keep running so callers can report more than
+// one error and use normal scope cleanup. The entry returns the sticky status.
+func emitNativeReport(a nativeAsm, rt nativeRuntime) {
+	const frame = 32
+	regs := []nativeSavedReg{{19, 0}, {20, 8}}
+	a.saveFrame(frame, regs, 24)
+	a.movImm(3, 1)
+	a.strImm(3, 28, nativeStateExitCode)
+	a.ldrImm(19, 0, 0)
+	a.ldrImm(20, 0, 8)
+	loop, done := a.newLabel(), a.newLabel()
+	a.bind(loop)
+	a.cbz(20, done)
+	a.movImm(0, 2)
+	a.movReg(1, 19)
+	a.movReg(2, 20)
+	a.bl(rt.sysWrite)
+	a.cmpImm(0, 0)
+	a.bCond(condLE, done)
+	a.addReg(19, 19, 0)
+	a.subReg(20, 20, 0)
+	a.b(loop)
+	a.bind(done)
 	a.restoreFrame(frame, regs, 24)
 	a.ret()
 }

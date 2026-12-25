@@ -62,6 +62,29 @@ argv[3] = --
 
 参数属于运行时输入，不参与编译缓存键计算。引号和转义由调用方的 shell 处理，`ql run` 不会再次拆分或展开参数。
 
+## 编译器诊断
+
+`ql` 将源码错误写入标准错误，首行保留文件名、行号、列号和错误信息。行列从 1 开始，列按 Unicode 码点计数。下方显示编译时读取的源码，制表符按 4 列对齐。重复定义和借用冲突还会标出首次定义或借用的位置。前端遇到首个错误时停止。
+
+```text
+main.qiu:2:5: 未知函数或类 missing
+ 2 |     missing();
+   |     ^
+```
+
+秋浪程序可以用 [std.diagnostics](std/diagnostics.qiu) 报告多条错误。例如，下面的程序向标准错误写入两行，执行正常的资源清理后以状态码 1 退出。`ql run` 原样传递该状态码。
+
+```java
+import std.diagnostics;
+
+void main() {
+    reportError("main.qiu", 2, 5, "未知函数或类 missing");
+    reportError("", 0, 0, "编译失败");
+}
+```
+
+`reportError` 自动添加换行。路径为空时只输出消息，行号非正时省略行和列，列号非正时省略列。只导入模块、未调用该函数的程序仍可正常返回 0。文件错误的用法见[二进制复制示例](examples/binary.qiu)。
+
 ## 查看编译过程
 
 `./ql emit-ir examples/scalar.qiu` 输出[最大公约数示例](examples/scalar.qiu)的带类型中间表示（IR）。每个函数单独编号，`@3:22` 表示第 3 行第 22 列。比如 `checked.rem` 表示带运行时检查的整数取余，`loop` 到 `while` 之间的指令会在每次迭代前重新计算条件。
@@ -422,6 +445,7 @@ void main() {
 
 | 模块 | 用法与范围 |
 | --- | --- |
+| [std.diagnostics](std/diagnostics.qiu) | `reportError(path, line, column, message)` 向标准错误写入[诊断](#编译器诊断)，并将最终退出码设为 1。 |
 | [std.args](std/args.qiu) | `argCount()`、`arg(i)` 和 `args()` 读取[命令行参数](#命令行参数)，不含可执行文件名。 |
 | [std.strings](std/strings.qiu) | `trim` 去掉两端 ASCII 空白，`toUpper`、`toLower` 转换 ASCII 字母，其他字符保持原样。`startsWith`、`endsWith` 判断前后缀。`parseInt` 严格解析带可选正负号的十进制整数，返回 `Result<int>`。 |
 | [std.files](std/files.qiu) | `readFile(path)` 整体读取并检查 UTF-8，返回 `Result<String>`。`writeFile(path, text)` 创建或覆盖，`appendFile(path, text)` 创建或追加，均返回 `Result<bool>`。用 [二进制接口](#二进制文件) 读写任意字节。写入非原子，失败可能留下部分内容。相对路径基于进程工作目录，路径不能包含 NUL。 |

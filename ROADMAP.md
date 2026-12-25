@@ -6,13 +6,13 @@
 
 | 依赖 | 第一阶段开始时 | 当前 | 最终目标 |
 | --- | --- | --- | --- |
-| 标准库以 C 实现的函数声明 | 23 | 8 | 0 |
+| 标准库以 C 实现的函数声明 | 23 | 9 | 0 |
 | 编译器和构建驱动 | Go | Go | 秋浪 |
 | 代码生成和链接 | 生成 C，调用 cc | 所有秋浪函数均生成并验证 IR，按 `main` 可达性裁剪；macOS arm64 直接写出带 ad-hoc 签名的 Mach-O 可执行文件，Linux x86-64 和 arm64 直接写出静态 ELF 目标文件/可执行文件并覆盖完整语言与平台声明，均不调用 C 编译器、汇编器或链接器 | 直接生成目标平台可执行文件 |
 | 运行时 | C | 秋浪集合算法，macOS arm64 和 Linux x86-64 和 arm64 原生运行时代替 C 存储和基础操作，分别直接使用 Darwin/Linux 系统调用 | 秋浪和少量平台专用机器指令 |
 | 操作系统接口 | C 系统库 | macOS 原生平台声明由编译器生成，直接使用 Darwin 系统调用；Linux x86-64 和 arm64 平台声明直接使用 Linux 系统调用 | 明确列出每个平台的系统依赖 |
 
-当前 8 个原生声明包括文件操作 `_withFile`、`_withBytes`、`_read`、`_write`、`_writeBytes`，时钟 `now` 和启动参数 `argCount`、`arg`。二进制接口使用独立的回调签名和只读字节写入参数，保留 `String` 的 UTF-8 约束和数组的借用规则。启动参数来自进程入口。三个原生目标均复用现有平台能力，没有为这两项功能增加系统调用。移除过渡 C 后端时一并移除 [std/files.h](std/files.h) 和 [std/args.h](std/args.h)。
+当前 9 个原生声明包括文件操作 `_withFile`、`_withBytes`、`_read`、`_write`、`_writeBytes`，时钟 `now`、启动参数 `argCount`、`arg` 和诊断输出 `@diagnostics_report`。二进制接口使用独立的回调签名和只读字节写入参数，保留 `String` 的 UTF-8 约束和数组的借用规则。启动参数来自进程入口。诊断复用标准错误写入，程序清理后返回累计错误状态。三个原生目标均复用现有平台能力。移除过渡 C 后端时一并移除 [std/files.h](std/files.h)、[std/args.h](std/args.h) 和 [std/diagnostics.h](std/diagnostics.h)。
 
 这里只统计 `std/*.qiu` 中直接交给原生实现的函数，不含运行时、模板、宏、编译器生成的 C 和系统库调用。
 
@@ -85,8 +85,8 @@
 - [x] 支持[多文件程序](examples/modules/main.qiu)。`import local.report.summary;` 从入口目录加载本地源码，支持嵌套导入、共享依赖去重、私有名称、循环诊断、跨文件泛型和增量构建。见[模块加载器](local_modules.go)和[回归测试](local_modules_test.go)。
 - [x] 用 [std.args](std/args.qiu) 提供 `argCount()`、`arg(i)` 和 `args()`，通过 `ql run 文件.qiu -- 参数...` 转发参数。macOS arm64、Linux arm64、Linux amd64 和 C 后端共用从 0 开始且不含程序名的语义。见[示例](examples/args.qiu)和[参数测试](args_test.go)。
 - [x] 在 [std.files](std/files.qiu) 实现 `readBytes`、`writeBytes`、`appendBytes`，支持任意字节、缓冲区不足时返回所需长度及重试。文本接口继续验证 UTF-8。见[二进制复制示例](examples/binary.qiu)和[回归测试](binary_files_test.go)。
-- [ ] **下一项** 补齐编译器诊断能力。
-- [ ] 实现测试运行器。
+- [x] 补齐[编译器诊断](diagnostics.go)。命令行显示源码行、列指示和关联位置。[std.diagnostics](std/diagnostics.qiu) 支持连续报告错误，程序完成清理后以状态码 1 退出。见[诊断测试](diagnostics_test.go)。
+- [ ] **下一项** 实现测试运行器。
 - [ ] 按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 顺序用秋浪重写。
 - [ ] 用最后一版 Go 编译器生成第一代秋浪编译器。用第一代编译同一份源码生成第二代，再生成第三代。固定输入、路径、构建时间和目标选项，比较第二代与第三代产物。
 - [ ] 将依赖 Go 的测试驱动和生成工具迁移到秋浪。发布可复验的引导编译器、校验值和重建说明，归档旧工具链。

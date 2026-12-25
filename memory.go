@@ -5,12 +5,13 @@ package main
 type loan struct {
 	root string
 	mut  bool
+	at   token
 }
 
 func (p *parser) checkAccess(t token, v value, write bool) {
 	for _, l := range p.loans {
 		if l.root == v.root && (write || l.mut) {
-			t.fail("%s 借用冲突", v.root)
+			t.failRelated(l.at, "此前的借用从这里开始", "%s 借用冲突", v.root)
 		}
 	}
 }
@@ -20,7 +21,7 @@ func (p *parser) borrow(t token, v value, mut bool) {
 	}
 	if v.root != "" {
 		p.checkAccess(t, v, mut)
-		p.loans = append(p.loans, loan{v.root, mut})
+		p.loans = append(p.loans, loan{root: v.root, mut: mut, at: t})
 	}
 }
 

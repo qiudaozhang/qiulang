@@ -144,16 +144,20 @@ type checkedEnvironment struct {
 // loadCheckedEnvironment loads only the current input and embedded module
 // table through lex and imports, stopping before declaration collection.
 func loadCheckedEnvironment(path, src string) (env *checkedEnvironment, err error) {
+	var p *parser
 	defer func() {
 		if x := recover(); x != nil {
 			if e, ok := x.(diagnostic); ok {
+				if p != nil {
+					e.attach(p.modules)
+				}
 				err = e
 			} else {
 				panic(x)
 			}
 		}
 	}()
-	p := &parser{ts: lex(path, src), classes: map[string]*decl{}, funcs: map[string]*decl{}}
+	p = &parser{ts: lex(path, src), classes: map[string]*decl{}, funcs: map[string]*decl{}}
 	p.startModules(path, src)
 	p.imports()
 	return &checkedEnvironment{modules: p.modules, tokens: p.ts}, nil

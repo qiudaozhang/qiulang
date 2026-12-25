@@ -1,0 +1,13 @@
+// The platform writes exactly these bytes to stderr and remembers failure.
+void _report(String text);
+
+// Use zero for unknown coordinates and an empty path for a general error.
+void reportError(String path, int line, int column, String message) {
+    String location = path;
+    if (!path.isEmpty() && line > 0) {
+        location = location + ":" + line;
+        if (column > 0) { location = location + ":" + column; }
+    }
+    if (!location.isEmpty()) { location = location + ": "; }
+    _report(location + message + "\n");
+}

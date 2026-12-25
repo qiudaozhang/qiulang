@@ -11,12 +11,7 @@ type token struct {
 	kind rune
 	pos  scanner.Position
 }
-type diagnostic string
 
-func (e diagnostic) Error() string { return string(e) }
-func (t token) fail(msg string, args ...any) {
-	panic(diagnostic(t.pos.String() + ": " + fmt.Sprintf(msg, args...)))
-}
 func lex(path, src string) []token {
 	var s scanner.Scanner
 	s.Init(strings.NewReader(src))
@@ -27,7 +22,9 @@ func lex(path, src string) []token {
 		if !p.IsValid() {
 			p = s.Pos()
 		}
-		panic(diagnostic(p.String() + ": " + msg))
+		d := diagnostic{pos: p, message: msg}
+		d.capture(src)
+		panic(d)
 	}
 	var ts []token
 	for {
@@ -198,8 +195,12 @@ func (p *parser) collect() {
 		if n == "main" && owner.ID != "main" {
 			d.name.fail("入口 main 只能定义在入口文件中")
 		}
-		if p.classes[n] != nil || p.funcs[n] != nil {
-			d.name.fail("重复定义 %s", n)
+		prev := p.classes[n]
+		if prev == nil {
+			prev = p.funcs[n]
+		}
+		if prev != nil {
+			d.name.failRelated(prev.name, "首次定义在这里", "重复定义 %s", n)
 		}
 		seen := map[string]bool{}
 		if p.eat("<") {
@@ -349,6 +350,7 @@ func runFrontendIncremental(path, src string, context BuildContext, resources Gl
 	defer func() {
 		if x := recover(); x != nil {
 			if e, ok := x.(diagnostic); ok {
+				e.attach(modules)
 				err = e
 			} else {
 				panic(x)
@@ -370,8 +372,11 @@ func runFrontendIncremental(path, src string, context BuildContext, resources Gl
 	}
 	p.collect()
 	main := p.funcs["main"]
-	if main == nil || main.ret.text != "void" || len(main.fields) != 0 {
+	if main == nil {
 		p.peek().fail("入口应为 void main()")
+	}
+	if main.ret.text != "void" || len(main.fields) != 0 {
+		main.name.fail("入口应为 void main()")
 	}
 	if len(main.params) > 0 {
 		main.name.fail("入口不能是泛型函数")

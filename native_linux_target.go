@@ -83,8 +83,8 @@ func emitLinuxPhysicalStart(a *amd64Asm, entryVirtual int) {
 	a.store64(RAX, RBX, 8)
 	a.store64(R8, RBX, 2*8)
 	a.call(entryVirtual)
-	// exit_group(0)
-	a.movRegImm(RDI, 0)
+	// exit_group(status) uses the shared entry result in virtual x0.
+	a.load64(RDI, RBX, 0)
 	a.movRegImm(RAX, 231)
 	a.syscall()
 	a.ud2()

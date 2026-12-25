@@ -14,7 +14,8 @@ const (
 	nativeStateFault    = 56
 	nativeStateArgc     = 64
 	nativeStateArgv     = 72
-	nativeStateSize     = 80
+	nativeStateExitCode = 80
+	nativeStateSize     = 96
 
 	nativePointerLimit = uint64(1) << 47
 )
@@ -494,13 +495,14 @@ func emitNativeEntry(a nativeAsm, rt nativeRuntime, mainLabel int) {
 	a.bind(empty)
 	a.strImm(0, 28, nativeStateArgc)
 	a.strImm(1, 28, nativeStateArgv)
+	a.strImm(regXZR, 28, nativeStateExitCode)
 	a.movImm(0, ^uint64(0))
 	a.strImm(0, 28, nativeStateLimit)
 	a.movReg(0, 2)
 	a.bl(rt.initRuntime)
 	a.bl(mainLabel)
 	a.bl(rt.finishRuntime)
-	a.movImm(0, 0)
+	a.ldrImm(0, 28, nativeStateExitCode)
 	a.ldrImm(28, regSP, nativeStateSize)
 	a.ldrImm(30, regSP, nativeStateSize+8)
 	a.addImm(regSP, regSP, frame)
