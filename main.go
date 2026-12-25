@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
 	if err := cli(os.Args[1:]); err != nil {

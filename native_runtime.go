@@ -134,10 +134,9 @@ func emitNativeRuntime(a nativeAsm) nativeRuntime {
 func emitNativeSyscallHelpers(a nativeAsm, rt nativeRuntime) {
 	// x0=fd, x1=buffer, x2=len -> bytes written or -1
 	a.bind(rt.sysWrite)
-	a.movImm(16, 4) // SYS_write
 	a.movImm(15, 0)
 	a.cmpImm(15, 1)
-	a.svc(0x80)
+	a.syscall(darwinWrite)
 	okWrite := a.newLabel()
 	a.bCond(condLO, okWrite)
 	a.movImm(0, ^uint64(0))
@@ -146,8 +145,7 @@ func emitNativeSyscallHelpers(a nativeAsm, rt nativeRuntime) {
 
 	// x0=exit status
 	a.bind(rt.sysExit)
-	a.movImm(16, 1) // SYS_exit
-	a.svc(0x80)
+	a.syscall(darwinExit)
 	a.ret()
 
 	// x0=unsigned value, x1=end of buffer -> x0=start, x1=length
@@ -275,8 +273,7 @@ func emitNativeAllocator(a nativeAsm, rt nativeRuntime) {
 	a.movImm(3, 0x1002)
 	a.movImm(4, ^uint64(0))
 	a.movImm(5, 0)
-	a.movImm(16, 197) // SYS_mmap
-	a.svc(0x80)
+	a.syscall(darwinMmap)
 	a.bCond(condHS, outOfMemory)
 	a.strImm(22, 0, 0)
 	a.addImm(0, 0, 16)
@@ -310,8 +307,7 @@ func emitNativeAllocator(a nativeAsm, rt nativeRuntime) {
 	a.subImm(2, 2, 1)
 	a.strImm(2, 28, nativeStateLive)
 	a.movReg(0, 3)
-	a.movImm(16, 73) // SYS_munmap
-	a.svc(0x80)
+	a.syscall(darwinMunmap)
 	a.bind(done)
 	a.ret()
 }

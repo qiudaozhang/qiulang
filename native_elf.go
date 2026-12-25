@@ -6,7 +6,7 @@ import (
 	"sort"
 )
 
-// ELF64 constants for the Linux x86-64 static outputs.
+// ELF64 constants for the Linux static outputs.
 const (
 	elfHeaderSize   = 64
 	elfProgramSize  = 56
@@ -14,6 +14,9 @@ const (
 	elfSymbolSize   = 24
 	elfRelaSize     = 24
 	elfMachineAMD64 = 62
+	elfMachineARM64 = 183
+	elfRelPage21    = 275 // R_AARCH64_ADR_PREL_PG_HI21
+	elfRelLow12     = 277 // R_AARCH64_ADD_ABS_LO12_NC
 	elfTypeRel      = 1
 	elfTypeExec     = 2
 	elfBaseAddress  = 0x400000
@@ -53,7 +56,7 @@ func elfSectionNameTable(names ...string) ([]byte, []uint32) {
 	return table, offsets
 }
 
-func putELFHeader(out []byte, typ uint16, entry, phoff, shoff uint64, phentsize, phnum, shentsize, shnum, shstrndx uint16) {
+func putELFHeader(out []byte, machine, typ uint16, entry, phoff, shoff uint64, phentsize, phnum, shentsize, shnum, shstrndx uint16) {
 	copy(out[0:4], []byte{0x7f, 'E', 'L', 'F'})
 	out[4] = 2 // ELFCLASS64
 	out[5] = 1 // ELFDATA2LSB
@@ -61,7 +64,7 @@ func putELFHeader(out []byte, typ uint16, entry, phoff, shoff uint64, phentsize,
 	out[7] = 0 // ELFOSABI_NONE
 	be := binary.LittleEndian
 	be.PutUint16(out[16:], typ)
-	be.PutUint16(out[18:], elfMachineAMD64)
+	be.PutUint16(out[18:], machine)
 	be.PutUint32(out[20:], 1)
 	be.PutUint64(out[24:], entry)
 	be.PutUint64(out[32:], phoff)
@@ -111,13 +114,51 @@ func putELFSymbol(out []byte, at int, name uint32, info byte, shndx uint16, valu
 	le.PutUint64(out[at+16:], size)
 }
 
+// All references are relative to the .rodata section symbol.
+type elfReloc struct {
+	at, offset int
+	kind       uint32
+}
+type elfImage struct {
+	machine      uint16
+	code, rodata []byte
+	relocs       []elfReloc
+	entry        int
+}
+
+func (n *amd64Image) elfImage() elfImage {
+	a := n.asm
+	image := elfImage{machine: elfMachineAMD64, code: a.code, rodata: a.rodata, entry: n.entry}
+	for _, r := range a.strFixups {
+		image.relocs = append(image.relocs, elfReloc{r.at, r.offset, elfRelX86_64PC32})
+	}
+	return image
+}
+
+func (a elfImage) encode(object bool) ([]byte, error) {
+	if a.entry < 0 || a.entry >= len(a.code) {
+		return nil, fmt.Errorf("ELF 入口 %d 超出代码范围 %d", a.entry, len(a.code))
+	}
+	for _, r := range a.relocs {
+		if r.at < 0 || r.at+4 > len(a.code) || r.offset < 0 || r.offset >= len(a.rodata) {
+			return nil, fmt.Errorf("ELF 字符串重定位越界")
+		}
+	}
+	if object {
+		return a.object()
+	}
+	return a.executable()
+}
+
 // encodeELFExecutable writes a static ET_EXEC image with a single RX PT_LOAD
 // and a non-executable GNU stack note. There is no PT_INTERP, PT_DYNAMIC,
 // dynamic symbol table or undefined symbol. References to .rodata are patched
 // directly using the final virtual addresses.
-func encodeELFExecutable(a *amd64Asm, entry int) ([]byte, error) {
-	if entry < 0 || entry >= len(a.code) {
-		return nil, fmt.Errorf("amd64 可执行文件入口 %d 超出代码范围 %d", entry, len(a.code))
+func (a elfImage) executable() ([]byte, error) {
+	entry := a.entry
+	align := uint64(4096)
+	if a.machine == elfMachineARM64 {
+		align = 65536
 	}
 	const phnum = 2
 	textOff := alignUp(elfHeaderSize+phnum*elfProgramSize, 16)
@@ -130,23 +171,34 @@ func encodeELFExecutable(a *amd64Asm, entry int) ([]byte, error) {
 	out := make([]byte, total)
 	le := binary.LittleEndian
 
-	putELFHeader(out, elfTypeExec, uint64(elfBaseAddress+textOff+entry), elfHeaderSize, uint64(shoff), elfProgramSize, phnum, elfSectionSize, 4, 3)
-	putELFProgramHeader(out, elfHeaderSize, elfPTLoad, elfPFRead|elfPFExecute, 0, elfBaseAddress, elfBaseAddress, uint64(loadEnd), uint64(loadEnd), 0x1000)
+	putELFHeader(out, a.machine, elfTypeExec, uint64(elfBaseAddress+textOff+entry), elfHeaderSize, uint64(shoff), elfProgramSize, phnum, elfSectionSize, 4, 3)
+	putELFProgramHeader(out, elfHeaderSize, elfPTLoad, elfPFRead|elfPFExecute, 0, elfBaseAddress, elfBaseAddress, uint64(loadEnd), uint64(loadEnd), align)
 	putELFProgramHeader(out, elfHeaderSize+elfProgramSize, elfPTGNUStack, elfPFRead|elfPFWrite, 0, 0, 0, 0, 0, 16)
 
 	copy(out[textOff:], a.code)
 	copy(out[rodataOff:], a.rodata)
-	for _, f := range a.strFixups {
-		if f.at < 0 || f.at+4 > len(a.code) || f.offset < 0 || f.offset >= len(a.rodata) {
-			return nil, fmt.Errorf("amd64 字符串重定位越界")
+	for _, f := range a.relocs {
+		target := elfBaseAddress + rodataOff + f.offset
+		pc := elfBaseAddress + textOff + f.at
+		site := out[textOff+f.at:]
+		switch f.kind {
+		case elfRelX86_64PC32:
+			delta := int64(target) - int64(pc+4)
+			if delta < -(1<<31) || delta >= 1<<31 {
+				return nil, fmt.Errorf("amd64 字符串地址超出 RIP 相对范围")
+			}
+			le.PutUint32(site, uint32(delta))
+		case elfRelPage21:
+			word, err := patchADRP(le.Uint32(site), uint64(pc), uint64(target))
+			if err != nil {
+				return nil, err
+			}
+			le.PutUint32(site, word)
+		case elfRelLow12:
+			le.PutUint32(site, patchPageOffset(le.Uint32(site), uint64(target)))
+		default:
+			return nil, fmt.Errorf("未知 ELF 重定位 %d", f.kind)
 		}
-		target := int64(elfBaseAddress + rodataOff + f.offset)
-		next := int64(elfBaseAddress + textOff + f.at + 4)
-		delta := target - next
-		if delta < -(1<<31) || delta >= 1<<31 {
-			return nil, fmt.Errorf("amd64 字符串地址超出 RIP 相对范围")
-		}
-		le.PutUint32(out[textOff+f.at:], uint32(int32(delta)))
 	}
 	copy(out[shstrOff:], shstr)
 
@@ -158,27 +210,17 @@ func encodeELFExecutable(a *amd64Asm, entry int) ([]byte, error) {
 	return out, nil
 }
 
-// encodeELFObject writes a relocatable ET_REL x86-64 object. Internal branch
-// fixups are already resolved; only RIP-relative string addresses remain and
-// are emitted as R_X86_64_PC32 relocations against the .rodata section symbol.
-func encodeELFObject(a *amd64Asm, entry int) ([]byte, error) {
-	if entry < 0 || entry >= len(a.code) {
-		return nil, fmt.Errorf("amd64 目标文件入口 %d 超出代码范围 %d", entry, len(a.code))
-	}
+// Internal branches are already resolved. Leave data addresses to the linker.
+func (a elfImage) object() ([]byte, error) {
+	entry := a.entry
 	shstr, names := elfSectionNameTable(".text", ".rodata", ".rela.text", ".symtab", ".strtab", ".note.GNU-stack", ".shstrtab")
 	strtab := []byte{0}
 	strtab = append(strtab, "_start"...)
 	strtab = append(strtab, 0)
 	const startName = 1
 
-	relocs := append([]amd64StringFixup(nil), a.strFixups...)
+	relocs := a.relocs
 	sort.SliceStable(relocs, func(i, j int) bool { return relocs[i].at < relocs[j].at })
-	for _, r := range relocs {
-		if r.at < 0 || r.at+4 > len(a.code) || r.offset < 0 || r.offset >= len(a.rodata) {
-			return nil, fmt.Errorf("amd64 目标文件字符串重定位越界")
-		}
-	}
-
 	textOff := alignUp(elfHeaderSize, 16)
 	rodataOff := alignUp(textOff+len(a.code), 16)
 	relaOff := alignUp(rodataOff+len(a.rodata), 8)
@@ -195,15 +237,19 @@ func encodeELFObject(a *amd64Asm, entry int) ([]byte, error) {
 	out := make([]byte, total)
 	le := binary.LittleEndian
 
-	putELFHeader(out, elfTypeRel, 0, 0, uint64(shoff), 0, 0, elfSectionSize, shnum, 7)
+	putELFHeader(out, a.machine, elfTypeRel, 0, 0, uint64(shoff), 0, 0, elfSectionSize, shnum, 7)
 	copy(out[textOff:], a.code)
 	copy(out[rodataOff:], a.rodata)
 
 	for i, r := range relocs {
 		at := relaOff + i*elfRelaSize
 		le.PutUint64(out[at:], uint64(r.at))
-		le.PutUint64(out[at+8:], uint64(2)<<32|uint64(elfRelX86_64PC32))
-		le.PutUint64(out[at+16:], uint64(int64(r.offset)-4))
+		le.PutUint64(out[at+8:], uint64(2)<<32|uint64(r.kind))
+		addend := int64(r.offset)
+		if r.kind == elfRelX86_64PC32 {
+			addend -= 4
+		}
+		le.PutUint64(out[at+16:], uint64(addend))
 	}
 
 	putELFSymbol(out, symOff+1*elfSymbolSize, 0, elfSTBLocal<<4|elfSTTSection, 1, 0, 0)

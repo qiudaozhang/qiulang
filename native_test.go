@@ -51,8 +51,13 @@ func nativeWriteExecutable(t *testing.T, executable []byte) string {
 
 func nativeCompile(t *testing.T, src string) string {
 	t.Helper()
-	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
-		return writeLinuxExecutable(t, linuxExecutableBytes(t, src))
+	if runtime.GOOS == "linux" {
+		target := linuxHostTarget(t)
+		exe, err := linuxTargetProgram(t, src).ExecutableForTarget(target.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return writeLinuxExecutable(t, exe)
 	}
 	return nativeWriteExecutable(t, nativeExecutable(t, src))
 }

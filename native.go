@@ -64,13 +64,14 @@ func (p *CheckedProgram) reachableNativeFunctions() ([]*functionIR, []*decl, err
 	return funcs, nativeDecls, nil
 }
 
-func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
+func (p *CheckedProgram) nativeImage(target nativeTarget) (*nativeImage, error) {
 	funcs, nativeDecls, err := p.reachableNativeFunctions()
 	if err != nil {
 		return nil, err
 	}
 
 	a := newArm64Asm()
+	a.linux = target == targetLinuxARM64
 	rt := emitNativeRuntime(a)
 	types := newNativeTypes(a, rt, funcs)
 	types.prepare()
@@ -93,7 +94,15 @@ func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
 
 	mainLabel := a.newLabel()
 	a.bind(mainLabel)
-	// Entry receives argc/argv/envp from dyld. Keep the runtime state in
+	// dyld supplies envp in x2. Linux starts with argc, argv and a null
+	// terminator on the initial stack, followed by the environment.
+	if a.linux {
+		a.ldrImm(2, regSP, 0)
+		a.lslImm(2, 2, 3)
+		a.addImm(1, regSP, 16)
+		a.addReg(2, 1, 2)
+	}
+	// Keep the runtime state in
 	// this frame and preserve the caller's x28/x30 around internal calls.
 	a.subImm(regSP, regSP, 96)
 	a.strImm(28, regSP, 80)
@@ -112,7 +121,11 @@ func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
 	a.ldrImm(28, regSP, 80)
 	a.ldrImm(30, regSP, 88)
 	a.addImm(regSP, regSP, 96)
-	a.ret()
+	if a.linux {
+		a.b(rt.sysExit)
+	} else {
+		a.ret()
+	}
 
 	if err := a.resolve(); err != nil {
 		return nil, err
@@ -125,7 +138,7 @@ func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
 // managed cleanup and collection storage helpers without C code or a C
 // runtime dependency.
 func (p *CheckedProgram) Object() ([]byte, error) {
-	image, err := p.nativeImage()
+	image, err := p.nativeImage(targetDarwinArm64)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +149,7 @@ func (p *CheckedProgram) Object() ([]byte, error) {
 // executable. String relocations are patched internally, the entry point is
 // passed through LC_MAIN, and no assembler, linker or C compiler is invoked.
 func (p *CheckedProgram) Executable() ([]byte, error) {
-	image, err := p.nativeImage()
+	image, err := p.nativeImage(targetDarwinArm64)
 	if err != nil {
 		return nil, err
 	}

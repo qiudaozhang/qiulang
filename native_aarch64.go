@@ -49,6 +49,7 @@ type arm64DataReloc struct {
 // arm64Asm accumulates one __text section. Every branch is emitted as a
 // placeholder and resolved after all functions and helper blocks are placed.
 type arm64Asm struct {
+	linux         bool
 	words         []uint32
 	labels        map[int]int
 	nextLabel     int
@@ -225,8 +226,15 @@ func (a *arm64Asm) leaLabel(rd uint32, label int) {
 	a.fixups = append(a.fixups, arm64Fixup{word: at, target: label, kind: fixADR})
 }
 
-func (a *arm64Asm) svc(imm uint16) { a.emit(0xD4000001 | uint32(imm)<<5) }
-func (a *arm64Asm) ret()           { a.emit(0xD65F03C0) }
+func (a *arm64Asm) syscall(number uint64) {
+	if a.linux {
+		a.linuxSyscall(number)
+		return
+	}
+	a.movImm(16, number)
+	a.emit(0xD4000001 | 0x80<<5)
+}
+func (a *arm64Asm) ret() { a.emit(0xD65F03C0) }
 
 // internString adds a NUL-terminated string to __const and returns its
 // local symbol name. Identical strings share one symbol and offset.
@@ -283,4 +291,17 @@ func (a *arm64Asm) resolve() error {
 		}
 	}
 	return nil
+}
+
+// ADRP always uses 4 KiB pages, independent of the kernel page size.
+func patchADRP(word uint32, pc, target uint64) (uint32, error) {
+	delta := int64(target>>12) - int64(pc>>12)
+	if delta < -(1<<20) || delta >= 1<<20 {
+		return 0, fmt.Errorf("native 字符串地址超出 ADRP 范围")
+	}
+	imm := uint32(delta) & 0x1fffff
+	return 0x90000000 | (imm&3)<<29 | (imm>>2)<<5 | word&31, nil
+}
+func patchPageOffset(word uint32, target uint64) uint32 {
+	return (word &^ (0xfff << 10)) | uint32(target&0xfff)<<10
 }

@@ -282,14 +282,12 @@ func patchExecutableStrings(a *arm64Asm, textFileOff, cstringFileOff int) ([]uin
 		}
 		target := uint64(machoVMBase) + uint64(cstringFileOff) + uint64(off)
 		pc := uint64(machoVMBase) + uint64(textFileOff) + uint64(r.adrp*4)
-		delta := int64(target>>12) - int64(pc>>12)
-		if delta < -(1<<20) || delta >= 1<<20 {
-			return nil, fmt.Errorf("native 字符串地址超出 ADRP 范围")
+		word, err := patchADRP(words[r.adrp], pc, target)
+		if err != nil {
+			return nil, err
 		}
-		imm := uint32(delta) & 0x1fffff
-		rd := words[r.adrp] & 31
-		words[r.adrp] = 0x90000000 | (imm&3)<<29 | ((imm>>2)&0x7ffff)<<5 | rd
-		words[r.add] = (words[r.add] &^ (0xfff << 10)) | uint32(target&0xfff)<<10
+		words[r.adrp] = word
+		words[r.add] = patchPageOffset(words[r.add], target)
 	}
 	return words, nil
 }

@@ -107,12 +107,12 @@ func (n *amd64Image) object() ([]byte, error) {
 	if n == nil || n.asm == nil {
 		return nil, fmt.Errorf("amd64 目标文件缺少代码镜像")
 	}
-	return encodeELFObject(n.asm, n.entry)
+	return n.elfImage().encode(true)
 }
 
 func (n *amd64Image) executable() ([]byte, error) {
 	if n == nil || n.asm == nil {
 		return nil, fmt.Errorf("amd64 可执行文件缺少代码镜像")
 	}
-	return encodeELFExecutable(n.asm, n.entry)
+	return n.elfImage().encode(false)
 }

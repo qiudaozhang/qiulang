@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -40,6 +39,14 @@ func linuxTargetProgram(t *testing.T, src string) *CheckedProgram {
 	return program
 }
 
+func linuxHostTarget(t *testing.T) nativeTarget {
+	t.Helper()
+	target, ok := hostNativeTarget()
+	if !ok || target.GOOS != "linux" {
+		t.Skip("requires a supported Linux host")
+	}
+	return target
+}
 func linuxExecutableBytes(t *testing.T, src string) []byte {
 	t.Helper()
 	exe, err := linuxTargetProgram(t, src).ExecutableForTarget("linux/amd64")
@@ -60,14 +67,19 @@ func linuxObjectBytes(t *testing.T, src string) []byte {
 
 func writeLinuxExecutable(t *testing.T, data []byte) string {
 	t.Helper()
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("Linux x86-64 execution requires a linux/amd64 host")
-	}
+	linuxHostTarget(t)
 	bin := filepath.Join(t.TempDir(), "program")
 	if err := os.WriteFile(bin, data, 0755); err != nil {
 		t.Fatal(err)
 	}
 	return bin
+}
+
+func linuxMachine(target nativeTarget) elf.Machine {
+	if target == targetLinuxARM64 {
+		return elf.EM_AARCH64
+	}
+	return elf.EM_X86_64
 }
 
 type linuxExecAudit struct {
@@ -80,7 +92,7 @@ type linuxExecAudit struct {
 
 // inspectLinuxStaticExecutable verifies the minimal ELF contract without
 // invoking readelf, ldd or any external process.
-func inspectLinuxStaticExecutable(t *testing.T, data []byte) linuxExecAudit {
+func inspectLinuxStaticExecutable(t *testing.T, data []byte, target nativeTarget) linuxExecAudit {
 	t.Helper()
 	if len(data) < elfHeaderSize {
 		t.Fatalf("ELF executable too small: %d", len(data))
@@ -89,7 +101,7 @@ func inspectLinuxStaticExecutable(t *testing.T, data []byte) linuxExecAudit {
 		t.Fatalf("bad ELF identification")
 	}
 	le := binary.LittleEndian
-	if le.Uint16(data[16:]) != elfTypeExec || le.Uint16(data[18:]) != elfMachineAMD64 || le.Uint32(data[20:]) != 1 {
+	if le.Uint16(data[16:]) != elfTypeExec || elf.Machine(le.Uint16(data[18:])) != linuxMachine(target) || le.Uint32(data[20:]) != 1 {
 		t.Fatalf("unexpected ELF executable header type=%d machine=%d", le.Uint16(data[16:]), le.Uint16(data[18:]))
 	}
 	entry := le.Uint64(data[24:])
@@ -125,7 +137,11 @@ func inspectLinuxStaticExecutable(t *testing.T, data []byte) linuxExecAudit {
 		case elfPTLoad:
 			loads++
 			loadFlags, loadVaddr, loadFilesz = flags, vaddr, filesz
-			if paddr != vaddr || off%0x1000 != vaddr%0x1000 || align != 0x1000 || filesz == 0 || memsz != filesz {
+			wantAlign := uint64(4096)
+			if target == targetLinuxARM64 {
+				wantAlign = 65536
+			}
+			if paddr != vaddr || align != wantAlign || off%align != vaddr%align || filesz == 0 || memsz != filesz {
 				t.Fatalf("bad PT_LOAD: off=%d vaddr=%d paddr=%d filesz=%d memsz=%d align=%d", off, vaddr, paddr, filesz, memsz, align)
 			}
 			if off != 0 || vaddr != elfBaseAddress || flags != elfPFRead|elfPFExecute || filesz > uint64(len(data)) {
@@ -211,7 +227,7 @@ func inspectLinuxStaticExecutable(t *testing.T, data []byte) linuxExecAudit {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if file.Type != elf.ET_EXEC || file.Machine != elf.EM_X86_64 {
+	if file.Type != elf.ET_EXEC || file.Machine != linuxMachine(target) {
 		t.Fatalf("unexpected parsed ELF header: %v %v", file.Type, file.Machine)
 	}
 	if libs, err := file.ImportedLibraries(); err == nil && len(libs) != 0 {
@@ -228,13 +244,13 @@ func inspectLinuxStaticExecutable(t *testing.T, data []byte) linuxExecAudit {
 	}
 }
 
-func inspectLinuxObject(t *testing.T, data []byte) {
+func inspectLinuxObject(t *testing.T, data []byte, target nativeTarget) {
 	t.Helper()
 	if len(data) < elfHeaderSize || !bytes.Equal(data[:4], []byte{0x7f, 'E', 'L', 'F'}) || data[4] != 2 || data[5] != 1 {
 		t.Fatal("bad ELF object identification")
 	}
 	le := binary.LittleEndian
-	if le.Uint16(data[16:]) != elfTypeRel || le.Uint16(data[18:]) != elfMachineAMD64 || le.Uint64(data[24:]) != 0 ||
+	if le.Uint16(data[16:]) != elfTypeRel || elf.Machine(le.Uint16(data[18:])) != linuxMachine(target) || le.Uint64(data[24:]) != 0 ||
 		le.Uint64(data[32:]) != 0 || le.Uint16(data[56:]) != 0 || le.Uint16(data[60:]) != 8 || le.Uint16(data[62:]) != 7 {
 		t.Fatalf("unexpected ELF object header")
 	}
@@ -243,7 +259,7 @@ func inspectLinuxObject(t *testing.T, data []byte) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if file.Type != elf.ET_REL || file.Machine != elf.EM_X86_64 {
+	if file.Type != elf.ET_REL || file.Machine != linuxMachine(target) {
 		t.Fatalf("unexpected parsed object: %v %v", file.Type, file.Machine)
 	}
 	text := file.Section(".text")
@@ -314,7 +330,20 @@ func inspectLinuxObject(t *testing.T, data []byte) {
 		info := le.Uint64(relaData[i+8:])
 		symIdx := info >> 32
 		typ := uint32(info)
-		if typ != elfRelX86_64PC32 || symIdx != 2 || off+4 > text.Size {
+		want := uint32(elf.R_X86_64_PC32)
+		if target == targetLinuxARM64 {
+			if len(relaData)%(2*elfRelaSize) != 0 {
+				t.Fatal("unpaired ADRP/ADD")
+			}
+			want = uint32(elf.R_AARCH64_ADR_PREL_PG_HI21)
+			if i/elfRelaSize%2 == 1 {
+				want = uint32(elf.R_AARCH64_ADD_ABS_LO12_NC)
+				if off != le.Uint64(relaData[i-elfRelaSize:])+4 || le.Uint64(relaData[i+16:]) != le.Uint64(relaData[i-elfRelaSize+16:]) {
+					t.Fatal("mismatched ADRP/ADD")
+				}
+			}
+		}
+		if typ != want || symIdx != 2 || off+4 > text.Size {
 			t.Fatalf("unexpected relocation: off=%d sym=%d type=%d", off, symIdx, typ)
 		}
 	}
@@ -339,7 +368,7 @@ void main(){int i=0;while(i<8){println(fib(i));i=i+1;}}`, ""},
 			if !bytes.Equal(exe, again) {
 				t.Fatal("Linux ELF executable is not deterministic")
 			}
-			audit := inspectLinuxStaticExecutable(t, exe)
+			audit := inspectLinuxStaticExecutable(t, exe, targetLinuxAMD64)
 			if audit.textSize == 0 || audit.rodataSize == 0 {
 				t.Fatalf("empty sections: %+v", audit)
 			}
@@ -351,9 +380,7 @@ void main(){int i=0;while(i<8){println(fib(i));i=i+1;}}`, ""},
 }
 
 func TestLinuxStaticExecutableNoLibcRun(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("Linux x86-64 execution requires a linux/amd64 host")
-	}
+	linuxHostTarget(t)
 	for _, tc := range []struct {
 		name, src, out, errOut string
 		code                   int
@@ -387,7 +414,7 @@ void main(){println(sum(1,2,3,4,5,6,7,8,9,10));}`, "55\n", "", 0},
 		{"missing map key", `void main(){Map<String,int> m={"a":1};println(m["b"+"c"]);}`, "", "line 1: missing map key\n", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bin := writeLinuxExecutable(t, linuxExecutableBytes(t, tc.src))
+			bin := nativeCompile(t, tc.src)
 			out, errOut, code := nativeRun(t, bin)
 			if out != tc.out || errOut != tc.errOut || code != tc.code {
 				t.Fatalf("got out=%q err=%q code=%d, want %q %q %d", out, errOut, code, tc.out, tc.errOut, tc.code)
@@ -423,25 +450,26 @@ void main(){println(gcd(84,30));}`
 		if !bytes.Equal(obj, again) {
 			t.Fatal("Linux ELF object is not deterministic")
 		}
-		inspectLinuxObject(t, obj)
+		inspectLinuxObject(t, obj, targetLinuxAMD64)
 	}
 	// The object has exactly one relocatable string reference per unique error
 	// message plus any literal used by print; non-trivial input must have some.
 	if _, err := linuxTargetProgram(t, `void main(){println("ok");}`).ObjectForTarget("linux/amd64"); err != nil {
 		t.Fatal(err)
 	}
-	inspectLinuxObject(t, linuxObjectBytes(t, `void main(){println("ok");}`))
+	inspectLinuxObject(t, linuxObjectBytes(t, `void main(){println("ok");}`), targetLinuxAMD64)
 }
 
 func TestLinuxELFLinkWithSystemLD(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("linking the Linux object requires linux/amd64")
-	}
+	linuxHostTarget(t)
 	ld, err := exec.LookPath("ld")
 	if err != nil {
 		t.Skip("system ld unavailable")
 	}
-	obj := linuxObjectBytes(t, linuxAggregateProgram)
+	obj, err := linuxTargetProgram(t, linuxAggregateProgram).ObjectForTarget(linuxHostTarget(t).String())
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	objPath := filepath.Join(dir, "program.o")
 	bin := filepath.Join(dir, "program")
@@ -472,7 +500,7 @@ func TestLinuxELFCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inspectLinuxStaticExecutable(t, data)
+	inspectLinuxStaticExecutable(t, data, targetLinuxAMD64)
 	info, err := os.Stat(exe)
 	if err != nil || info.Mode()&0111 == 0 {
 		t.Fatalf("emitted ELF is not executable: %v %v", info, err)
@@ -523,7 +551,7 @@ func TestLinuxELFCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inspectLinuxObject(t, obj)
+	inspectLinuxObject(t, obj, targetLinuxAMD64)
 	cachedObj := filepath.Join(dir, "program-cached.o")
 	if err := cli([]string{"emit-obj", path, "-o", cachedObj, "--target", "linux/amd64", "--cache-dir", cacheDir}); err != nil {
 		t.Fatal(err)
@@ -536,7 +564,7 @@ func TestLinuxELFCLI(t *testing.T) {
 		t.Fatal("cached Linux emit-obj differs")
 	}
 
-	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+	if target, ok := hostNativeTarget(); ok && target.GOOS == "linux" {
 		defaultOut := filepath.Join(dir, "default-program")
 		if err := cli([]string{"emit-exe", path, "-o", defaultOut}); err != nil {
 			t.Fatal(err)
@@ -545,11 +573,12 @@ func TestLinuxELFCLI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(data, defaultData) {
+		inspectLinuxStaticExecutable(t, defaultData, target)
+		if target == targetLinuxAMD64 && !bytes.Equal(data, defaultData) {
 			t.Fatal("Linux host default emit-exe target is not linux/amd64")
 		}
 	}
-	if err := cli([]string{"emit-exe", path, "-o", filepath.Join(dir, "bad"), "--target", "linux/arm64"}); err == nil || !strings.Contains(err.Error(), "不支持的原生目标") {
+	if err := cli([]string{"emit-exe", path, "-o", filepath.Join(dir, "bad"), "--target", "linux/riscv64"}); err == nil || !strings.Contains(err.Error(), "不支持的原生目标") {
 		t.Fatalf("accepted unsupported target: %v", err)
 	}
 	if err := cli([]string{"build", path, "--target", "linux/amd64"}); err == nil {
@@ -561,9 +590,7 @@ func TestLinuxELFCLI(t *testing.T) {
 }
 
 func TestLinuxNativeBuildAndRun(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("Linux native build requires linux/amd64")
-	}
+	linuxHostTarget(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "input.qiu")
 	dataPath := filepath.Join(dir, "data.txt")
@@ -579,11 +606,12 @@ void main(){
   raw[0]=67;
   println(b.value[0]+String(m["k"]));
   println(rawCopy);
-  println(writeFile(%q,"秋"+"浪").ok);
+  println(writeFile(%q,"秋").ok);
+  println(appendFile(%q,"浪").ok);
   Result<String> r=readFile(%q);
   println(r.ok && r.value=="秋浪");
   println(now().ok);
-}`, dataPath, dataPath)
+}`, dataPath, dataPath, dataPath)
 	if err := os.WriteFile(path, []byte(src), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -606,8 +634,8 @@ void main(){
 	if err != nil {
 		t.Fatal(err)
 	}
-	inspectLinuxStaticExecutable(t, data)
-	const wantOutput = "秋浪2\nAB\ntrue\ntrue\ntrue\n"
+	inspectLinuxStaticExecutable(t, data, linuxHostTarget(t))
+	const wantOutput = "秋浪2\nAB\ntrue\ntrue\ntrue\ntrue\n"
 	got, errOut, code := nativeRun(t, exe)
 	if got != wantOutput || errOut != "" || code != 0 {
 		t.Fatalf("built program got %q %q %d", got, errOut, code)
@@ -622,9 +650,7 @@ void main(){
 }
 
 func TestLinuxStaticELFMetricsAndFaults(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("Linux x86-64 execution requires a linux/amd64 host")
-	}
+	linuxHostTarget(t)
 	src := `class Box<T>{T value;}
 void main(){
   List<String> a=["hi"+1,"hi"+2];
@@ -632,8 +658,11 @@ void main(){
   shared Box<List<String>> b=Box(a);
   println(b.value[0]);
 }`
-	exeBytes := linuxExecutableBytes(t, src)
-	inspectLinuxStaticExecutable(t, exeBytes)
+	exeBytes, err := linuxTargetProgram(t, src).ExecutableForTarget(linuxHostTarget(t).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspectLinuxStaticExecutable(t, exeBytes, linuxHostTarget(t))
 	bin := writeLinuxExecutable(t, exeBytes)
 	cbin := collectionBinary(t, src)
 	out, errOut, code, st := platformRun(t, bin, "", -1)
@@ -670,5 +699,43 @@ func TestLinuxTargetHostHelpers(t *testing.T) {
 	// Default target must be one of the explicit targets on every host.
 	if _, err := parseNativeTarget(defaultOutputTarget().String()); err != nil {
 		t.Fatalf("bad default target: %v", err)
+	}
+}
+
+func TestLinuxARM64ELF(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "input.qiu")
+	src := linuxAggregateProgram
+	if err := os.WriteFile(path, []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"emit-exe", "emit-obj"} {
+		t.Run(mode, func(t *testing.T) {
+			var first []byte
+			for i := 0; i < 3; i++ {
+				out := filepath.Join(dir, mode)
+				args := []string{mode, path, "--target", "linux/arm64", "-o", out}
+				if i > 0 {
+					args = append(args, "--cache-dir", filepath.Join(dir, "cache"))
+				}
+				if err := cli(args); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 {
+					first = data
+				} else if !bytes.Equal(data, first) {
+					t.Fatal("non-deterministic ELF output")
+				}
+			}
+			if mode == "emit-obj" {
+				inspectLinuxObject(t, first, targetLinuxARM64)
+			} else {
+				inspectLinuxStaticExecutable(t, first, targetLinuxARM64)
+			}
+		})
 	}
 }

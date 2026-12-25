@@ -17,6 +17,7 @@ func (t nativeTarget) String() string { return t.GOOS + "/" + t.GOARCH }
 
 var (
 	targetDarwinArm64 = nativeTarget{GOOS: "darwin", GOARCH: "arm64"}
+	targetLinuxARM64  = nativeTarget{GOOS: "linux", GOARCH: "arm64"}
 	targetLinuxAMD64  = nativeTarget{GOOS: "linux", GOARCH: "amd64"}
 )
 
@@ -24,6 +25,8 @@ func parseNativeTarget(name string) (nativeTarget, error) {
 	switch name {
 	case targetDarwinArm64.String():
 		return targetDarwinArm64, nil
+	case targetLinuxARM64.String():
+		return targetLinuxARM64, nil
 	case targetLinuxAMD64.String():
 		return targetLinuxAMD64, nil
 	default:
@@ -34,14 +37,8 @@ func parseNativeTarget(name string) (nativeTarget, error) {
 // hostNativeTarget reports the native target matching the current host, if
 // the native backend can run there.
 func hostNativeTarget() (nativeTarget, bool) {
-	switch runtime.GOOS + "/" + runtime.GOARCH {
-	case targetDarwinArm64.String():
-		return targetDarwinArm64, true
-	case targetLinuxAMD64.String():
-		return targetLinuxAMD64, true
-	default:
-		return nativeTarget{}, false
-	}
+	target, err := parseNativeTarget(runtime.GOOS + "/" + runtime.GOARCH)
+	return target, err == nil
 }
 
 // defaultOutputTarget picks the default target for emit-obj/emit-exe. Known
@@ -82,6 +79,8 @@ func (p *CheckedProgram) ObjectForTarget(target string) ([]byte, error) {
 	switch t {
 	case targetDarwinArm64:
 		return p.Object()
+	case targetLinuxARM64:
+		return p.linuxARM64ELF(true)
 	case targetLinuxAMD64:
 		image, err := p.amd64Image()
 		if err != nil {
@@ -103,6 +102,8 @@ func (p *CheckedProgram) ExecutableForTarget(target string) ([]byte, error) {
 	switch t {
 	case targetDarwinArm64:
 		return p.Executable()
+	case targetLinuxARM64:
+		return p.linuxARM64ELF(false)
 	case targetLinuxAMD64:
 		image, err := p.amd64Image()
 		if err != nil {

@@ -17,10 +17,9 @@ const (
 func emitNativePlatformHelpers(a nativeAsm, rt nativeRuntime) {
 	// read(x0=fd, x1=buffer, x2=len) -> bytes or -1
 	a.bind(rt.sysRead)
-	a.movImm(16, 3)
 	a.movImm(15, 0)
 	a.cmpImm(15, 1)
-	a.svc(0x80)
+	a.syscall(darwinRead)
 	okRead := a.newLabel()
 	a.bCond(condLO, okRead)
 	a.movImm(0, ^uint64(0))
@@ -29,10 +28,9 @@ func emitNativePlatformHelpers(a nativeAsm, rt nativeRuntime) {
 
 	// open(x0=path, x1=flags, x2=mode) -> fd or -1
 	a.bind(rt.sysOpen)
-	a.movImm(16, 5)
 	a.movImm(15, 0)
 	a.cmpImm(15, 1)
-	a.svc(0x80)
+	a.syscall(darwinOpen)
 	okOpen := a.newLabel()
 	a.bCond(condLO, okOpen)
 	a.movImm(0, ^uint64(0))
@@ -41,10 +39,9 @@ func emitNativePlatformHelpers(a nativeAsm, rt nativeRuntime) {
 
 	// close(x0=fd) -> 0 or -1
 	a.bind(rt.sysClose)
-	a.movImm(16, 6)
 	a.movImm(15, 0)
 	a.cmpImm(15, 1)
-	a.svc(0x80)
+	a.syscall(darwinClose)
 	okClose := a.newLabel()
 	a.bCond(condLO, okClose)
 	a.movImm(0, ^uint64(0))
@@ -56,10 +53,9 @@ func emitNativePlatformHelpers(a nativeAsm, rt nativeRuntime) {
 	a.bind(rt.sysGettimeofday)
 	a.movImm(1, 0)
 	a.movImm(2, 0)
-	a.movImm(16, 116)
 	a.movImm(15, 0)
 	a.cmpImm(15, 1)
-	a.svc(0x80)
+	a.syscall(darwinGettimeofday)
 	okTime := a.newLabel()
 	a.bCond(condLO, okTime)
 	a.movImm(0, ^uint64(0))

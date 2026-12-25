@@ -411,7 +411,8 @@ func (e *x86EmuAsm) blr(rn uint32) {
 	e.a.callReg(RAX)
 }
 
-func (e *x86EmuAsm) svc(imm uint16) {
+func (e *x86EmuAsm) syscall(number uint64) {
+	e.movImm(16, number)
 	e.a.call(e.bridgeLabel)
 }
 
@@ -486,14 +487,14 @@ func (e *x86EmuAsm) emitSyscallBridge() {
 		num uint32
 		lbl int
 	}{
-		{4, writeL},
-		{3, readL},
-		{1, exitL},
-		{5, openL},
-		{6, closeL},
-		{197, mmapL},
-		{73, munmapL},
-		{116, gettimeofdayL},
+		{darwinWrite, writeL},
+		{darwinRead, readL},
+		{darwinExit, exitL},
+		{darwinOpen, openL},
+		{darwinClose, closeL},
+		{darwinMmap, mmapL},
+		{darwinMunmap, munmapL},
+		{darwinGettimeofday, gettimeofdayL},
 	} {
 		a.cmpImm(R11, int32(d.num))
 		a.jcc(ccEqual, d.lbl)

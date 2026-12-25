@@ -44,7 +44,7 @@ type nativeAsm interface {
 	leaLabel(rd uint32, label int)
 	leaString(rd uint32, s string) string
 	copyWords(dst, src uint32, size int)
-	svc(imm uint16)
+	syscall(number uint64)
 	blr(rn uint32)
 	ret()
 	resolve() error
@@ -53,3 +53,15 @@ type nativeAsm interface {
 	saveFrame(frame int, regs []nativeSavedReg, lrOff int)
 	restoreFrame(frame int, regs []nativeSavedReg, lrOff int)
 }
+
+// Shared runtime calls use the Darwin ABI. Linux backends translate them.
+const (
+	darwinExit         = 1
+	darwinRead         = 3
+	darwinWrite        = 4
+	darwinOpen         = 5
+	darwinClose        = 6
+	darwinGettimeofday = 116
+	darwinMmap         = 197
+	darwinMunmap       = 73
+)
