@@ -109,12 +109,11 @@ func TestNativeObjectMachO(t *testing.T) {
 }
 
 func TestNativeObjectUnsupported(t *testing.T) {
+	// Native declarations (for example std.time.now) belong to the next
+	// runtime stage and are rejected explicitly when reachable.
 	for _, tc := range []struct{ name, src, want string }{
-		{"array", `void main(){int[] a={1};println(a[0]);}`, "array"},
-		{"string", `void main(){println("x");}`, "string"},
-		{"class", `class P{int x;} void main(){P p=P(1);println(p.x);}`, "class"},
-		{"native", `import std.time; void main(){println(now().ok);}`, "原生函数"},
-		{"shared", `class P{int x;} void main(){shared P p=P(1);println(p.x);}`, "class"},
+		{"time", `import std.time; void main(){println(now().ok);}`, "原生函数 now"},
+		{"files", `import std.files; void main(){println(writeFile("x","a").ok);}`, "原生函数"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			program, err := CheckProgram("bad.qiu", tc.src, DefaultBuildContext(), DefaultGlobalResources())
@@ -132,6 +131,39 @@ func TestNativeObjectUnsupported(t *testing.T) {
 	out, errOut, code := nativeRun(t, bin)
 	if out != "7\n" || errOut != "" || code != 0 {
 		t.Fatalf("got %q %q %d", out, errOut, code)
+	}
+}
+
+func TestNativeAggregateObjectMachO(t *testing.T) {
+	for _, path := range []string{"examples/arrays.qiu", "examples/strings.qiu", "examples/classes.qiu", "examples/collections.qiu"} {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		object := nativeObject(t, string(src))
+		again := nativeObject(t, string(src))
+		if !bytes.Equal(object, again) {
+			t.Fatalf("%s: aggregate object is not deterministic", path)
+		}
+		file, err := macho.NewFile(bytes.NewReader(object))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if file.Type != macho.TypeObj || file.Cpu != macho.CpuArm64 {
+			t.Fatalf("%s: unexpected header: %v %v", path, file.Type, file.Cpu)
+		}
+		if file.Section("__text") == nil || file.Section("__cstring") == nil || file.Symtab == nil {
+			t.Fatalf("%s: missing sections or symbol table", path)
+		}
+		if file.Dysymtab == nil || file.Dysymtab.Nundefsym != 0 {
+			t.Fatalf("%s: aggregate object has undefined symbols: %+v", path, file.Dysymtab)
+		}
+		for _, sym := range file.Symtab.Syms {
+			if sym.Name == "" {
+				t.Fatalf("%s: empty symbol name", path)
+			}
+		}
 	}
 }
 

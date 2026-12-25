@@ -12,8 +12,12 @@ const (
 
 	condEQ = 0
 	condNE = 1
+	condHS = 2
+	condLO = 3
 	condVS = 6
 	condVC = 7
+	condHI = 8
+	condLS = 9
 	condGE = 10
 	condLT = 11
 	condGT = 12
@@ -26,6 +30,7 @@ const (
 	fixCond
 	fixCBZ
 	fixCBNZ
+	fixADR
 )
 
 type arm64Fixup struct {
@@ -121,6 +126,18 @@ func (a *arm64Asm) movImm(rd uint32, value uint64) {
 }
 
 func (a *arm64Asm) addImm(rd, rn, imm uint32) { a.emit(0x91000000 | imm<<10 | rn<<5 | rd) }
+
+// addImmWide adds an arbitrary non-negative constant using 12-bit chunks.
+func (a *arm64Asm) addImmWide(rd, rn uint32, imm uint32) {
+	for imm > 4095 {
+		a.addImm(rd, rn, 4095)
+		rn = rd
+		imm -= 4095
+	}
+	if imm > 0 || rd != rn {
+		a.addImm(rd, rn, imm)
+	}
+}
 func (a *arm64Asm) addsImm(rd, rn, imm uint32) {
 	a.emit(0xB1000000 | imm<<10 | rn<<5 | rd)
 }
@@ -163,6 +180,33 @@ func (a *arm64Asm) strImm(rt, rn, offset uint32) {
 }
 func (a *arm64Asm) strbImm(rt, rn, offset uint32) {
 	a.emit(0x39000000 | offset<<10 | rn<<5 | rt)
+}
+func (a *arm64Asm) ldrbImm(rt, rn, offset uint32) {
+	a.emit(0x39400000 | offset<<10 | rn<<5 | rt)
+}
+func (a *arm64Asm) lslImm(rd, rn uint32, shift uint) {
+	if shift == 0 {
+		a.movReg(rd, rn)
+		return
+	}
+	a.emit(0xD3400000 | uint32((64-shift)&63)<<16 | uint32(63-shift)<<10 | rn<<5 | rd)
+}
+func (a *arm64Asm) lsrImm(rd, rn uint32, shift uint) {
+	a.emit(0xD3400000 | uint32(shift&63)<<16 | uint32(63)<<10 | rn<<5 | rd)
+}
+func (a *arm64Asm) orrReg(rd, rn, rm uint32) { a.emit(0xAA000000 | rm<<16 | rn<<5 | rd) }
+func (a *arm64Asm) andReg(rd, rn, rm uint32) { a.emit(0x8A000000 | rm<<16 | rn<<5 | rd) }
+func (a *arm64Asm) eorReg(rd, rn, rm uint32) { a.emit(0xCA000000 | rm<<16 | rn<<5 | rd) }
+func (a *arm64Asm) csel(rd, rn, rm, cond uint32) {
+	a.emit(0x9A800000 | rm<<16 | cond<<12 | rn<<5 | rd)
+}
+func (a *arm64Asm) br(rn uint32)  { a.emit(0xD61F0000 | rn<<5) }
+func (a *arm64Asm) blr(rn uint32) { a.emit(0xD63F0000 | rn<<5) }
+
+// leaLabel loads the PC-relative address of an internal text label.
+func (a *arm64Asm) leaLabel(rd uint32, label int) {
+	at := a.emit(0x10000000 | rd)
+	a.fixups = append(a.fixups, arm64Fixup{word: at, target: label, kind: fixADR})
 }
 
 func (a *arm64Asm) svc(imm uint16) { a.emit(0xD4000001 | uint32(imm)<<5) }
@@ -211,6 +255,13 @@ func (a *arm64Asm) resolve() error {
 				return fmt.Errorf("native 条件分支超出范围")
 			}
 			a.words[f.word] |= (uint32(delta) & 0x7FFFF) << 5
+		case fixADR:
+			bytes := delta * 4
+			if bytes < -(1<<20) || bytes >= 1<<20 {
+				return fmt.Errorf("native adr 超出范围")
+			}
+			a.words[f.word] |= (uint32(bytes) & 3) << 29
+			a.words[f.word] |= ((uint32(bytes) >> 2) & 0x7FFFF) << 5
 		default:
 			return fmt.Errorf("native 未知分支类型 %d", f.kind)
 		}
