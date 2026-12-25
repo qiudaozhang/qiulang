@@ -94,11 +94,11 @@ func TestNativeObjectMachO(t *testing.T) {
 		t.Fatalf("unexpected header: %v %v", file.Type, file.Cpu)
 	}
 	text := file.Section("__text")
-	cstring := file.Section("__cstring")
+	cstring := file.Section("__const")
 	if text == nil || cstring == nil {
 		t.Fatal("missing native sections")
 	}
-	if text.Flags&0x80000400 != 0x80000400 || cstring.Flags&0x2 != 0x2 {
+	if text.Flags&0x80000400 != 0x80000400 || cstring.Flags&0xff != 0 {
 		t.Fatalf("unexpected section flags: %x %x", text.Flags, cstring.Flags)
 	}
 	if file.Symtab == nil {
@@ -157,7 +157,7 @@ func TestNativeAggregateObjectMachO(t *testing.T) {
 		if file.Type != macho.TypeObj || file.Cpu != macho.CpuArm64 {
 			t.Fatalf("%s: unexpected header: %v %v", path, file.Type, file.Cpu)
 		}
-		if file.Section("__text") == nil || file.Section("__cstring") == nil || file.Symtab == nil {
+		if file.Section("__text") == nil || file.Section("__const") == nil || file.Symtab == nil {
 			t.Fatalf("%s: missing sections or symbol table", path)
 		}
 		if file.Dysymtab == nil || file.Dysymtab.Nundefsym != 0 {

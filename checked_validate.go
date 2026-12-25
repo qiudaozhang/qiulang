@@ -695,7 +695,7 @@ func validateCheckedInstructionTypes(p *CheckedProgram, d *decl, x instruction, 
 			return fmt.Errorf("IR 函数 %s 的 class.new 引用未具体化类型 %s", d.name.text, x.typ)
 		}
 	}
-	if x.typ == "" || x.typ == "void" || x.typ == "index" || x.typ == "byte" {
+	if x.typ == "" || x.typ == "void" || x.typ == irIndexType || x.typ == "byte" {
 		return nil
 	}
 	if !checkedConcreteValueType(p, x.typ, definedIndex) {

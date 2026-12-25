@@ -5,7 +5,7 @@ package main
 func (l *nativeLowerer) keepRawTo(typ string, srcReg uint32) error {
 	a := l.a
 	switch {
-	case !l.t.isAggregate(typ) || typ == "index" || typ == "byte":
+	case !l.t.isAggregate(typ):
 		a.ldrImm(14, srcReg, 0)
 		a.strImm(14, 0, 0)
 	case typ == "String":
@@ -21,14 +21,14 @@ func (l *nativeLowerer) keepRawTo(typ string, srcReg uint32) error {
 		a.copyWords(0, srcReg, sz)
 	case container(typ):
 		a.movReg(12, 0)
-		a.ldrImm(13, srcReg, 0)
+		a.ldrImm(11, srcReg, 0)
 		skip := a.newLabel()
-		a.cbz(13, skip)
-		a.movReg(0, 13)
+		a.cbz(11, skip)
+		a.movReg(0, 11)
 		a.movImm(1, 0)
 		a.bl(l.rt.retain)
 		a.bind(skip)
-		a.strImm(13, 12, 0)
+		a.strImm(11, 12, 0)
 	case l.t.isClass(typ):
 		if srcReg != 1 {
 			a.movReg(1, srcReg)

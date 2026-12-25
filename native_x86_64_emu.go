@@ -133,14 +133,7 @@ func (e *x86EmuAsm) addImm(rd, rn, imm uint32) { e.addSubImm(rd, rn, int32(imm))
 func (e *x86EmuAsm) subImm(rd, rn, imm uint32) { e.addSubImm(rd, rn, -int32(imm)) }
 
 func (e *x86EmuAsm) addImmWide(rd, rn, imm uint32) {
-	for imm > 4095 {
-		e.addImm(rd, rn, 4095)
-		rn = rd
-		imm -= 4095
-	}
-	if imm > 0 || rd != rn {
-		e.addImm(rd, rn, imm)
-	}
+	e.addImm(rd, rn, imm)
 }
 
 func (e *x86EmuAsm) addReg(rd, rn, rm uint32) {

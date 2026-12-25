@@ -6,6 +6,9 @@ import (
 	"text/scanner"
 )
 
+// @ cannot occur in a source identifier, including a class named index.
+const irIndexType = "@index"
+
 // IR uses named slots. Each operation executes in source order.
 // Branches and loops delimit lexical scopes, including short-circuit operands.
 type instruction struct {

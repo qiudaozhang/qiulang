@@ -287,7 +287,7 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 			if !arrayType(first.typ) || !match(first.typ, "int") {
 				return bad()
 			}
-			out = "index"
+			out = irIndexType
 		case "checked.byte":
 			if !match("int") {
 				return bad()
@@ -298,7 +298,7 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 				return bad()
 			}
 			idx := slots[a[1]]
-			if idx.typ != "index" || idx.array != a[0] || idx.depth != len(stack) || idx.generation != first.generation {
+			if idx.typ != irIndexType || idx.array != a[0] || idx.depth != len(stack) || idx.generation != first.generation {
 				return bad()
 			}
 			if x.op == "array.load" {
@@ -311,7 +311,7 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 				if first.typ == "byte[]" {
 					elem = "byte"
 				}
-				if !first.writable || !match(first.typ, "index", elem) {
+				if !first.writable || !match(first.typ, irIndexType, elem) {
 					return bad()
 				}
 			}
@@ -482,7 +482,7 @@ func (f *functionIR) verify(funcs map[string]*decl) error {
 				}
 				result.writable = first.writable
 			}
-			if out == "index" {
+			if out == irIndexType {
 				result.depth = len(stack)
 				result.array = a[0]
 				result.generation = first.generation

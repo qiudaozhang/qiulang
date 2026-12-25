@@ -130,7 +130,7 @@ func TestIRArrayVerifier(t *testing.T) {
 	size := op("const", "n", "int", "1")
 	alloc := op("array.alloc.guarded", "b", "byte[]", "n")
 	drop := op("guard.drop", "", "")
-	idx := op("checked.index", "i", "index", "b", "n")
+	idx := op("checked.index", "i", irIndexType, "b", "n")
 	load := op("array.load", "v", "int", "b", "i")
 	resize := op("array.resize", "", "", "b", "n")
 	for i, code := range [][]instruction{
@@ -140,7 +140,7 @@ func TestIRArrayVerifier(t *testing.T) {
 		{size, alloc, op("array.load", "v", "int", "b", "n"), drop},
 		{size, alloc, idx, op("array.store", "", "", "b", "i", "n"), drop},
 		{size, op("array.resize", "", "", "v_r", "n")},
-		{size, op("checked.index", "i", "index", "v_r", "n"), op("checked.byte", "val", "byte", "n"), op("array.store", "", "", "v_r", "i", "val")},
+		{size, op("checked.index", "i", irIndexType, "v_r", "n"), op("checked.byte", "val", "byte", "n"), op("array.store", "", "", "v_r", "i", "val")},
 		{size, op("array.literal", "b", "byte[]", "n")},
 	} {
 		f := functionIR{decl: d, code: code}

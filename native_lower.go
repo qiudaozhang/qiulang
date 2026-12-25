@@ -49,14 +49,8 @@ type nativePlan struct {
 }
 
 func addrFromSP(a nativeAsm, reg uint32, off int) {
-	if off == 0 {
-		a.addImm(reg, regSP, 0)
-	} else if off <= 4095 {
-		a.addImm(reg, regSP, uint32(off))
-	} else {
-		a.movImm(reg, uint64(off))
-		a.addReg(reg, regSP, reg)
-	}
+	// Register ADD interprets register 31 as zero, not SP.
+	a.addImmWide(reg, regSP, uint32(off))
 }
 
 func (t *nativeTypes) argBlockSize(d *decl, base int) (int, error) {
@@ -91,6 +85,9 @@ func nativeGenericTail(op string) bool {
 	return true
 }
 
+// Bound automatic storage independently of instruction displacement widths.
+const maxNativeFrame = 1 << 20
+
 func planNativeFunction(p *CheckedProgram, f *functionIR, t *nativeTypes) (*nativePlan, error) {
 	d := f.decl
 	plan := &nativePlan{}
@@ -115,6 +112,9 @@ func planNativeFunction(p *CheckedProgram, f *functionIR, t *nativeTypes) (*nati
 	if maxArgs > 0 {
 		plan.outBytes = alignNative16(maxArgs)
 	}
+	if plan.outBytes > maxNativeFrame-16 {
+		return nil, fmt.Errorf("native 函数 %s 参数区过大", d.name.text)
+	}
 	plan.saveLR = plan.outBytes
 	plan.saveRet = plan.outBytes + 8
 	next := plan.outBytes + 16
@@ -123,12 +123,11 @@ func planNativeFunction(p *CheckedProgram, f *functionIR, t *nativeTypes) (*nati
 			return 0, fmt.Errorf("native 负大小")
 		}
 		next = (next + 7) &^ 7
-		off := next
-		next += size
-		if next > 32752 {
-			return 0, fmt.Errorf("native 函数 %s 栈帧超出寻址范围", d.name.text)
+		if size > maxNativeFrame-next {
+			return 0, fmt.Errorf("native 函数 %s 栈帧超过 %d 字节", d.name.text, maxNativeFrame)
 		}
-		return off, nil
+		next += size
+		return next - size, nil
 	}
 	slots := map[string]*nativeSlot{}
 	argOff := 0
@@ -389,7 +388,7 @@ func (l *nativeLowerer) pushGuard(guardOff int, setup func()) {
 func (l *nativeLowerer) keepTo(src *nativeSlot, typ string) error {
 	a := l.a
 	switch {
-	case !l.t.isAggregate(typ) || typ == "index" || typ == "byte":
+	case !l.t.isAggregate(typ):
 		l.slotAddr(src, 1)
 		a.ldrImm(14, 1, 0)
 		a.strImm(14, 0, 0)
@@ -406,14 +405,14 @@ func (l *nativeLowerer) keepTo(src *nativeSlot, typ string) error {
 	case container(typ):
 		a.movReg(12, 0)
 		l.slotAddr(src, 1)
-		a.ldrImm(13, 1, 0)
+		a.ldrImm(11, 1, 0)
 		skip := a.newLabel()
-		a.cbz(13, skip)
-		a.movReg(0, 13)
+		a.cbz(11, skip)
+		a.movReg(0, 11)
 		a.movImm(1, 0)
 		a.bl(l.rt.retain)
 		a.bind(skip)
-		a.strImm(13, 12, 0)
+		a.strImm(11, 12, 0)
 	case l.t.isClass(typ):
 		l.slotAddr(src, 1)
 		a.bl(l.t.keepLabel[typ])
@@ -1085,18 +1084,11 @@ func (l *nativeLowerer) lowerAggregate(pi *nativePlannedInstr, finish func() err
 	case "array.literal":
 		if len(x.args) > 0 {
 			addrFromSP(a, 15, pi.literalOff)
-			for i, name := range pi.args {
-				l.loadScalar(pi.args[i], 0)
-				_ = name
+			for i, arg := range pi.args {
+				l.loadScalar(arg, 0)
 				if x.typ == "byte[]" {
-					if i > 4095 {
-						return fmt.Errorf("native 字节数组字面量过大")
-					}
 					a.strbImm(0, 15, uint32(i))
 				} else {
-					if i*8 > 32760 {
-						return fmt.Errorf("native 数组字面量过大")
-					}
 					a.strImm(0, 15, uint32(i*8))
 				}
 			}

@@ -370,7 +370,7 @@ func (p *parser) variable(n token, write bool) value {
 		index.check(t, "int")
 		p.need("]")
 		if p.ir != nil {
-			idx := p.result(t, "checked.index", "index", v.code, index.code)
+			idx := p.result(t, "checked.index", irIndexType, v.code, index.code)
 			if write {
 				return value{typ: "int", code: v.code, root: v.root, checkedIndex: idx.code, byteElement: v.typ == "byte[]"}
 			}

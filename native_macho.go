@@ -27,7 +27,8 @@ const (
 	// 11.0.0 is the first macOS release supported on arm64.
 	machoMacOSVersion = 11 << 16
 
-	machoSectCStringLiterals      = 0x02
+	// Length-delimited strings can contain NUL. Keep the linker from splitting them.
+	machoSectRegular              = 0
 	machoSectPureInstructions     = 0x80000000
 	machoSectSomeInstructions     = 0x00000400
 	machoSymSection               = 0x0E
@@ -194,8 +195,8 @@ func encodeMachOObject(text, cstring []byte, symbols []machoSymbol, relocs []mac
 	}
 	writeSection(sectionBase, "__text", "__TEXT", 0, uint64(len(text)), uint32(textOffset), 2,
 		textRelOff, uint32(len(relocs)), machoSectPureInstructions|machoSectSomeInstructions)
-	writeSection(sectionBase+machoSection64Size, "__cstring", "__TEXT", uint64(len(text)), uint64(len(cstring)),
-		uint32(cstringOffset), 0, 0, 0, machoSectCStringLiterals)
+	writeSection(sectionBase+machoSection64Size, "__const", "__TEXT", uint64(len(text)), uint64(len(cstring)),
+		uint32(cstringOffset), 0, 0, 0, machoSectRegular)
 
 	off += segmentSize
 	// LC_BUILD_VERSION
@@ -305,7 +306,7 @@ func wordsToText(words []uint32) []byte {
 }
 
 // encodeMachOExecutable writes a self-contained arm64 MH_EXECUTE image with
-// __PAGEZERO, __TEXT (__text/__cstring) and __LINKEDIT. LC_MAIN names the
+// __PAGEZERO, __TEXT (__text/__const) and __LINKEDIT. LC_MAIN names the
 // entry stub, LC_LOAD_DYLINKER invokes the system dyld, and LC_CODE_SIGNATURE
 // carries a deterministic ad-hoc SHA-256 signature. There is no LC_LOAD_DYLIB
 // and no undefined symbol table: the runtime uses raw Darwin syscalls.
@@ -400,8 +401,8 @@ func encodeMachOExecutable(a *arm64Asm, entryWord int) ([]byte, error) {
 	textSeg := writeSegment("__TEXT", textCmdSize, machoVMBase, uint64(linkeditFileOff), 0, uint64(linkeditFileOff), 5, 5, 2, 0)
 	writeSection(textSeg+72, "__text", "__TEXT", uint64(machoVMBase)+uint64(textFileOff), uint64(len(text)),
 		uint32(textFileOff), 2, machoSectionTextFlags)
-	writeSection(textSeg+72+machoSection64Size, "__cstring", "__TEXT", uint64(machoVMBase)+uint64(cstringFileOff), uint64(len(a.cstring)),
-		uint32(cstringFileOff), 0, machoSectCStringLiterals)
+	writeSection(textSeg+72+machoSection64Size, "__const", "__TEXT", uint64(machoVMBase)+uint64(cstringFileOff), uint64(len(a.cstring)),
+		uint32(cstringFileOff), 0, machoSectRegular)
 	writeSegment("__LINKEDIT", linkeditCmdSize, linkeditVM, linkeditVMSize, uint64(linkeditFileOff), uint64(sigSize), 1, 1, 0, 0)
 
 	// LC_LOAD_DYLINKER: system dyld, no linked dylib.

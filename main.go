@@ -69,44 +69,68 @@ func checkedProgramCLI(path, src, cacheDir string, stats bool, ctx BuildContext)
 	return program, nil
 }
 
-func writeFileMode(path string, data []byte, mode os.FileMode) error {
-	if err := os.WriteFile(path, data, mode); err != nil {
+func checkOutput(out string, executable bool) error {
+	if out == "" || strings.HasSuffix(strings.ToLower(out), ".qiu") {
+		return fmt.Errorf("无效输出路径 %q", out)
+	}
+	f, err := os.Lstat(out)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, mode)
+	if !f.Mode().IsRegular() || (f.Mode()&0111 != 0) != executable {
+		return fmt.Errorf("拒绝覆盖 %s", out)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	compiler, err := os.Stat(self)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(f, compiler) {
+		return fmt.Errorf("拒绝覆盖 %s", out)
+	}
+	return nil
 }
 
-func nativeHost() bool { return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" }
-
-// writeNativeExecutable atomically publishes a directly generated executable
-// for build, or writes and runs it for run. It never invokes external tools.
-func writeNativeExecutable(mode, out string, executable []byte) error {
-	dir := ""
-	if mode == "build" {
-		if out == "" || strings.HasSuffix(out, ".qiu") {
-			return fmt.Errorf("无效输出路径 %q", out)
-		}
-		self, _ := os.Executable()
-		compiler, _ := os.Stat(self)
-		if f, e := os.Lstat(out); e == nil && (!f.Mode().IsRegular() || f.Mode()&0111 == 0 || os.SameFile(f, compiler)) {
-			return fmt.Errorf("拒绝覆盖 %s", out)
-		}
-		dir = filepath.Dir(out)
+// Stage in the destination directory. Never write or chmod through the output path.
+func writeFileMode(out string, data []byte, mode os.FileMode) error {
+	if err := checkOutput(out, mode&0111 != 0); err != nil {
+		return err
 	}
-	tmp, err := os.MkdirTemp(dir, ".qiu-*")
+	tmp, err := os.MkdirTemp(filepath.Dir(out), ".qiu-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
 	bin := filepath.Join(tmp, "program")
-	if err := writeFileMode(bin, executable, 0755); err != nil {
+	if err := os.WriteFile(bin, data, 0600); err != nil {
 		return err
 	}
+	if err := os.Chmod(bin, mode); err != nil {
+		return err
+	}
+	return os.Rename(bin, out)
+}
+
+func nativeHost() bool { return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" }
+
+func writeNativeExecutable(mode, out string, executable []byte) error {
 	if mode == "build" {
-		if err := os.Rename(bin, out); err != nil {
-			return err
-		}
-		return os.Chmod(out, 0755)
+		return writeFileMode(out, executable, 0755)
+	}
+	tmp, err := os.MkdirTemp("", ".qiu-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	bin := filepath.Join(tmp, "program")
+	if err := os.WriteFile(bin, executable, 0755); err != nil {
+		return err
 	}
 	cmd := exec.Command(bin)
 	cmd.Stdin = os.Stdin
@@ -182,9 +206,6 @@ func cli(args []string) error {
 		program, err := checkedProgramCLI(path, string(src), cacheDir, stats, ctx)
 		if err != nil {
 			return err
-		}
-		if out == "" || strings.HasSuffix(out, ".qiu") {
-			return fmt.Errorf("无效输出路径 %q", out)
 		}
 		if mode == "emit-obj" {
 			object, err := program.ObjectForTarget(targetName)
@@ -264,13 +285,8 @@ func cli(args []string) error {
 		_, err = fmt.Print(c)
 		return err
 	case "build":
-		if out == "" || strings.HasSuffix(out, ".qiu") {
-			return fmt.Errorf("无效输出路径 %q", out)
-		}
-		self, _ := os.Executable()
-		compiler, _ := os.Stat(self)
-		if f, e := os.Lstat(out); e == nil && (!f.Mode().IsRegular() || f.Mode()&0111 == 0 || os.SameFile(f, compiler)) {
-			return fmt.Errorf("拒绝覆盖 %s", out)
+		if err := checkOutput(out, true); err != nil {
+			return err
 		}
 		dir = filepath.Dir(out)
 	case "run":

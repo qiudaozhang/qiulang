@@ -20,7 +20,7 @@ const CacheKeyFormatVersion = "qiu-cache-key-format-1"
 // whenever language semantics, IR, verification rules, ABI or builtin behavior
 // changes. It is deliberately not derived from Git, build time or Go's
 // runtime/debug version string.
-const CompilerSemanticVersion = "qiu-compiler-semantics-1"
+const CompilerSemanticVersion = "qiu-compiler-semantics-2"
 
 // ModuleKey is the content digest of one module's inputs: build context,
 // module self/header resources and the complete keys of its direct

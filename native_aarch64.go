@@ -127,14 +127,15 @@ func (a *arm64Asm) movImm(rd uint32, value uint64) {
 
 func (a *arm64Asm) addImm(rd, rn, imm uint32) { a.emit(0x91000000 | imm<<10 | rn<<5 | rd) }
 
-// addImmWide adds an arbitrary non-negative constant using 12-bit chunks.
-func (a *arm64Asm) addImmWide(rd, rn uint32, imm uint32) {
-	for imm > 4095 {
-		a.addImm(rd, rn, 4095)
+// ADD immediate accepts a 12-bit value optionally shifted by 12.
+func (a *arm64Asm) addImmWide(rd, rn, imm uint32) {
+	for imm >= 4096 {
+		hi := min(imm>>12, 4095)
+		a.emit(0x91400000 | hi<<10 | rn<<5 | rd)
 		rn = rd
-		imm -= 4095
+		imm -= hi << 12
 	}
-	if imm > 0 || rd != rn {
+	if imm != 0 || rd != rn {
 		a.addImm(rd, rn, imm)
 	}
 }
@@ -172,17 +173,32 @@ func (a *arm64Asm) cset(rd, cond uint32) {
 	a.emit(0x9A9F07E0 | (cond^1)<<12 | rd)
 }
 
+// X13 is scratch for wide displacements in generated function bodies.
+// The fixed-size runtime uses only short displacements.
+func (a *arm64Asm) memOffset(base, offset, scale uint32) (uint32, uint32) {
+	if offset%scale == 0 && offset/scale <= 4095 {
+		return base, offset / scale
+	}
+	const scratch = 13
+	a.addImmWide(scratch, base, offset)
+	return scratch, 0
+}
+
 func (a *arm64Asm) ldrImm(rt, rn, offset uint32) {
-	a.emit(0xF9400000 | (offset/8)<<10 | rn<<5 | rt)
+	rn, disp := a.memOffset(rn, offset, 8)
+	a.emit(0xF9400000 | disp<<10 | rn<<5 | rt)
 }
 func (a *arm64Asm) strImm(rt, rn, offset uint32) {
-	a.emit(0xF9000000 | (offset/8)<<10 | rn<<5 | rt)
+	rn, disp := a.memOffset(rn, offset, 8)
+	a.emit(0xF9000000 | disp<<10 | rn<<5 | rt)
 }
 func (a *arm64Asm) strbImm(rt, rn, offset uint32) {
-	a.emit(0x39000000 | offset<<10 | rn<<5 | rt)
+	rn, disp := a.memOffset(rn, offset, 1)
+	a.emit(0x39000000 | disp<<10 | rn<<5 | rt)
 }
 func (a *arm64Asm) ldrbImm(rt, rn, offset uint32) {
-	a.emit(0x39400000 | offset<<10 | rn<<5 | rt)
+	rn, disp := a.memOffset(rn, offset, 1)
+	a.emit(0x39400000 | disp<<10 | rn<<5 | rt)
 }
 func (a *arm64Asm) lslImm(rd, rn uint32, shift uint) {
 	if shift == 0 {
@@ -212,7 +228,7 @@ func (a *arm64Asm) leaLabel(rd uint32, label int) {
 func (a *arm64Asm) svc(imm uint16) { a.emit(0xD4000001 | uint32(imm)<<5) }
 func (a *arm64Asm) ret()           { a.emit(0xD65F03C0) }
 
-// internString adds a NUL-terminated string to __cstring and returns its
+// internString adds a NUL-terminated string to __const and returns its
 // local symbol name. Identical strings share one symbol and offset.
 func (a *arm64Asm) internString(s string) string {
 	if id, ok := a.stringIDs[s]; ok {

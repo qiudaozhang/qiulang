@@ -97,7 +97,7 @@ func (t *nativeTypes) layout(typ string) (int, error) {
 	}
 	var n int
 	switch typ {
-	case "int", "bool", "byte", "index":
+	case "int", "bool", "byte", irIndexType:
 		n = 8
 	case "String", "byte[]":
 		n = 24
@@ -223,7 +223,7 @@ func (t *nativeTypes) emit() error {
 func (t *nativeTypes) emitValueKeep(dst, src uint32, typ string) error {
 	a := t.a
 	switch {
-	case !t.isAggregate(typ) || typ == "index" || typ == "byte":
+	case !t.isAggregate(typ):
 		a.ldrImm(14, src, 0)
 		a.strImm(14, dst, 0)
 	case typ == "String":

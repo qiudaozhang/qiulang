@@ -53,11 +53,15 @@ go build -o ql .
 
 `emit-obj`、`emit-exe`、`run` 和 `build` 复用同一份可达 IR 直接生成 macOS arm64 的 Mach-O 目标文件或可执行文件，不生成 C，也不启动 C 编译器、汇编器、系统链接器或签名工具。覆盖标量 `int`/`bool`、字符串、`int[]`/`byte[]`、类（含嵌套与泛型实例）、`List`/`Map` 集合和 `shared` 共享对象；支持值/借用/可写参数（含混合聚合参数）、递归、条件与循环、受检算术、下标与字节范围检查、字符串方法、写时复制、别名、提前返回和失败清理。诊断保留源码行号并以状态码 1 退出。
 
-编译器自己编码 AArch64 指令、类型布局、本地字符串重定位和 `__text`/`__cstring` 段。目标文件内的原生运行时直接使用 Darwin 系统调用：`mmap`/`munmap` 分配和释放托管存储，`write`/`exit` 输出和退出；引用计数、清理栈、字符串存储、`List`/`Map` 的存储原语及类/集合的保留与释放助手都由编译器生成。运行时状态放在入口栈帧中，目标文件没有未定义符号，既不依赖项目 C 运行时也不调用 libc。仍按可达性裁剪函数。
+两个原生后端的单函数栈帧上限为 1 MiB，包含调用参数区、局部变量、临时值和清理记录。超过上限时，编译器会报告函数名。递归调用仍受运行环境的总栈空间限制。
+
+`build`、`emit-exe` 和 `emit-obj` 先在输出目录中写入临时文件，再原子替换目标。已有目标必须是普通文件，不能是符号链接、编译器自身或 `.qiu` 源文件。可执行文件只能替换已有可执行文件，目标文件只能替换非可执行文件。
+
+编译器自己编码 AArch64 指令、类型布局、本地字符串重定位和 `__text`/`__const` 段。目标文件内的原生运行时直接使用 Darwin 系统调用：`mmap`/`munmap` 分配和释放托管存储，`write`/`exit` 输出和退出；引用计数、清理栈、字符串存储、`List`/`Map` 的存储原语及类/集合的保留与释放助手都由编译器生成。运行时状态放在入口栈帧中，目标文件没有未定义符号，既不依赖项目 C 运行时也不调用 libc。仍按可达性裁剪函数。
 
 原生平台声明同样由编译器生成并直接使用系统调用：`std.time.now` 通过 `gettimeofday` 返回 `Result<int>`；`std.files` 的 `_withFile`、`_read`、`_write` 使用 `open`/`read`/`write`/`close` 同步回调 `@files_transfer`，保留路径缓冲分配、关闭守卫、分块读写、UTF-8 错误和失败清理。全量示例（含 `examples/stdlib.qiu`）以及 `std.strings`、`std.json`、`std.math`、`std.time`、`std.files`、`std.errors` 的跨模块程序均可直接生成并运行；未知可达原生声明仍返回包含 `native 后端暂不支持原生函数` 的错误。
 
-`emit-exe` 和 macOS arm64 的 `build`/`run` 直接写出 `MH_EXECUTE`：布局 `__PAGEZERO`、`__TEXT`（`__text`/`__cstring`）和 `__LINKEDIT`，写出前解析本地字符串 `ADRP`/`ADD` 重定位，通过 `LC_MAIN` 指定入口、`LC_LOAD_DYLINKER` 指定 `/usr/lib/dyld`、`LC_BUILD_VERSION`/确定性 `LC_UUID` 描述目标，并在 `LC_CODE_SIGNATURE` 中嵌入按页 SHA-256 校验的 ad-hoc `CodeDirectory`。可执行文件没有 `LC_LOAD_DYLIB`、未定义符号或符号表，也不调用外部工具。
+`emit-exe` 和 macOS arm64 的 `build`/`run` 直接写出 `MH_EXECUTE`：布局 `__PAGEZERO`、`__TEXT`（`__text`/`__const`）和 `__LINKEDIT`，写出前解析本地字符串 `ADRP`/`ADD` 重定位，通过 `LC_MAIN` 指定入口、`LC_LOAD_DYLINKER` 指定 `/usr/lib/dyld`、`LC_BUILD_VERSION`/确定性 `LC_UUID` 描述目标，并在 `LC_CODE_SIGNATURE` 中嵌入按页 SHA-256 校验的 ad-hoc `CodeDirectory`。可执行文件没有 `LC_LOAD_DYLIB`、未定义符号或符号表，也不调用外部工具。
 
 | 检查项（macOS arm64 直接可执行文件） | 结果 |
 | --- | --- |

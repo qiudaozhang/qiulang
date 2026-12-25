@@ -156,9 +156,9 @@ func inspectNativeExecutable(t *testing.T, data []byte) nativeExecAudit {
 		}
 	}
 	text := file.Section("__text")
-	cstring := file.Section("__cstring")
+	cstring := file.Section("__const")
 	if text == nil || cstring == nil {
-		t.Fatal("missing __text or __cstring")
+		t.Fatal("missing __text or __const")
 	}
 	textSeg := file.Segment("__TEXT")
 	if cstring.Addr < text.Addr || cstring.Addr < textSeg.Addr ||
