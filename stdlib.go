@@ -157,7 +157,7 @@ func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
 	return emitNativeCode(p.modules, p.declared, reachable)
 }
 
-func emitNativeCode(modules *moduleSet, declared []*decl, reachable map[string]bool) (string, error) {
+func neededNativeModules(modules *moduleSet, declared []*decl, reachable map[string]bool) (map[string]bool, error) {
 	needed := map[string]bool{}
 	if reachable == nil {
 		for _, m := range modules.OrderedModules() {
@@ -176,7 +176,7 @@ func emitNativeCode(modules *moduleSet, declared []*decl, reachable map[string]b
 				if m != nil {
 					id = m.ID
 				}
-				return "", fmt.Errorf("可达性错误：原生函数 %s 缺少模块 %s 的实现", d.name.text, id)
+				return nil, fmt.Errorf("可达性错误：原生函数 %s 缺少模块 %s 的实现", d.name.text, id)
 			}
 			needed[m.ID] = true
 		}
@@ -196,12 +196,20 @@ func emitNativeCode(modules *moduleSet, declared []*decl, reachable map[string]b
 				}
 				target := modules.Module(dep.To)
 				if target == nil || target.HeaderPath == "" {
-					return "", fmt.Errorf("可达性错误：原生模块 %s 缺少依赖模块 %s 的实现", work[i], dep.To)
+					return nil, fmt.Errorf("可达性错误：原生模块 %s 缺少依赖模块 %s 的实现", work[i], dep.To)
 				}
 				needed[dep.To] = true
 				work = append(work, dep.To)
 			}
 		}
+	}
+	return needed, nil
+}
+
+func emitNativeCode(modules *moduleSet, declared []*decl, reachable map[string]bool) (string, error) {
+	needed, err := neededNativeModules(modules, declared, reachable)
+	if err != nil {
+		return "", err
 	}
 	var out strings.Builder
 	for _, m := range modules.OrderedModules() {
