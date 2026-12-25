@@ -354,6 +354,11 @@ func emitNativeDeclarations(a nativeAsm, rt nativeRuntime, decls []*decl, labels
 		labels[name] = label
 		a.bind(label)
 		switch name {
+		case "argCount":
+			a.ldrImm(0, 28, nativeStateArgc)
+			a.ret()
+		case "arg":
+			emitNativeArg(a, rt)
 		case "now":
 			emitNativeNow(a, rt)
 		case "@files_withFile":
@@ -373,4 +378,44 @@ func emitNativeDeclarations(a nativeAsm, rt nativeRuntime, decls []*decl, labels
 		}
 	}
 	return nil
+}
+
+// arg(index) returns a borrowed UTF-8 string. argv remains valid for the
+// process lifetime, so a null owner has the same semantics as a literal.
+func emitNativeArg(a nativeAsm, rt nativeRuntime) {
+	validIndex := a.newLabel()
+	a.ldrImm(3, 0, 0)
+	a.ldrImm(4, 28, nativeStateArgc)
+	a.cmpReg(3, 4)
+	a.bCond(condLO, validIndex) // unsigned comparison also rejects negative indices
+	a.jumpFail(rt, 1, "argument index out of bounds")
+	a.bind(validIndex)
+	const frame = 32
+	regs := []nativeSavedReg{{19, 0}, {20, 8}, {21, 16}}
+	a.saveFrame(frame, regs, 24)
+	a.movReg(19, 1)
+	a.ldrImm(4, 28, nativeStateArgv)
+	a.lslImm(3, 3, 3)
+	a.addReg(4, 4, 3)
+	a.ldrImm(20, 4, 0)
+	a.movImm(21, 0)
+	loop, end, valid := a.newLabel(), a.newLabel(), a.newLabel()
+	a.bind(loop)
+	a.addReg(4, 20, 21)
+	a.ldrbImm(5, 4, 0)
+	a.cbz(5, end)
+	a.addImm(21, 21, 1)
+	a.b(loop)
+	a.bind(end)
+	a.movReg(0, 20)
+	a.movReg(1, 21)
+	a.bl(rt.validUTF8)
+	a.cbnz(0, valid)
+	a.jumpFail(rt, 19, "invalid UTF-8")
+	a.bind(valid)
+	a.movReg(0, 20)
+	a.movReg(1, 21)
+	a.movImm(2, 0)
+	a.restoreFrame(frame, regs, 24)
+	a.ret()
 }

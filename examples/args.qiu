@@ -1,0 +1,10 @@
+import std.args;
+
+void main() {
+    List<String> values = args();
+    int i = 0;
+    while (i < values.size()) {
+        println("argv[" + i + "] = " + values[i]);
+        i = i + 1;
+    }
+}

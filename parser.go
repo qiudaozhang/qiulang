@@ -315,7 +315,7 @@ func translateWithContext(path, src string, mode outputMode, context BuildContex
 		for _, d := range p.declared {
 			fmt.Fprintln(&p.header, d.signature()+";")
 		}
-		p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
+		p.WriteString(cEntry(p.modules, nil))
 		native, err := p.nativeCode(nil)
 		if err != nil {
 			return "", modules, snapshot, err

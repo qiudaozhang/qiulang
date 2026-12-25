@@ -14,9 +14,9 @@ type nativeStats struct {
 	alloc, retains, live, peak int
 }
 
-func nativeRunEnv(t *testing.T, bin string, limit int, stats bool) (string, string, int, nativeStats) {
+func nativeRunEnv(t *testing.T, bin string, limit int, stats bool, args ...string) (string, string, int, nativeStats) {
 	t.Helper()
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, args...)
 	var env []string
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "QIU_MEMORY_TEST=") || strings.HasPrefix(e, "QIU_TEST_LIMIT=") {

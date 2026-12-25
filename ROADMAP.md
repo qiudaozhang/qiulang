@@ -6,15 +6,15 @@
 
 | 依赖 | 第一阶段开始时 | 当前 | 最终目标 |
 | --- | --- | --- | --- |
-| 标准库以 C 实现的函数声明 | 23 | 4 | 0 |
+| 标准库以 C 实现的函数声明 | 23 | 6 | 0 |
 | 编译器和构建驱动 | Go | Go | 秋浪 |
 | 代码生成和链接 | 生成 C，调用 cc | 所有秋浪函数均生成并验证 IR，按 `main` 可达性裁剪；macOS arm64 直接写出带 ad-hoc 签名的 Mach-O 可执行文件，Linux x86-64 和 arm64 直接写出静态 ELF 目标文件/可执行文件并覆盖完整语言与平台声明，均不调用 C 编译器、汇编器或链接器 | 直接生成目标平台可执行文件 |
 | 运行时 | C | 秋浪集合算法，macOS arm64 和 Linux x86-64 和 arm64 原生运行时代替 C 存储和基础操作，分别直接使用 Darwin/Linux 系统调用 | 秋浪和少量平台专用机器指令 |
 | 操作系统接口 | C 系统库 | macOS 原生平台声明由编译器生成，直接使用 Darwin 系统调用；Linux x86-64 和 arm64 平台声明直接使用 Linux 系统调用 | 明确列出每个平台的系统依赖 |
 
-当前 4 个原生声明为文件作用域 `_withFile`、字节读取 `_read`、字节写入 `_write` 和时钟 `now`。第三阶段接入目标平台的系统接口后替换这些 C 绑定。
+当前 6 个原生声明为文件作用域 `_withFile`、字节读取 `_read`、字节写入 `_write`、时钟 `now` 和启动参数 `argCount`、`arg`。后两项需要访问进程入口提供的参数表。参数列表组装由秋浪实现，三个原生目标直接读取启动参数，无需新增系统调用。移除过渡 C 后端时一并移除 [std/args.h](std/args.h)，保留原生入口支持。
 
-这里的 4 仅统计 `std/*.qiu` 中直接交给原生实现的函数。它不含运行时、模板、宏、编译器生成的 C 和系统库调用。将算法挪到运行时不会推进迁移目标。
+这里只统计 `std/*.qiu` 中直接交给原生实现的函数，不含运行时、模板、宏、编译器生成的 C 和系统库调用。
 
 当前构建 `ql` 需要 Go。`ql check` 做前端检查，`emit-ir` 输出 IR，`emit-c` 输出 C；macOS arm64 的 `emit-obj`/`emit-exe`/`run`/`build` 直接写出 Mach-O 目标文件或可执行文件，Linux x86-64 和 arm64 的 `emit-obj`/`emit-exe` 写出静态 ELF 目标文件或可执行文件并在宿主上直接运行，均覆盖完整语言与平台声明、不需要 C 工具链。生成的程序无需安装 Go 或 C 编译器；macOS 运行时由 dyld 启动，生成代码不绑定 libSystem 符号而直接使用 Darwin 系统调用，但系统 dyld 仍会加载 OS 自带的 libSystem 体系，作为系统依赖单列；Linux x86-64 和 arm64 完整原生静态程序不依赖 libc 或加载器，直接使用 Linux 系统调用。
 
@@ -83,8 +83,9 @@
 ## 5. 编译器自举与移除 Go
 
 - [x] 支持[多文件程序](examples/modules/main.qiu)。`import local.report.summary;` 从入口目录加载本地源码，支持嵌套导入、共享依赖去重、私有名称、循环诊断、跨文件泛型和增量构建。见[模块加载器](local_modules.go)和[回归测试](local_modules_test.go)。
-- [ ] **下一项** 支持秋浪程序读取命令行参数，并让 `ql run` 转发程序参数。
-- [ ] 补齐二进制读写、诊断和测试运行器。
+- [x] 用 [std.args](std/args.qiu) 提供 `argCount()`、`arg(i)` 和 `args()`，通过 `ql run 文件.qiu -- 参数...` 转发参数。macOS arm64、Linux arm64、Linux amd64 和 C 后端共用从 0 开始且不含程序名的语义。见[示例](examples/args.qiu)和[参数测试](args_test.go)。
+- [ ] **下一项** 补齐二进制文件读写，支持编译器读取和写出任意字节。
+- [ ] 补齐诊断和测试运行器。
 - [ ] 按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 顺序用秋浪重写。
 - [ ] 用最后一版 Go 编译器生成第一代秋浪编译器。用第一代编译同一份源码生成第二代，再生成第三代。固定输入、路径、构建时间和目标选项，比较第二代与第三代产物。
 - [ ] 将依赖 Go 的测试驱动和生成工具迁移到秋浪。发布可复验的引导编译器、校验值和重建说明，归档旧工具链。
@@ -110,6 +111,8 @@ go test -count=1 -run 'TestNative(Time|File|Std|Examples)' ./...
 go test -count=1 -run TestLinux ./...
 go test -count=1 -run TestLocalModule ./...
 ./ql run examples/modules/main.qiu
+go test -count=1 -run TestProgramArgs ./...
+./ql run examples/args.qiu -- "秋 浪" "" --release
 go test -count=1 ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go vet ./...

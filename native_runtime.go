@@ -12,7 +12,9 @@ const (
 	nativeStateLimit    = 40
 	nativeStateStats    = 48
 	nativeStateFault    = 56
-	nativeStateSize     = 64
+	nativeStateArgc     = 64
+	nativeStateArgv     = 72
+	nativeStateSize     = 80
 
 	nativePointerLimit = uint64(1) << 47
 )
@@ -472,4 +474,34 @@ func emitNativeFail(a nativeAsm, rt nativeRuntime) {
 	a.bl(rt.sysWrite)
 	a.movImm(0, 1)
 	a.bl(rt.sysExit)
+}
+
+// emitNativeEntry receives argc, argv and envp in x0..x2 on every backend.
+func emitNativeEntry(a nativeAsm, rt nativeRuntime, mainLabel int) {
+	const frame = nativeStateSize + 16
+	a.subImm(regSP, regSP, frame)
+	a.strImm(28, regSP, nativeStateSize)
+	a.strImm(30, regSP, nativeStateSize+8)
+	a.addImm(28, regSP, 0)
+	for off := uint32(0); off < nativeStateArgc; off += 8 {
+		a.strImm(regXZR, 28, off)
+	}
+	// Exclude argv[0] even when launched from a temporary run directory.
+	empty := a.newLabel()
+	a.cbz(0, empty)
+	a.subImm(0, 0, 1)
+	a.addImm(1, 1, 8)
+	a.bind(empty)
+	a.strImm(0, 28, nativeStateArgc)
+	a.strImm(1, 28, nativeStateArgv)
+	a.movImm(0, ^uint64(0))
+	a.strImm(0, 28, nativeStateLimit)
+	a.movReg(0, 2)
+	a.bl(rt.initRuntime)
+	a.bl(mainLabel)
+	a.bl(rt.finishRuntime)
+	a.movImm(0, 0)
+	a.ldrImm(28, regSP, nativeStateSize)
+	a.ldrImm(30, regSP, nativeStateSize+8)
+	a.addImm(regSP, regSP, frame)
 }

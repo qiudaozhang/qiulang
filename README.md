@@ -27,6 +27,41 @@ go build -o ql .
 
 `check` 执行词法、语法和类型检查并在内存中生成 C，不启动 C 编译器。`emit-c` 将 C 源码写到标准输出，便于检查。`emit-exe` 和 `build` 直接写出可执行文件：macOS arm64 为 Mach-O，Linux x86-64 和 arm64 为静态 ELF；`run` 生成临时可执行文件并执行。原生构建路径不调用 C 编译器、汇编器、系统链接器或签名工具。`build` 默认在当前目录生成同名可执行文件，成功后会替换已有的同名可执行文件。`--release` 仍被接受；原生后端目前不区分优化级别，C 路径对应 `-O0`/`-O2`。分发时只需将产物复制到兼容架构和内核的机器；Linux x86-64 和 arm64 静态产物不依赖 libc 或动态加载器，无需安装 Go、JVM 或秋浪编译器。
 
+## 命令行参数
+
+入口仍为 `void main()`。导入 [std.args](std/args.qiu) 后，可以按下标读取参数，也可以用 `args()` 一次取得全部参数。
+
+```java
+import std.args;
+
+void main() {
+    if (argCount() > 0) {
+        println(arg(0));
+    }
+}
+```
+
+在 `ql run` 中把编译选项放在第一个 `--` 前面。后面的每一项都交给程序，包括空字符串、第二个 `--` 和与编译选项同名的参数。运行已构建的程序时直接传参。例如，下面两种方式运行[参数示例](examples/args.qiu)会得到相同输出。
+
+```sh
+./ql run examples/args.qiu --release -- "秋 浪" "" --cache-dir --
+./ql build examples/args.qiu -o show-args
+./show-args "秋 浪" "" --cache-dir --
+```
+
+```text
+argv[0] = 秋 浪
+argv[1] =
+argv[2] = --cache-dir
+argv[3] = --
+```
+
+- `argCount()` 返回程序参数数量，不含可执行文件名。无参数时返回 0。
+- `arg(i)` 从 0 开始读取单个 UTF-8 字符串，直接借用进程的参数存储。下标越界或读到非法 UTF-8 时报告行号并以状态码 1 退出。
+- `args()` 按传入顺序返回新的 `List<String>`。修改列表不会影响后续调用。无参数时返回空列表。
+
+参数属于运行时输入，不参与编译缓存键计算。引号和转义由调用方的 shell 处理，`ql run` 不会再次拆分或展开参数。
+
 ## 查看编译过程
 
 `./ql emit-ir examples/scalar.qiu` 输出[最大公约数示例](examples/scalar.qiu)的带类型中间表示（IR）。每个函数单独编号，`@3:22` 表示第 3 行第 22 列。比如 `checked.rem` 表示带运行时检查的整数取余，`loop` 到 `while` 之间的指令会在每次迭代前重新计算条件。
@@ -387,6 +422,7 @@ void main() {
 
 | 模块 | 用法与范围 |
 | --- | --- |
+| [std.args](std/args.qiu) | `argCount()`、`arg(i)` 和 `args()` 读取[命令行参数](#命令行参数)，不含可执行文件名。 |
 | [std.strings](std/strings.qiu) | `trim` 去掉两端 ASCII 空白，`toUpper`、`toLower` 转换 ASCII 字母，其他字符保持原样。`startsWith`、`endsWith` 判断前后缀。`parseInt` 严格解析带可选正负号的十进制整数，返回 `Result<int>`。 |
 | [std.files](std/files.qiu) | `readFile(path)` 整体读取并检查 UTF-8，返回 `Result<String>`。`writeFile(path, text)` 创建或覆盖，`appendFile(path, text)` 创建或追加，均返回 `Result<bool>`。写入非原子，失败可能留下部分内容。相对路径基于进程工作目录，路径不能包含 NUL。 |
 | [std.time](std/time.qiu) | `now()` 和 `parseTime(text)` 返回 Unix 秒数 `Result<int>`。接受 UTC 的 `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM:SSZ`，日期默认午夜。`formatTime(seconds)` 返回完整 UTC 时间 `Result<String>`。年份范围 0001 至 9999。另有 `isLeapYear(year)`。 |
@@ -444,7 +480,7 @@ void main() {
 
 编译器使用 Go 标准库。第一遍加载本次用户源码、标准库依赖和按需集合运行时，记录每项声明及实例的模块归属；第二遍为每个函数实例生成并验证 IR，随后计算可达性，再用声明归属选择原生实现、只把可达函数交给后端。macOS arm64 直接生成 Mach-O 目标文件或带签名的可执行文件，Linux x86-64 和 arm64 直接生成静态 ELF，均不调用系统 C 编译器、汇编器或链接器；C 后端仍用于 `emit-c` 差分和其余宿主的过渡路径。无需下载第三方包。编译器自身使用 Go 的 GC。
 
-生成的程序没有语言级 GC。局部值和定长数组字面量使用自动存储期，字符串字面量使用静态数据。动态数组、共享对象、拼接产生的字符串和集合的底层存储使用受管堆，macOS arm64 和 Linux x86-64 和 arm64 原生后端分别通过 Darwin/Linux `mmap`/`munmap` 和自维护的引用计数清理。List 使用可扩容连续数组，Map 使用开放寻址哈希表。大对象复制会增加开销，过深递归或过大局部数组可能耗尽栈。尚无自定义模块和语言级并发。可通过 `--cache-dir` 启用前端增量编译。当前适合验证语法与执行模型。
+生成的程序没有语言级 GC。局部值和定长数组字面量使用自动存储期，字符串字面量使用静态数据。动态数组、共享对象、拼接产生的字符串和集合的底层存储使用受管堆，macOS arm64 与 Linux（x86-64、arm64）原生后端分别通过 Darwin/Linux `mmap`/`munmap` 和自维护的引用计数清理。List 使用可扩容连续数组，Map 使用开放寻址哈希表。大对象复制会增加开销，过深递归或过大局部数组可能耗尽栈。支持本地多文件模块，尚无语言级并发。可通过 `--cache-dir` 启用前端增量编译。当前适合验证语法与执行模型。
 
 ## 验证与测速
 

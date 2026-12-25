@@ -32,7 +32,7 @@ func TestNativeInventory(t *testing.T) {
 	sort.Strings(names)
 	got := strings.Join(names, " ")
 	t.Logf("%d native standard library functions: %s", len(names), got)
-	if got != "@files_read @files_withFile @files_write now" {
+	if got != "@files_read @files_withFile @files_write arg argCount now" {
 		t.Fatal(got)
 	}
 }

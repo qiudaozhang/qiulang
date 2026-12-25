@@ -7,10 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql run 文件.qiu [ 编译选项 ] [ -- 程序参数... ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
 	if err := cli(os.Args[1:]); err != nil {
@@ -119,7 +120,7 @@ func writeFileMode(out string, data []byte, mode os.FileMode) error {
 
 func nativeHost() bool { return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" }
 
-func writeNativeExecutable(mode, out string, executable []byte) error {
+func writeNativeExecutable(mode, out string, executable []byte, programArgs []string) error {
 	if mode == "build" {
 		return writeFileMode(out, executable, 0755)
 	}
@@ -132,7 +133,7 @@ func writeNativeExecutable(mode, out string, executable []byte) error {
 	if err := os.WriteFile(bin, executable, 0755); err != nil {
 		return err
 	}
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, programArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -159,6 +160,13 @@ func cli(args []string) error {
 	out := strings.TrimSuffix(filepath.Base(path), ".qiu")
 	if mode == "emit-obj" {
 		out += ".o"
+	}
+	var programArgs []string
+	if mode == "run" {
+		if i := slices.Index(args[2:], "--"); i >= 0 {
+			programArgs = args[i+3:]
+			args = args[:i+2]
+		}
 	}
 	opt := "-O0"
 	var cacheDir, targetName string
@@ -231,7 +239,7 @@ func cli(args []string) error {
 			}
 			executable, nativeErr := program.ExecutableForTarget(target.String())
 			if nativeErr == nil {
-				return writeNativeExecutable(mode, out, executable)
+				return writeNativeExecutable(mode, out, executable, programArgs)
 			}
 			// Native backends currently cover every checked language feature
 			// and platform declaration. Keep the explicit error unless a
@@ -310,7 +318,7 @@ func cli(args []string) error {
 	if mode == "build" {
 		return os.Rename(bin, out)
 	}
-	cmd = exec.Command(bin)
+	cmd = exec.Command(bin, programArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

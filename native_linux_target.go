@@ -38,27 +38,9 @@ func (p *CheckedProgram) amd64Image() (*amd64Image, error) {
 		return nil, fmt.Errorf("linux/amd64 原生镜像缺少入口函数 main")
 	}
 
-	// Entry mirrors the shared native image entry: reserve the runtime state
-	// frame, initialize state slots, run env parsing, main and cleanup checks.
 	entryVirtual := e.newLabel()
 	e.bind(entryVirtual)
-	e.subImm(regSP, regSP, 96)
-	e.strImm(28, regSP, 80)
-	e.strImm(30, regSP, 88)
-	e.addImm(28, regSP, 0)
-	for off := 0; off < 64; off += 8 {
-		e.strImm(31, 28, uint32(off))
-	}
-	e.movImm(0, ^uint64(0))
-	e.strImm(0, 28, nativeStateLimit)
-	e.movReg(0, 2)
-	e.bl(rt.initRuntime)
-	e.bl(mainLabel)
-	e.bl(rt.finishRuntime)
-	e.movImm(0, 0)
-	e.ldrImm(28, regSP, 80)
-	e.ldrImm(30, regSP, 88)
-	e.addImm(regSP, regSP, 96)
+	emitNativeEntry(e, rt, mainLabel)
 	e.ret()
 
 	// Physical Linux _start: derive envp from the initial stack, establish
@@ -87,13 +69,18 @@ func emitLinuxPhysicalStart(a *amd64Asm, entryVirtual int) {
 	a.leaRegIndex(RAX, RSP, RAX, 16)
 	a.movReg(R8, RAX)
 	// Register file: 32 virtual 64-bit registers in [RBX, RBX+255].
-	a.subRSP(256)
+	const registerBytes = 32 * 8
+	a.subRSP(registerBytes)
 	a.movReg(RBX, RSP)
 	a.movRegImm(RAX, 0)
-	for off := 0; off < 256; off += 8 {
+	for off := 0; off < registerBytes; off += 8 {
 		a.store64(RAX, RBX, int32(off))
 	}
-	// Virtual x2 carries envp; the translated entry copies it to x0.
+	// The entry receives argc, argv and envp in virtual x0..x2.
+	a.load64(RAX, RSP, registerBytes)
+	a.store64(RAX, RBX, 0)
+	a.leaReg(RAX, RSP, registerBytes+8)
+	a.store64(RAX, RBX, 8)
 	a.store64(R8, RBX, 2*8)
 	a.call(entryVirtual)
 	// exit_group(0)

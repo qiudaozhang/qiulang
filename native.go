@@ -6,6 +6,8 @@ import (
 )
 
 var nativePlatformDecls = map[string]bool{
+	"argCount":        true,
+	"arg":             true,
 	"now":             true,
 	"@files_withFile": true,
 	"@files_read":     true,
@@ -94,33 +96,18 @@ func (p *CheckedProgram) nativeImage(target nativeTarget) (*nativeImage, error) 
 
 	mainLabel := a.newLabel()
 	a.bind(mainLabel)
-	// dyld supplies envp in x2. Linux starts with argc, argv and a null
-	// terminator on the initial stack, followed by the environment.
+	// dyld supplies argc, argv and envp in x0..x2. Linux places all
+	// three on the initial stack, with a null pointer after argv.
 	if a.linux {
-		a.ldrImm(2, regSP, 0)
-		a.lslImm(2, 2, 3)
-		a.addImm(1, regSP, 16)
+		a.ldrImm(0, regSP, 0)
+		a.addImm(1, regSP, 8)
+		a.lslImm(2, 0, 3)
 		a.addReg(2, 1, 2)
+		a.addImm(2, 2, 8)
+	} else {
+		a.emit(0x2a0003e0) // mov w0, w0: argc is a 32-bit C int
 	}
-	// Keep the runtime state in
-	// this frame and preserve the caller's x28/x30 around internal calls.
-	a.subImm(regSP, regSP, 96)
-	a.strImm(28, regSP, 80)
-	a.strImm(30, regSP, 88)
-	a.addImm(28, regSP, 0)
-	for off := uint32(0); off < 64; off += 8 {
-		a.strImm(31, 28, off)
-	}
-	a.movImm(0, ^uint64(0))
-	a.strImm(0, 28, nativeStateLimit)
-	a.movReg(0, 2)
-	a.bl(rt.initRuntime)
-	a.bl(labels["main"])
-	a.bl(rt.finishRuntime)
-	a.movImm(0, 0)
-	a.ldrImm(28, regSP, 80)
-	a.ldrImm(30, regSP, 88)
-	a.addImm(regSP, regSP, 96)
+	emitNativeEntry(a, rt, labels["main"])
 	if a.linux {
 		a.b(rt.sysExit)
 	} else {

@@ -1,0 +1,14 @@
+// Public indices exclude the executable name. Strings borrow process storage.
+int argCount();
+String arg(int index);
+
+List<String> args() {
+    List<String> values = [];
+    int n = argCount();
+    int i = 0;
+    while (i < n) {
+        values.add(arg(i));
+        i = i + 1;
+    }
+    return values;
+}

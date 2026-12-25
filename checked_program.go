@@ -132,7 +132,7 @@ func (p *CheckedProgram) C() (string, error) {
 			f.emitC(out)
 		}
 	}
-	body.WriteString("int main(void){ fn_main(); verify_empty(); return 0; }\n")
+	body.WriteString(cEntry(p.modules, reachable))
 	return runtimeC + stringsC + header.String() + native + body.String(), nil
 }
 

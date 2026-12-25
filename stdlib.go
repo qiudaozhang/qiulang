@@ -191,6 +191,14 @@ func neededNativeModules(modules *moduleSet, declared []*decl, reachable map[str
 	return needed, nil
 }
 
+// Match the C entry point to the same reachability decision as std/args.h.
+func cEntry(modules *moduleSet, reachable map[string]bool) string {
+	if modules.Module("std.args") != nil && (reachable == nil || reachable["arg"] || reachable["argCount"]) {
+		return "int main(int argc,char **argv){ if(argc>0){rt_argc=argc-1; rt_argv=argv+1;} fn_main(); verify_empty(); return 0; }\n"
+	}
+	return "int main(void){ fn_main(); verify_empty(); return 0; }\n"
+}
+
 func emitNativeCode(modules *moduleSet, declared []*decl, reachable map[string]bool) (string, error) {
 	needed, err := neededNativeModules(modules, declared, reachable)
 	if err != nil {
