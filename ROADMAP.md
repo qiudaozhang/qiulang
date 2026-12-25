@@ -7,7 +7,7 @@
 | 依赖 | 第一阶段开始时 | 当前 | 最终目标 |
 | --- | --- | --- | --- |
 | 标准库以 C 实现的函数声明 | 23 | 9 | 0 |
-| 编译器和构建驱动 | Go | Go；词法分析器已用秋浪重写 | 秋浪 |
+| 编译器和构建驱动 | Go | Go；词法分析器和语法分析器已用秋浪重写 | 秋浪 |
 | 代码生成和链接 | 生成 C，调用 cc | 所有秋浪函数均生成并验证 IR，按 `main` 可达性裁剪；macOS arm64 直接写出带 ad-hoc 签名的 Mach-O 可执行文件，Linux x86-64 和 arm64 直接写出静态 ELF 目标文件/可执行文件并覆盖完整语言与平台声明，均不调用 C 编译器、汇编器或链接器 | 直接生成目标平台可执行文件 |
 | 运行时 | C | 秋浪集合算法，macOS arm64 和 Linux x86-64 和 arm64 原生运行时代替 C 存储和基础操作，分别直接使用 Darwin/Linux 系统调用 | 秋浪和少量平台专用机器指令 |
 | 操作系统接口 | C 系统库 | macOS 原生平台声明由编译器生成，直接使用 Darwin 系统调用；Linux x86-64 和 arm64 平台声明直接使用 Linux 系统调用 | 明确列出每个平台的系统依赖 |
@@ -88,8 +88,8 @@
 - [x] 补齐[编译器诊断](diagnostics.go)。命令行显示源码行、列指示和关联位置。[std.diagnostics](std/diagnostics.qiu) 支持连续报告错误，程序完成清理后以状态码 1 退出。见[诊断测试](diagnostics_test.go)。
 - [x] 实现测试运行器。`ql test 文件.qiu` 加载入口及本地用户模块，收集以 `test` 开头且后续字符不小写的无参数非泛型 `void` 函数，在源码末尾追加按测试名分发的 `main`（保持原行列不变），编译一次后为每个测试启动独立进程。新增 [std.test](std/test.qiu) 提供 `expect`、`expectInt`、`expectBool`、`expectString` 和 `fail`，通过 `std.diagnostics` 连续报告失败并复用退出状态，不新增原生声明；`std.test` 隐式依赖 `std.args` 和 `std.diagnostics`。运行器输出逐测试的 `PASS`/`FAIL`、缩进失败输出和汇总，支持 `--release`、`--cache-dir`、`--cache-stats`；原生宿主不启动外部进程，其他宿主过渡使用 C 后端。见[测试运行器测试](test_runner_test.go)和[测试示例](examples/tests/strings_test.qiu)。
 - [x] 用秋浪重写词法分析器。[compiler/lexer.qiu](compiler/lexer.qiu) 提供 `Token`、`LexResult`、`lexBytes` 和 `lexSource`，镜像 Go 前端 `text/scanner` 配置：Unicode 标识符、Go 风格字符串转义、跳过行/块注释、连续十进制数字合并、双字符运算符、首字符 BOM、CRLF、按码点计数的列，以及非法 UTF-8、NUL、未终止字符串/注释和转义错误的准确位置。Unicode 字母与数字分类使用由 Go 1.27.1（Unicode 17.0.0）生成的完整区间表。见[秋浪词法测试](compiler/lexer_test.qiu)和[Go 差分测试](lexer_rewrite_test.go)。
-- [ ] **下一项** 用秋浪重写语法分析器。
-- [ ] 用秋浪重写类型与借用检查。
+- [x] 用秋浪重写语法分析器。[compiler/ast.qiu](compiler/ast.qiu) 定义节点数组与子节点下标形式的 AST，保留每个节点的文件名、行列和字节偏移；[compiler/parser.qiu](compiler/parser.qiu) 递归下降解析导入、类与泛型参数、函数和标准库原生声明、参数 `mut`/数组、局部变量、`shared`、`if`/`else`、`while`、`return`、`println`、赋值、调用、方法调用、字段与下标、全部运算符优先级、泛型调用、集合字面量、`List()`/`Map()`、`String(...)` 和 `new` 数组。语法阶段检查重复导入、重复声明、重复字段/参数/类型参数、局部变量重复、不可达语句、`byte` 非数组声明、数组字面量/`new` 元素匹配和 `return` 形态；类型、借用、入口签名和缺失返回路径留给后续阶段。见[秋浪语法测试](compiler/parser_test.qiu)和[Go 差分测试](parser_rewrite_test.go)。
+- [ ] **下一项** 用秋浪重写类型与借用检查。
 - [ ] 用秋浪重写中间表示。
 - [ ] 用秋浪重写机器码生成。
 - [ ] 用秋浪重写链接。
@@ -125,6 +125,8 @@ go test -count=1 -run '^TestTestRunner' ./...
 ./ql test examples/tests/strings_test.qiu
 ./ql test compiler/lexer_test.qiu
 go test -count=1 -run '^TestLexerRewrite' ./...
+./ql test compiler/parser_test.qiu
+go test -count=1 -run '^TestParserRewrite' ./...
 go test -count=1 ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go vet ./...
@@ -132,4 +134,4 @@ go vet ./...
 python3 bench.py
 ```
 
-[迁移测试](migration_test.go) 覆盖原生依赖、字节边界、缓冲区所有权、整数运算、JSON 嵌套边界和无分配查询。[共享对象测试](ir_shared_test.go) 覆盖只读访问、引用计数、提前返回和失败清理。[原生调用测试](ir_native_test.go) 覆盖 `now()`、文件读写与分块传输、`mut Result<String>` 和 `mut byte[]` 参数、行号参数、临时值清理、验证器拒绝非法调用及新旧路径差分。[可达性测试](ir_reachability_test.go) 覆盖函数和泛型实例的传递闭包、原生回调完整依赖、模块裁剪、完整诊断保留、输出确定性、新旧路径差分及裁剪后故障清理。[模块测试](modules_test.go) 覆盖模块顺序、显式/隐式/集合/原生依赖边、声明与实例归属、路径来源分离、私有符号、原生输出选择和并发隔离。[原生测试](native_test.go) 覆盖 AArch64 指令编码产生的 Mach-O 结构、确定性目标文件、标量函数、递归与互递归、短路控制流、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组、字节数组、字符串、类、集合、共享对象、混合参数、诊断行号、逐分配点失败注入及与 C 基线一致的分配/保留/峰值计数；[平台层原生测试](native_platform_test.go) 覆盖时钟、文件适配、故障注入、全量示例和跨模块标准库差分；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、ad-hoc SHA-256 签名校验、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存、退出码，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建；[ELF 与 Linux 测试](native_elf_test.go) 覆盖 Linux x86-64 静态 ELF 头部/程序头/节、无动态段和无未定义符号、确定性输出、目标文件符号与重定位、`ld -static` 链接、`--target` CLI/跨目标缓存隔离、完整聚合/集合/共享/平台声明的静态 ELF 执行与诊断、逐分配点失败注入与 C 基线差分、未知原生声明错误，以及 Linux 宿主完整程序 `build`/`run` 无外部工具构建。聚合、平台和差分执行用例在 macOS arm64 或 linux/amd64、linux/arm64 宿主上运行各自的原生目标；ELF 结构用例在任意平台运行，其他平台跳过执行。[测试运行器测试](test_runner_test.go) 覆盖测试发现和签名诊断、入口与本地模块、`std.test` 隐式依赖和声明归属、通过/失败/连续失败输出、运行时错误隔离与源码行号、退出状态、缓存命中、原生宿主无外部工具构建，以及 C 与原生后端输出对照。[词法重写测试](lexer_rewrite_test.go) 逐 token 对照秋浪词法器与 Go 前端的类型、文本、行列、字节偏移及首个错误诊断，覆盖全部仓库 `.qiu` 文件、BOM、CRLF、注释、字符串转义、数字与运算符合并、非法 UTF-8、NUL 和 Unicode 字母/数字区间边界；[秋浪词法测试](compiler/lexer_test.qiu) 覆盖 `lexSource`、`lexBytes` 与错误结果。[标准库测试](stdlib_test.go) 覆盖主要 API、日期对照、文件句柄与分配失败。[文件专项测试](files_test.go) 覆盖短读写、中途失败、零进展、关闭错误、运行时中止、扩容失败和 UTF-8 跨界。[内存](memory_test.go) 和 [集合](collection_test.go) 测试继续作为回归基线。现有消毒器依赖 C 后端，在切换后端前应准备等效的原生检查。
+[迁移测试](migration_test.go) 覆盖原生依赖、字节边界、缓冲区所有权、整数运算、JSON 嵌套边界和无分配查询。[共享对象测试](ir_shared_test.go) 覆盖只读访问、引用计数、提前返回和失败清理。[原生调用测试](ir_native_test.go) 覆盖 `now()`、文件读写与分块传输、`mut Result<String>` 和 `mut byte[]` 参数、行号参数、临时值清理、验证器拒绝非法调用及新旧路径差分。[可达性测试](ir_reachability_test.go) 覆盖函数和泛型实例的传递闭包、原生回调完整依赖、模块裁剪、完整诊断保留、输出确定性、新旧路径差分及裁剪后故障清理。[模块测试](modules_test.go) 覆盖模块顺序、显式/隐式/集合/原生依赖边、声明与实例归属、路径来源分离、私有符号、原生输出选择和并发隔离。[原生测试](native_test.go) 覆盖 AArch64 指令编码产生的 Mach-O 结构、确定性目标文件、标量函数、递归与互递归、短路控制流、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组、字节数组、字符串、类、集合、共享对象、混合参数、诊断行号、逐分配点失败注入及与 C 基线一致的分配/保留/峰值计数；[平台层原生测试](native_platform_test.go) 覆盖时钟、文件适配、故障注入、全量示例和跨模块标准库差分；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、ad-hoc SHA-256 签名校验、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存、退出码，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建；[ELF 与 Linux 测试](native_elf_test.go) 覆盖 Linux x86-64 静态 ELF 头部/程序头/节、无动态段和无未定义符号、确定性输出、目标文件符号与重定位、`ld -static` 链接、`--target` CLI/跨目标缓存隔离、完整聚合/集合/共享/平台声明的静态 ELF 执行与诊断、逐分配点失败注入与 C 基线差分、未知原生声明错误，以及 Linux 宿主完整程序 `build`/`run` 无外部工具构建。聚合、平台和差分执行用例在 macOS arm64 或 linux/amd64、linux/arm64 宿主上运行各自的原生目标；ELF 结构用例在任意平台运行，其他平台跳过执行。[测试运行器测试](test_runner_test.go) 覆盖测试发现和签名诊断、入口与本地模块、`std.test` 隐式依赖和声明归属、通过/失败/连续失败输出、运行时错误隔离与源码行号、退出状态、缓存命中、原生宿主无外部工具构建，以及 C 与原生后端输出对照。[词法重写测试](lexer_rewrite_test.go) 逐 token 对照秋浪词法器与 Go 前端的类型、文本、行列、字节偏移及首个错误诊断，覆盖全部仓库 `.qiu` 文件、BOM、CRLF、注释、字符串转义、数字与运算符合并、非法 UTF-8、NUL 和 Unicode 字母/数字区间边界；[秋浪词法测试](compiler/lexer_test.qiu) 覆盖 `lexSource`、`lexBytes` 与错误结果。[语法重写测试](parser_rewrite_test.go) 解析全部仓库 `.qiu` 文件并检查 AST 可达性、子节点范围和位置，逐项对照 Go 前端的语法错误位置、消息和诊断行，覆盖词法错误传播、BOM、泛型调用与比较消歧、集合字面量、数组、`shared`、控制流和运算符优先级；[秋浪语法测试](compiler/parser_test.qiu) 验证 AST 结构和错误结果。[标准库测试](stdlib_test.go) 覆盖主要 API、日期对照、文件句柄与分配失败。[文件专项测试](files_test.go) 覆盖短读写、中途失败、零进展、关闭错误、运行时中止、扩容失败和 UTF-8 跨界。[内存](memory_test.go) 和 [集合](collection_test.go) 测试继续作为回归基线。现有消毒器依赖 C 后端，在切换后端前应准备等效的原生检查。

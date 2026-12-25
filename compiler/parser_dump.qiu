@@ -1,0 +1,72 @@
+// Internal differential harness for the Qiu parser. Prints one line per node:
+//   N <index> <kind> <line> <column> <offset> <flag> <hex text> <children>
+// followed by the root index:
+//   R <root>
+// or one error line:
+//   E <line> <column> <offset> <message>
+import std.args;
+import std.diagnostics;
+import std.files;
+import local.ast;
+import local.parser;
+
+String _hex(String text) {
+    String digits = "0123456789abcdef";
+    String out = "";
+    int i = 0;
+    while (i < text.byteLength) {
+        int b = text.byteAt(i);
+        int high = b / 16;
+        int low = b % 16;
+        out = out + digits.substring(high, high + 1) + digits.substring(low, low + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+void main() {
+    if (argCount() < 1 || argCount() > 2) {
+        reportError("", 0, 0, "usage: parser_dump FILE [std]");
+        return;
+    }
+    String path = arg(0);
+    bool allowNative = false;
+    if (argCount() == 2) {
+        if (arg(1) == "std") { allowNative = true; }
+    }
+    byte[] data = new byte[256];
+    Result<int> read = readBytes(path, data);
+    while (!read.ok && read.error == "buffer too small") {
+        int need = read.value;
+        if (need < 1) { need = 1; }
+        data.resize(need);
+        read = readBytes(path, data);
+    }
+    if (!read.ok) {
+        reportError(path, 0, 0, read.error);
+        return;
+    }
+    data.resize(read.value);
+    ParseResult result = parseBytes(path, data, allowNative);
+    if (!result.ok) {
+        println("E\t" + result.line + "\t" + result.column + "\t" + result.offset + "\t" + result.message);
+        reportError(result.file, result.line, result.column, result.message);
+        return;
+    }
+    int i = 0;
+    while (i < result.program.nodes.length) {
+        Node node = result.program.nodes[i];
+        String children = "";
+        int j = 0;
+        while (j < node.children.length) {
+            if (j > 0) { children = children + ","; }
+            children = children + node.children[j];
+            j = j + 1;
+        }
+        String flag = "0";
+        if (node.flag) { flag = "1"; }
+        println("N\t" + i + "\t" + node.kind + "\t" + node.line + "\t" + node.column + "\t" + node.offset + "\t" + flag + "\t" + _hex(node.text) + "\t" + children);
+        i = i + 1;
+    }
+    println("R\t" + result.program.root);
+}

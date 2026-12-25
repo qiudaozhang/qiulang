@@ -1,0 +1,55 @@
+// Flat syntax tree shared by the Qiu parser and later compiler stages.
+// Nodes live in Program.nodes and refer to children by index, avoiding
+// recursive class fields while keeping source positions for every node.
+//
+// Node kinds and payloads:
+//   Program          children: imports and declarations in source order
+//   Import           text: module ID (std.files, local.a.b)
+//   ClassDecl        text: name; children: TypeParam*, Field*
+//   FuncDecl         text: name; flag: native declaration; children:
+//                    TypeParam*, Type (return), Param*, Block (unless native)
+//   TypeParam        text: parameter name
+//   Field            text: name; children: [Type]
+//   Param            text: name; flag: mut; children: [Type]
+//   Type             text: canonical spelling; children: type arguments
+//   Block            children: statements
+//   Return           children: [] or [expression]
+//   While            children: [condition, Block]
+//   If               children: [condition, Block] or [condition, Block, Block]
+//   Println          children: [expression]
+//   Let              text: name; children: [Type, initializer]
+//   SharedLet        text: name; children: [Type, expression]
+//   Assign           children: [target, value]
+//   ExprStmt         children: [call expression]
+//   Ident            text: name
+//   Int              text: decimal literal
+//   StringLit        text: raw quoted literal
+//   Bool             text: true or false
+//   Unary            text: operator; children: [operand]
+//   Binary           text: operator; children: [left, right]
+//   Call             text: function or class name; children: Type* then arguments
+//   MethodCall       text: method name; children: [receiver, arguments...]
+//   Field            text: field name; children: [receiver]
+//   Index            children: [receiver, index]
+//   StringCall       children: [argument]
+//   CollectionEmpty  text: type spelling; children: [Type] for List<T>()/Map<K,V>()
+//   ListLit          children: elements
+//   ArrayLit         children: elements from a non-empty brace literal
+//   MapLit           children: alternating key, value expressions
+//   BraceLit         children: [] for an empty brace literal
+//   NewArray         text: element type; children: [size]
+class Node {
+    String kind;
+    String file;
+    int line;
+    int column;
+    int offset;
+    String text;
+    bool flag;
+    List<int> children;
+}
+
+class Program {
+    List<Node> nodes;
+    int root;
+}

@@ -1,0 +1,1136 @@
+// Recursive-descent syntax parser for Qiu. It consumes the token stream from
+// compiler/lexer.qiu and produces the flat syntax tree in compiler/ast.qiu.
+// The parser covers imports, classes, functions, native declarations in
+// standard modules, statements, expressions, collection literals and generic
+// calls. Type checking and borrow checking are separate later stages.
+
+import local.ast;
+import local.lexer;
+
+class ParseResult {
+    bool ok;
+    String file;
+    Program program;
+    int line;
+    int column;
+    int offset;
+    String message;
+}
+
+class _Parser {
+    List<Node> nodes;
+    List<Token> tokens;
+    int i;
+    String file;
+    bool allowNative;
+    List<List<String>> scopes;
+    List<int> topLevel;
+    List<String> declared;
+    bool retVoid;
+    bool failed;
+    int errLine;
+    int errColumn;
+    int errOffset;
+    String errMessage;
+}
+
+_Parser _newParser(String file, List<Token> tokens, bool allowNative) {
+    List<Node> nodes = [];
+    List<List<String>> scopes = [];
+    List<int> topLevel = [];
+    List<String> declared = [];
+    return _Parser(nodes, tokens, 0, file, allowNative, scopes, topLevel, declared, false, false, 0, 0, 0, "");
+}
+
+Token _peek(_Parser p) {
+    if (p.i >= p.tokens.length) {
+        return p.tokens[p.tokens.length - 1];
+    }
+    return p.tokens[p.i];
+}
+
+void _fail(mut _Parser p, Token t, String message) {
+    if (p.failed) { return; }
+    p.failed = true;
+    p.errLine = t.line;
+    p.errColumn = t.column;
+    p.errOffset = t.offset;
+    p.errMessage = message;
+}
+
+String _quote(String s) {
+    String out = "\"";
+    int i = 0;
+    while (i < s.length) {
+        String ch = s.substring(i, i + 1);
+        if (ch == "\"") {
+            out = out + "\\\"";
+        } else {
+            if (ch == "\\") {
+                out = out + "\\\\";
+            } else {
+                if (ch == "\n") {
+                    out = out + "\\n";
+                } else {
+                    if (ch == "\t") {
+                        out = out + "\\t";
+                    } else {
+                        if (ch == "\r") {
+                            out = out + "\\r";
+                        } else {
+                            out = out + ch;
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+bool _isReserved(String s) {
+    if (s == "if") { return true; }
+    if (s == "else") { return true; }
+    if (s == "while") { return true; }
+    if (s == "return") { return true; }
+    if (s == "true") { return true; }
+    if (s == "false") { return true; }
+    if (s == "class") { return true; }
+    if (s == "byte") { return true; }
+    if (s == "int") { return true; }
+    if (s == "String") { return true; }
+    if (s == "bool") { return true; }
+    if (s == "void") { return true; }
+    if (s == "println") { return true; }
+    if (s == "mut") { return true; }
+    if (s == "shared") { return true; }
+    if (s == "new") { return true; }
+    if (s == "import") { return true; }
+    if (s == "List") { return true; }
+    if (s == "Map") { return true; }
+    return false;
+}
+
+Token _next(mut _Parser p) {
+    Token t = _peek(p);
+    if (t.kind == kindEOF()) {
+        _fail(p, t, "意外到达文件末尾");
+        return t;
+    }
+    p.i = p.i + 1;
+    return t;
+}
+
+bool _eat(mut _Parser p, String text) {
+    if (p.failed) { return false; }
+    Token t = _peek(p);
+    if (t.text == text) {
+        p.i = p.i + 1;
+        return true;
+    }
+    return false;
+}
+
+void _need(mut _Parser p, String text) {
+    if (p.failed) { return; }
+    if (_eat(p, text)) { return; }
+    Token t = _peek(p);
+    _fail(p, t, "需要 " + _quote(text) + "，得到 " + _quote(t.text));
+}
+
+Token _name(mut _Parser p) {
+    Token t = _next(p);
+    if (p.failed) { return t; }
+    if (t.kind != kindIdent()) {
+        _fail(p, t, "需要标识符，得到 " + _quote(t.text));
+        return t;
+    }
+    if (_isReserved(t.text)) {
+        _fail(p, t, "保留字 " + t.text + " 不能用作名称");
+        return t;
+    }
+    return t;
+}
+
+int _emit(mut _Parser p, String kind, Token at, String text, bool flag, List<int> children) {
+    p.nodes.add(Node(kind, p.file, at.line, at.column, at.offset, text, flag, children));
+    return p.nodes.length - 1;
+}
+
+int _emitAt(mut _Parser p, String kind, int line, int column, int offset, String text, bool flag, List<int> children) {
+    p.nodes.add(Node(kind, p.file, line, column, offset, text, flag, children));
+    return p.nodes.length - 1;
+}
+
+String _nodeText(_Parser p, int index) {
+    Node n = p.nodes[index];
+    return n.text;
+}
+
+bool _isLocal(_Parser p, String name) {
+    int i = 0;
+    while (i < p.scopes.length) {
+        List<String> scope = p.scopes[i];
+        if (scope.contains(name)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+void _addLocal(mut _Parser p, String name) {
+    int last = p.scopes.length - 1;
+    if (last < 0) { return; }
+    List<String> scope = p.scopes[last];
+    scope.add(name);
+    p.scopes[last] = scope;
+}
+
+// Syntactic lookahead for generic calls: identifier < type (, type)* > (.
+// Type arguments contain only identifiers, commas and angle brackets, so
+// comparison expressions such as a < b && c > (d) are not mistaken for calls.
+bool _looksLikeGenericCall(_Parser p, int start) {
+    if (start >= p.tokens.length) { return false; }
+    Token open = p.tokens[start];
+    if (open.text != "<") { return false; }
+    int depth = 1;
+    int j = start + 1;
+    bool valid = true;
+    while (j < p.tokens.length && depth > 0 && valid) {
+        Token t = p.tokens[j];
+        if (t.kind == kindEOF()) {
+            valid = false;
+        } else {
+            if (t.text == "<") {
+                depth = depth + 1;
+            } else {
+                if (t.text == ">") {
+                    depth = depth - 1;
+                } else {
+                    if (t.text != "," && t.kind != kindIdent()) {
+                        valid = false;
+                    }
+                }
+            }
+            j = j + 1;
+        }
+    }
+    if (!valid || depth != 0) { return false; }
+    if (j >= p.tokens.length) { return false; }
+    Token after = p.tokens[j];
+    return after.text == "(";
+}
+
+void _parseImports(mut _Parser p) {
+    List<String> seen = [];
+    bool more = true;
+    while (!p.failed && more) {
+        if (!_eat(p, "import")) {
+            more = false;
+        } else {
+            bool local = _eat(p, "local");
+            if (!local) { _need(p, "std"); }
+            _need(p, ".");
+            Token n = _name(p);
+            if (!p.failed) {
+                String id = "std." + n.text;
+                if (local) {
+                    id = "local." + n.text;
+                    bool moreParts = true;
+                    while (!p.failed && moreParts) {
+                        if (_eat(p, ".")) {
+                            Token segment = _name(p);
+                            if (!p.failed) { id = id + "." + segment.text; }
+                        } else {
+                            moreParts = false;
+                        }
+                    }
+                }
+                _need(p, ";");
+                if (!p.failed) {
+                    if (seen.contains(id)) {
+                        _fail(p, n, "重复导入 " + id);
+                    } else {
+                        seen.add(id);
+                        List<int> kids = [];
+                        int node = _emit(p, "Import", n, id, false, kids);
+                        p.topLevel.add(node);
+                    }
+                }
+            }
+        }
+    }
+}
+
+int _parseTypeImpl(mut _Parser p, bool allowArray) {
+    Token t = _next(p);
+    if (p.failed) { return -1; }
+    String text = t.text;
+    List<int> args = [];
+    if (_eat(p, "<")) {
+        bool done = false;
+        while (!p.failed && !done) {
+            int arg = _parseTypeImpl(p, false);
+            if (p.failed) { return -1; }
+            args.add(arg);
+            if (_eat(p, ">")) {
+                done = true;
+            } else {
+                _need(p, ",");
+            }
+        }
+    }
+    if (args.length > 0) {
+        String joined = text + "<";
+        int i = 0;
+        while (i < args.length) {
+            if (i > 0) { joined = joined + ","; }
+            joined = joined + _nodeText(p, args[i]);
+            i = i + 1;
+        }
+        text = joined + ">";
+    }
+    if (allowArray && args.length == 0 && (text == "int" || text == "byte")) {
+        if (_eat(p, "[")) {
+            _need(p, "]");
+            if (p.failed) { return -1; }
+            text = text + "[]";
+        }
+    }
+    return _emit(p, "Type", t, text, false, args);
+}
+
+int _parseType(mut _Parser p) {
+    return _parseTypeImpl(p, false);
+}
+
+int _parseArrayType(mut _Parser p) {
+    return _parseTypeImpl(p, true);
+}
+
+List<int> _parseTypeParams(mut _Parser p, mut List<String> seen) {
+    List<int> out = [];
+    if (!_eat(p, "<")) { return out; }
+    bool done = false;
+    while (!p.failed && !done) {
+        Token param = _name(p);
+        if (p.failed) { return out; }
+        if (seen.contains(param.text)) {
+            _fail(p, param, "重复类型参数 " + param.text);
+            return out;
+        }
+        seen.add(param.text);
+        List<int> kids = [];
+        out.add(_emit(p, "TypeParam", param, param.text, false, kids));
+        if (_eat(p, ">")) {
+            done = true;
+        } else {
+            _need(p, ",");
+        }
+    }
+    return out;
+}
+
+int _parseBinding(mut _Parser p, bool classField, mut List<String> seen, String kind) {
+    bool mutFlag = false;
+    if (!classField) { mutFlag = _eat(p, "mut"); }
+    int typ = -1;
+    if (classField) {
+        typ = _parseType(p);
+    } else {
+        typ = _parseArrayType(p);
+    }
+    if (p.failed) { return -1; }
+    Token name = _name(p);
+    if (p.failed) { return -1; }
+    if (seen.contains(name.text)) {
+        _fail(p, name, "重复名称 " + name.text);
+        return -1;
+    }
+    seen.add(name.text);
+    List<int> kids = [];
+    kids.add(typ);
+    return _emit(p, kind, name, name.text, mutFlag, kids);
+}
+
+List<int> _parseParameters(mut _Parser p, mut List<String> seen) {
+    List<int> out = [];
+    _need(p, "(");
+    if (p.failed) { return out; }
+    if (_eat(p, ")")) { return out; }
+    bool done = false;
+    while (!p.failed && !done) {
+        int binding = _parseBinding(p, false, seen, "Param");
+        if (p.failed) { return out; }
+        out.add(binding);
+        if (_eat(p, ")")) {
+            done = true;
+        } else {
+            _need(p, ",");
+        }
+    }
+    return out;
+}
+
+bool _checkDuplicateDecl(mut _Parser p, Token name) {
+    if (p.declared.contains(name.text)) {
+        _fail(p, name, "重复定义 " + name.text);
+        return false;
+    }
+    p.declared.add(name.text);
+    return true;
+}
+
+int _parseClassDecl(mut _Parser p) {
+    _eat(p, "class");
+    Token name = _name(p);
+    if (p.failed) { return -1; }
+    if (!_checkDuplicateDecl(p, name)) { return -1; }
+    List<String> seen = [];
+    List<int> kids = _parseTypeParams(p, seen);
+    if (p.failed) { return -1; }
+    _need(p, "{");
+    if (p.failed) { return -1; }
+    int fields = 0;
+    bool closed = false;
+    while (!p.failed && !closed) {
+        if (_eat(p, "}")) {
+            closed = true;
+        } else {
+            int field = _parseBinding(p, true, seen, "Field");
+            if (p.failed) { return -1; }
+            kids.add(field);
+            fields = fields + 1;
+            _need(p, ";");
+        }
+    }
+    if (p.failed) { return -1; }
+    if (fields == 0) {
+        _fail(p, name, "class 至少需要一个字段");
+        return -1;
+    }
+    return _emit(p, "ClassDecl", name, name.text, false, kids);
+}
+
+int _parseFuncDecl(mut _Parser p) {
+    int ret = _parseType(p);
+    if (p.failed) { return -1; }
+    Token name = _name(p);
+    if (p.failed) { return -1; }
+    if (!_checkDuplicateDecl(p, name)) { return -1; }
+    List<String> seen = [];
+    List<int> typeParams = _parseTypeParams(p, seen);
+    if (p.failed) { return -1; }
+    List<int> kids = [];
+    int i = 0;
+    while (i < typeParams.length) {
+        kids.add(typeParams[i]);
+        i = i + 1;
+    }
+    kids.add(ret);
+    List<int> params = _parseParameters(p, seen);
+    if (p.failed) { return -1; }
+    i = 0;
+    while (i < params.length) {
+        kids.add(params[i]);
+        i = i + 1;
+    }
+    bool native = false;
+    if (p.allowNative && _eat(p, ";")) {
+        native = true;
+    } else {
+        List<String> paramNames = [];
+        i = 0;
+        while (i < params.length) {
+            paramNames.add(_nodeText(p, params[i]));
+            i = i + 1;
+        }
+        p.retVoid = _nodeText(p, ret) == "void";
+        p.scopes.clear();
+        List<String> paramScope = [];
+        i = 0;
+        while (i < paramNames.length) {
+            paramScope.add(paramNames[i]);
+            i = i + 1;
+        }
+        p.scopes.add(paramScope);
+        int body = _parseBlock(p);
+        if (p.failed) { return -1; }
+        kids.add(body);
+    }
+    return _emit(p, "FuncDecl", name, name.text, native, kids);
+}
+
+void _parseDecls(mut _Parser p) {
+    bool done = false;
+    while (!p.failed && !done) {
+        Token t = _peek(p);
+        if (t.kind == kindEOF()) {
+            done = true;
+        } else {
+            int node = -1;
+            if (t.text == "class") {
+                node = _parseClassDecl(p);
+            } else {
+                node = _parseFuncDecl(p);
+            }
+            if (!p.failed) { p.topLevel.add(node); }
+        }
+    }
+}
+
+bool _looksLikeLocalDecl(_Parser p) {
+    Token t = _peek(p);
+    String s = t.text;
+    if (s == "byte" || s == "int" || s == "bool" || s == "String" || s == "List" || s == "Map") {
+        return true;
+    }
+    if (_isReserved(s)) { return false; }
+    int j = p.i + 1;
+    if (j >= p.tokens.length) { return false; }
+    Token next = p.tokens[j];
+    if (next.kind == kindIdent()) { return true; }
+    if (next.text != "<") { return false; }
+    int depth = 1;
+    j = j + 1;
+    bool valid = true;
+    while (j < p.tokens.length && depth > 0 && valid) {
+        Token x = p.tokens[j];
+        if (x.kind == kindEOF()) {
+            valid = false;
+        } else {
+            if (x.text == "<") {
+                depth = depth + 1;
+            } else {
+                if (x.text == ">") {
+                    depth = depth - 1;
+                } else {
+                    if (x.text != "," && x.kind != kindIdent()) {
+                        valid = false;
+                    }
+                }
+            }
+            j = j + 1;
+        }
+    }
+    if (!valid || depth != 0) { return false; }
+    if (j >= p.tokens.length) { return false; }
+    Token after = p.tokens[j];
+    return after.kind == kindIdent();
+}
+
+int _parseArrayInit(mut _Parser p, String arrayType) {
+    String elem = "int";
+    if (arrayType == "byte[]") { elem = "byte"; }
+    Token first = _peek(p);
+    if (_eat(p, "new")) {
+        Token elemToken = _next(p);
+        if (p.failed) { return -1; }
+        if (elemToken.text != elem) {
+            _fail(p, elemToken, "需要 " + _quote(elem) + "，得到 " + _quote(elemToken.text));
+            return -1;
+        }
+        _need(p, "[");
+        if (p.failed) { return -1; }
+        int size = _parseExpr(p, 1);
+        if (p.failed) { return -1; }
+        _need(p, "]");
+        if (p.failed) { return -1; }
+        List<int> kids = [];
+        kids.add(size);
+        return _emit(p, "NewArray", first, elem, false, kids);
+    }
+    _need(p, "{");
+    if (p.failed) { return -1; }
+    List<int> elems = [];
+    int item = _parseExpr(p, 1);
+    if (p.failed) { return -1; }
+    elems.add(item);
+    bool closed = false;
+    while (!p.failed && !closed) {
+        if (_eat(p, "}")) {
+            closed = true;
+        } else {
+            _need(p, ",");
+            if (p.failed) { return -1; }
+            int next = _parseExpr(p, 1);
+            if (p.failed) { return -1; }
+            elems.add(next);
+        }
+    }
+    return _emit(p, "ArrayLit", first, "", false, elems);
+}
+
+int _parseLet(mut _Parser p) {
+    Token typeStart = _peek(p);
+    int typ = _parseArrayType(p);
+    if (p.failed) { return -1; }
+    String typeText = _nodeText(p, typ);
+    if (typeText == "byte") {
+        _fail(p, typeStart, "byte 仅支持 byte[] 数组");
+        return -1;
+    }
+    Token name = _name(p);
+    if (p.failed) { return -1; }
+    if (_isLocal(p, name.text)) {
+        _fail(p, name, "变量 " + name.text + " 已定义");
+        return -1;
+    }
+    _need(p, "=");
+    if (p.failed) { return -1; }
+    int init = -1;
+    if (typeText == "int[]" || typeText == "byte[]") {
+        init = _parseArrayInit(p, typeText);
+    } else {
+        init = _parseExpr(p, 1);
+    }
+    if (p.failed) { return -1; }
+    _need(p, ";");
+    if (p.failed) { return -1; }
+    _addLocal(p, name.text);
+    List<int> kids = [];
+    kids.add(typ);
+    kids.add(init);
+    return _emit(p, "Let", name, name.text, false, kids);
+}
+
+int _parseReturn(mut _Parser p) {
+    Token t = _next(p);
+    if (p.failed) { return -1; }
+    List<int> kids = [];
+    if (p.retVoid) {
+        _need(p, ";");
+        if (p.failed) { return -1; }
+    } else {
+        int value = _parseExpr(p, 1);
+        if (p.failed) { return -1; }
+        kids.add(value);
+        _need(p, ";");
+        if (p.failed) { return -1; }
+    }
+    return _emit(p, "Return", t, "", false, kids);
+}
+
+int _parseWhile(mut _Parser p) {
+    Token t = _next(p);
+    if (p.failed) { return -1; }
+    _need(p, "(");
+    if (p.failed) { return -1; }
+    int cond = _parseExpr(p, 1);
+    if (p.failed) { return -1; }
+    _need(p, ")");
+    if (p.failed) { return -1; }
+    int body = _parseBlock(p);
+    if (p.failed) { return -1; }
+    List<int> kids = [];
+    kids.add(cond);
+    kids.add(body);
+    return _emit(p, "While", t, "", false, kids);
+}
+
+int _parseIf(mut _Parser p) {
+    Token t = _next(p);
+    if (p.failed) { return -1; }
+    _need(p, "(");
+    if (p.failed) { return -1; }
+    int cond = _parseExpr(p, 1);
+    if (p.failed) { return -1; }
+    _need(p, ")");
+    if (p.failed) { return -1; }
+    int yes = _parseBlock(p);
+    if (p.failed) { return -1; }
+    List<int> kids = [];
+    kids.add(cond);
+    kids.add(yes);
+    if (_eat(p, "else")) {
+        int no = _parseBlock(p);
+        if (p.failed) { return -1; }
+        kids.add(no);
+    }
+    return _emit(p, "If", t, "", false, kids);
+}
+
+int _parsePrintln(mut _Parser p) {
+    Token t = _next(p);
+    if (p.failed) { return -1; }
+    _need(p, "(");
+    if (p.failed) { return -1; }
+    int value = _parseExpr(p, 1);
+    if (p.failed) { return -1; }
+    _need(p, ")");
+    if (p.failed) { return -1; }
+    _need(p, ";");
+    if (p.failed) { return -1; }
+    List<int> kids = [];
+    kids.add(value);
+    return _emit(p, "Println", t, "", false, kids);
+}
+
+int _parseShared(mut _Parser p) {
+    Token kw = _next(p);
+    if (p.failed) { return -1; }
+    int typ = _parseType(p);
+    if (p.failed) { return -1; }
+    Token name = _name(p);
+    if (p.failed) { return -1; }
+    if (_isLocal(p, name.text)) {
+        _fail(p, name, "变量 " + name.text + " 已定义");
+        return -1;
+    }
+    _need(p, "=");
+    if (p.failed) { return -1; }
+    int value = _parseExpr(p, 1);
+    if (p.failed) { return -1; }
+    _need(p, ";");
+    if (p.failed) { return -1; }
+    _addLocal(p, name.text);
+    List<int> kids = [];
+    kids.add(typ);
+    kids.add(value);
+    return _emit(p, "SharedLet", name, name.text, false, kids);
+}
+
+bool _stmtDone(_Parser p, int index) {
+    Node n = p.nodes[index];
+    if (n.kind == "Return") { return true; }
+    if (n.kind == "Block") {
+        if (n.children.length == 0) { return false; }
+        int last = n.children[n.children.length - 1];
+        return _stmtDone(p, last);
+    }
+    if (n.kind == "If") {
+        if (n.children.length < 3) { return false; }
+        int yes = n.children[1];
+        int no = n.children[2];
+        return _stmtDone(p, yes) && _stmtDone(p, no);
+    }
+    return false;
+}
+
+int _parseBlock(mut _Parser p) {
+    Token open = _peek(p);
+    _need(p, "{");
+    if (p.failed) { return -1; }
+    List<String> scope = [];
+    p.scopes.add(scope);
+    List<int> statements = [];
+    bool done = false;
+    bool closed = false;
+    while (!p.failed && !closed) {
+        if (_eat(p, "}")) {
+            closed = true;
+        } else {
+            if (done) {
+                Token nextToken = _peek(p);
+                _fail(p, nextToken, "不可达语句");
+                return -1;
+            }
+            int stmt = _parseStatement(p);
+            if (p.failed) { return -1; }
+            statements.add(stmt);
+            if (_stmtDone(p, stmt)) { done = true; }
+        }
+    }
+    if (p.failed) { return -1; }
+    p.scopes.remove(p.scopes.length - 1);
+    return _emit(p, "Block", open, "", false, statements);
+}
+
+List<int> _parseCallArgs(mut _Parser p) {
+    List<int> args = [];
+    _need(p, "(");
+    if (p.failed) { return args; }
+    if (_eat(p, ")")) { return args; }
+    bool done = false;
+    while (!p.failed && !done) {
+        int arg = _parseExpr(p, 1);
+        if (p.failed) { return args; }
+        args.add(arg);
+        if (_eat(p, ")")) {
+            done = true;
+        } else {
+            _need(p, ",");
+        }
+    }
+    return args;
+}
+
+int _parseCallFromName(mut _Parser p, Token name) {
+    List<int> kids = [];
+    if (_looksLikeGenericCall(p, p.i)) {
+        _eat(p, "<");
+        bool done = false;
+        while (!p.failed && !done) {
+            int arg = _parseType(p);
+            if (p.failed) { return -1; }
+            kids.add(arg);
+            if (_eat(p, ">")) {
+                done = true;
+            } else {
+                _need(p, ",");
+            }
+        }
+    }
+    List<int> args = _parseCallArgs(p);
+    if (p.failed) { return -1; }
+    int i = 0;
+    while (i < args.length) {
+        kids.add(args[i]);
+        i = i + 1;
+    }
+    return _emit(p, "Call", name, name.text, false, kids);
+}
+
+int _parsePostfix(mut _Parser p, int expr) {
+    bool more = true;
+    while (!p.failed && more) {
+        if (_eat(p, ".")) {
+            Token member = _name(p);
+            if (p.failed) { return -1; }
+            if (_peek(p).text == "(") {
+                List<int> args = _parseCallArgs(p);
+                if (p.failed) { return -1; }
+                List<int> kids = [];
+                kids.add(expr);
+                int i = 0;
+                while (i < args.length) {
+                    kids.add(args[i]);
+                    i = i + 1;
+                }
+                expr = _emit(p, "MethodCall", member, member.text, false, kids);
+            } else {
+                List<int> kids = [];
+                kids.add(expr);
+                expr = _emit(p, "Field", member, member.text, false, kids);
+            }
+        } else {
+            Token open = _peek(p);
+            if (_eat(p, "[")) {
+                int index = _parseExpr(p, 1);
+                if (p.failed) { return -1; }
+                _need(p, "]");
+                if (p.failed) { return -1; }
+                List<int> kids = [];
+                kids.add(expr);
+                kids.add(index);
+                expr = _emit(p, "Index", open, "", false, kids);
+            } else {
+                more = false;
+            }
+        }
+    }
+    return expr;
+}
+
+int _parseListLiteral(mut _Parser p, Token open) {
+    List<int> elems = [];
+    if (!_eat(p, "]")) {
+        bool done = false;
+        while (!p.failed && !done) {
+            int item = _parseExpr(p, 1);
+            if (p.failed) { return -1; }
+            elems.add(item);
+            if (_eat(p, "]")) {
+                done = true;
+            } else {
+                _need(p, ",");
+            }
+        }
+    }
+    if (p.failed) { return -1; }
+    return _emit(p, "ListLit", open, "", false, elems);
+}
+
+int _parseBraceLiteral(mut _Parser p, Token open) {
+    if (_eat(p, "}")) {
+        List<int> empty = [];
+        return _emit(p, "BraceLit", open, "", false, empty);
+    }
+    int first = _parseExpr(p, 1);
+    if (p.failed) { return -1; }
+    if (_eat(p, ":")) {
+        int value = _parseExpr(p, 1);
+        if (p.failed) { return -1; }
+        List<int> entries = [];
+        entries.add(first);
+        entries.add(value);
+        bool closed = false;
+        while (!p.failed && !closed) {
+            if (_eat(p, "}")) {
+                closed = true;
+            } else {
+                _need(p, ",");
+                if (p.failed) { return -1; }
+                int key = _parseExpr(p, 1);
+                if (p.failed) { return -1; }
+                _need(p, ":");
+                if (p.failed) { return -1; }
+                int item = _parseExpr(p, 1);
+                if (p.failed) { return -1; }
+                entries.add(key);
+                entries.add(item);
+            }
+        }
+        if (p.failed) { return -1; }
+        return _emit(p, "MapLit", open, "", false, entries);
+    }
+    List<int> elems = [];
+    elems.add(first);
+    bool closed = false;
+    while (!p.failed && !closed) {
+        if (_eat(p, "}")) {
+            closed = true;
+        } else {
+            _need(p, ",");
+            if (p.failed) { return -1; }
+            int item = _parseExpr(p, 1);
+            if (p.failed) { return -1; }
+            elems.add(item);
+        }
+    }
+    if (p.failed) { return -1; }
+    return _emit(p, "ArrayLit", open, "", false, elems);
+}
+
+int _parseAtom(mut _Parser p) {
+    Token t = _next(p);
+    if (p.failed) { return -1; }
+    int node = -1;
+    if (t.text == "(") {
+        node = _parseExpr(p, 1);
+        if (p.failed) { return -1; }
+        _need(p, ")");
+        if (p.failed) { return -1; }
+    } else {
+        if (t.text == "!") {
+            int operand = _parseAtom(p);
+            if (p.failed) { return -1; }
+            List<int> kids = [];
+            kids.add(operand);
+            node = _emit(p, "Unary", t, "!", false, kids);
+        } else {
+            if (t.text == "-") {
+                int operand = _parseAtom(p);
+                if (p.failed) { return -1; }
+                List<int> kids = [];
+                kids.add(operand);
+                node = _emit(p, "Unary", t, "-", false, kids);
+            } else {
+                if (t.kind == kindInt()) {
+                    List<int> kids = [];
+                    node = _emit(p, "Int", t, t.text, false, kids);
+                } else {
+                    if (t.kind == kindString()) {
+                        List<int> kids = [];
+                        node = _emit(p, "StringLit", t, t.text, false, kids);
+                    } else {
+                        if (t.text == "true" || t.text == "false") {
+                            List<int> kids = [];
+                            node = _emit(p, "Bool", t, t.text, false, kids);
+                        } else {
+                            if (t.text == "List" || t.text == "Map") {
+                                p.i = p.i - 1;
+                                int typ = _parseType(p);
+                                if (p.failed) { return -1; }
+                                _need(p, "(");
+                                if (p.failed) { return -1; }
+                                _need(p, ")");
+                                if (p.failed) { return -1; }
+                                List<int> kids = [];
+                                kids.add(typ);
+                                String typeText = _nodeText(p, typ);
+                                node = _emit(p, "CollectionEmpty", t, typeText, false, kids);
+                            } else {
+                                if (t.text == "String") {
+                                    if (_eat(p, "(")) {
+                                        int arg = _parseExpr(p, 1);
+                                        if (p.failed) { return -1; }
+                                        _need(p, ")");
+                                        if (p.failed) { return -1; }
+                                        List<int> kids = [];
+                                        kids.add(arg);
+                                        node = _emit(p, "StringCall", t, "String", false, kids);
+                                    } else {
+                                        List<int> kids = [];
+                                        node = _emit(p, "Ident", t, t.text, false, kids);
+                                    }
+                                } else {
+                                    if (t.text == "new") {
+                                        Token elemToken = _next(p);
+                                        if (p.failed) { return -1; }
+                                        _need(p, "[");
+                                        if (p.failed) { return -1; }
+                                        int size = _parseExpr(p, 1);
+                                        if (p.failed) { return -1; }
+                                        _need(p, "]");
+                                        if (p.failed) { return -1; }
+                                        List<int> kids = [];
+                                        kids.add(size);
+                                        node = _emit(p, "NewArray", t, elemToken.text, false, kids);
+                                    } else {
+                                        if (t.text == "[") {
+                                            node = _parseListLiteral(p, t);
+                                            if (p.failed) { return -1; }
+                                        } else {
+                                            if (t.text == "{") {
+                                                node = _parseBraceLiteral(p, t);
+                                                if (p.failed) { return -1; }
+                                            } else {
+                                                if (t.kind == kindIdent()) {
+                                                    bool call = false;
+                                                    if (_peek(p).text == "(") {
+                                                        call = true;
+                                                    } else {
+                                                        if (_looksLikeGenericCall(p, p.i)) {
+                                                            call = true;
+                                                        }
+                                                    }
+                                                    if (call) {
+                                                        node = _parseCallFromName(p, t);
+                                                        if (p.failed) { return -1; }
+                                                    } else {
+                                                        List<int> kids = [];
+                                                        node = _emit(p, "Ident", t, t.text, false, kids);
+                                                    }
+                                                } else {
+                                                    _fail(p, t, "需要表达式，得到 " + _quote(t.text));
+                                                    return -1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (p.failed) { return -1; }
+    return _parsePostfix(p, node);
+}
+
+int _prec(String op) {
+    if (op == "||") { return 1; }
+    if (op == "&&") { return 2; }
+    if (op == "==" || op == "!=") { return 3; }
+    if (op == "<" || op == ">" || op == "<=" || op == ">=") { return 4; }
+    if (op == "+" || op == "-") { return 5; }
+    if (op == "*" || op == "/" || op == "%") { return 6; }
+    return 0;
+}
+
+int _parseExpr(mut _Parser p, int min) {
+    int left = _parseAtom(p);
+    if (p.failed) { return -1; }
+    bool more = true;
+    while (!p.failed && more) {
+        Token op = _peek(p);
+        int level = _prec(op.text);
+        if (level < min) {
+            more = false;
+        } else {
+            p.i = p.i + 1;
+            int right = _parseExpr(p, level + 1);
+            if (p.failed) { return -1; }
+            List<int> kids = [];
+            kids.add(left);
+            kids.add(right);
+            left = _emit(p, "Binary", op, op.text, false, kids);
+        }
+    }
+    return left;
+}
+
+int _parseSimpleStmt(mut _Parser p) {
+    Token name = _name(p);
+    if (p.failed) { return -1; }
+    bool call = false;
+    if (_peek(p).text == "(") {
+        call = true;
+    } else {
+        if (_looksLikeGenericCall(p, p.i)) {
+            call = true;
+        }
+    }
+    if (call) {
+        int expr = _parseCallFromName(p, name);
+        if (p.failed) { return -1; }
+        _need(p, ";");
+        if (p.failed) { return -1; }
+        List<int> kids = [];
+        kids.add(expr);
+        return _emit(p, "ExprStmt", name, "", false, kids);
+    }
+    List<int> empty = [];
+    int expr = _emit(p, "Ident", name, name.text, false, empty);
+    expr = _parsePostfix(p, expr);
+    if (p.failed) { return -1; }
+    Node exprNode = p.nodes[expr];
+    if (exprNode.kind == "Call" || exprNode.kind == "MethodCall") {
+        _need(p, ";");
+        if (p.failed) { return -1; }
+        List<int> kids = [];
+        kids.add(expr);
+        return _emit(p, "ExprStmt", name, "", false, kids);
+    }
+    _need(p, "=");
+    if (p.failed) { return -1; }
+    int value = _parseExpr(p, 1);
+    if (p.failed) { return -1; }
+    _need(p, ";");
+    if (p.failed) { return -1; }
+    List<int> kids = [];
+    kids.add(expr);
+    kids.add(value);
+    return _emit(p, "Assign", name, "", false, kids);
+}
+
+int _parseStatement(mut _Parser p) {
+    Token t = _peek(p);
+    if (t.text == "return") { return _parseReturn(p); }
+    if (t.text == "while") { return _parseWhile(p); }
+    if (t.text == "if") { return _parseIf(p); }
+    if (t.text == "println") { return _parsePrintln(p); }
+    if (t.text == "shared") { return _parseShared(p); }
+    if (_looksLikeLocalDecl(p)) { return _parseLet(p); }
+    return _parseSimpleStmt(p);
+}
+
+ParseResult _parseError(String file, _Parser p) {
+    List<Node> nodes = [];
+    Program empty = Program(nodes, -1);
+    return ParseResult(false, file, empty, p.errLine, p.errColumn, p.errOffset, p.errMessage);
+}
+
+ParseResult _lexErrorResult(String file, LexResult lr) {
+    List<Node> nodes = [];
+    Program empty = Program(nodes, -1);
+    return ParseResult(false, file, empty, lr.line, lr.column, lr.offset, lr.message);
+}
+
+ParseResult parseTokens(String file, List<Token> tokens, bool allowNative) {
+    _Parser p = _newParser(file, tokens, allowNative);
+    _parseImports(p);
+    if (!p.failed) {
+        _parseDecls(p);
+    }
+    if (p.failed) { return _parseError(file, p); }
+    List<int> kids = p.topLevel;
+    int root = _emitAt(p, "Program", 1, 1, 0, "", false, kids);
+    List<Node> nodes = p.nodes;
+    return ParseResult(true, file, Program(nodes, root), 0, 0, 0, "");
+}
+
+ParseResult parseBytes(String file, byte[] src, bool allowNative) {
+    LexResult lr = lexBytes(file, src);
+    if (!lr.ok) { return _lexErrorResult(file, lr); }
+    return parseTokens(file, lr.tokens, allowNative);
+}
+
+ParseResult parseSource(String file, String src, bool allowNative) {
+    LexResult lr = lexSource(file, src);
+    if (!lr.ok) { return _lexErrorResult(file, lr); }
+    return parseTokens(file, lr.tokens, allowNative);
+}

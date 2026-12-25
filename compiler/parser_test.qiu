@@ -1,0 +1,356 @@
+import std.test;
+import local.ast;
+import local.parser;
+
+Node _node(Program program, int index) {
+    return program.nodes[index];
+}
+
+Node _childNode(Program program, Node node, int position) {
+    return program.nodes[node.children[position]];
+}
+
+int _findDecl(Program program, String kind, String name) {
+    int i = 0;
+    while (i < program.nodes.length) {
+        Node n = program.nodes[i];
+        if (n.kind == kind && n.text == name) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+void _checkError(ParseResult result, int line, int column, String message) {
+    expect(!result.ok, "parse should fail: " + message);
+    expectInt(result.line, line, "error line for " + message);
+    expectInt(result.column, column, "error column for " + message);
+    expectString(result.message, message, "error message");
+}
+
+void testImportsAndDeclarations() {
+    String src = "import std.files;\nimport local.report.summary;\nclass Box<T> { T value; }\nT id<T>(T x) { return x; }\n";
+    ParseResult result = parseSource("mod.qiu", src, false);
+    expect(result.ok, "source parses");
+    Program program = result.program;
+    Node root = _node(program, program.root);
+    expectString(root.kind, "Program", "root kind");
+    expectInt(root.children.length, 4, "top-level count");
+
+    Node imp0 = _childNode(program, root, 0);
+    expectString(imp0.kind, "Import", "first import kind");
+    expectString(imp0.text, "std.files", "first import id");
+    expectInt(imp0.line, 1, "first import line");
+    expectInt(imp0.column, 12, "first import column");
+    Node imp1 = _childNode(program, root, 1);
+    expectString(imp1.text, "local.report.summary", "local import id");
+    expectInt(imp1.line, 2, "local import line");
+    expectInt(imp1.column, 14, "local import column");
+
+    int boxIdx = _findDecl(program, "ClassDecl", "Box");
+    expect(boxIdx >= 0, "class declaration");
+    Node boxNode = _node(program, boxIdx);
+    expectInt(boxNode.children.length, 2, "class children");
+    Node param = _childNode(program, boxNode, 0);
+    expectString(param.kind, "TypeParam", "class type parameter");
+    expectString(param.text, "T", "class type parameter name");
+    Node field = _childNode(program, boxNode, 1);
+    expectString(field.kind, "Field", "field kind");
+    expectString(field.text, "value", "field name");
+    Node fieldType = _childNode(program, field, 0);
+    expectString(fieldType.kind, "Type", "field type kind");
+    expectString(fieldType.text, "T", "field type");
+
+    int idIdx = _findDecl(program, "FuncDecl", "id");
+    expect(idIdx >= 0, "function declaration");
+    Node idNode = _node(program, idIdx);
+    expectInt(idNode.children.length, 4, "function children");
+    expectString(_childNode(program, idNode, 0).kind, "TypeParam", "function type parameter");
+    expectString(_childNode(program, idNode, 1).text, "T", "return type");
+    Node idParam = _childNode(program, idNode, 2);
+    expectString(idParam.kind, "Param", "parameter kind");
+    expectString(idParam.text, "x", "parameter name");
+    expectString(_childNode(program, idParam, 0).text, "T", "parameter type");
+    Node body = _childNode(program, idNode, 3);
+    expectString(body.kind, "Block", "function body");
+    expectInt(body.children.length, 1, "body statement count");
+    Node ret = _childNode(program, body, 0);
+    expectString(ret.kind, "Return", "return statement");
+    expectString(_childNode(program, ret, 0).kind, "Ident", "returned identifier");
+}
+
+void testNativeDeclarations() {
+    ParseResult native = parseSource("std/x.qiu", "int _native(int x);\n", true);
+    expect(native.ok, "standard native declaration parses");
+    Program program = native.program;
+    int idx = _findDecl(program, "FuncDecl", "_native");
+    expect(idx >= 0, "native function node");
+    Node fn = _node(program, idx);
+    expect(fn.flag, "native flag");
+    expectInt(fn.children.length, 2, "native has return type and parameter only");
+    expectString(_childNode(program, fn, 0).kind, "Type", "native return type");
+    expectString(_childNode(program, fn, 1).kind, "Param", "native parameter");
+
+    ParseResult user = parseSource("x.qiu", "int _native(int x);\n", false);
+    _checkError(user, 1, 19, "需要 \"{\"，得到 \";\"");
+}
+
+void testStatements() {
+    String src = "class P { int x; }\nvoid main() {\n    int n = 1;\n    int[] a = {1, 2};\n    byte[] b = new byte[n];\n    shared P s = P(n);\n    if (n > 0) { println(n); } else { println(0); }\n    while (n > 0) { n = n - 1; }\n    a[0] = n;\n    s.x = n;\n    println(a.length);\n    id<int>(n);\n}\n";
+    ParseResult result = parseSource("stmt.qiu", src, false);
+    expect(result.ok, "statements parse");
+    Program program = result.program;
+    int mainIdx = _findDecl(program, "FuncDecl", "main");
+    expect(mainIdx >= 0, "main declaration");
+    Node mainNode = _node(program, mainIdx);
+    Node body = _childNode(program, mainNode, 1);
+    expectString(body.kind, "Block", "main block");
+    expectInt(body.children.length, 10, "statement count");
+
+    Node letN = _childNode(program, body, 0);
+    expectString(letN.kind, "Let", "scalar let");
+    expectString(letN.text, "n", "scalar let name");
+    expectString(_childNode(program, letN, 0).text, "int", "scalar let type");
+    Node letA = _childNode(program, body, 1);
+    expectString(letA.text, "a", "array let name");
+    expectString(_childNode(program, letA, 0).text, "int[]", "array type spelling");
+    Node arrayLit = _childNode(program, letA, 1);
+    expectString(arrayLit.kind, "ArrayLit", "array literal kind");
+    expectInt(arrayLit.children.length, 2, "array literal elements");
+    Node letB = _childNode(program, body, 2);
+    expectString(letB.text, "b", "byte array let name");
+    Node newArray = _childNode(program, letB, 1);
+    expectString(newArray.kind, "NewArray", "new array kind");
+    expectString(newArray.text, "byte", "new array element type");
+    expectString(_childNode(program, newArray, 0).text, "n", "new array size");
+
+    Node sharedNode = _childNode(program, body, 3);
+    expectString(sharedNode.kind, "SharedLet", "shared declaration");
+    expectString(sharedNode.text, "s", "shared name");
+    expectString(_childNode(program, sharedNode, 0).text, "P", "shared type");
+    expectString(_childNode(program, sharedNode, 1).kind, "Call", "shared initializer");
+
+    Node ifNode = _childNode(program, body, 4);
+    expectString(ifNode.kind, "If", "if statement");
+    expectInt(ifNode.children.length, 3, "if with else");
+    expectString(_childNode(program, ifNode, 0).kind, "Binary", "if condition");
+    expectString(_childNode(program, ifNode, 1).kind, "Block", "then block");
+    expectString(_childNode(program, ifNode, 2).kind, "Block", "else block");
+
+    Node whileNode = _childNode(program, body, 5);
+    expectString(whileNode.kind, "While", "while statement");
+    expectInt(whileNode.children.length, 2, "while children");
+
+    Node assignIndex = _childNode(program, body, 6);
+    expectString(assignIndex.kind, "Assign", "index assignment");
+    expectString(_childNode(program, assignIndex, 0).kind, "Index", "index target");
+    Node assignField = _childNode(program, body, 7);
+    expectString(assignField.kind, "Assign", "field assignment");
+    expectString(_childNode(program, assignField, 0).kind, "Field", "field target");
+
+    Node printLength = _childNode(program, body, 8);
+    expectString(printLength.kind, "Println", "println statement");
+    Node lengthField = _childNode(program, printLength, 0);
+    expectString(lengthField.kind, "Field", "length field");
+    expectString(lengthField.text, "length", "length field name");
+
+    Node callStmt = _childNode(program, body, 9);
+    expectString(callStmt.kind, "ExprStmt", "call statement");
+    Node genericCall = _childNode(program, callStmt, 0);
+    expectString(genericCall.kind, "Call", "generic call");
+    expectString(genericCall.text, "id", "generic call name");
+    expectInt(genericCall.children.length, 2, "generic call type and value args");
+    expectString(_childNode(program, genericCall, 0).kind, "Type", "generic type arg");
+    expectString(_childNode(program, genericCall, 0).text, "int", "generic type arg text");
+    expectString(_childNode(program, genericCall, 1).kind, "Ident", "generic value arg");
+}
+
+void testExpressionsAndPrecedence() {
+    String src = "void main() {\n    println(1 + 2 * 3 == 7 && !false || true);\n    println(a.b[0].c(1, 2));\n    println([1, 2]);\n    println({\"a\": [1]});\n    println({});\n    println(List<int>());\n    println(List());\n    println(String(1));\n    println(new byte[3]);\n}\n";
+    ParseResult result = parseSource("expr.qiu", src, false);
+    expect(result.ok, "expressions parse");
+    Program program = result.program;
+    int mainIdx = _findDecl(program, "FuncDecl", "main");
+    Node mainNode = _node(program, mainIdx);
+    Node body = _childNode(program, mainNode, 1);
+    expectInt(body.children.length, 9, "expression statement count");
+
+    Node p0 = _childNode(program, body, 0);
+    Node root = _childNode(program, p0, 0);
+    expectString(root.kind, "Binary", "root binary");
+    expectString(root.text, "||", "root operator");
+    Node andNode = _childNode(program, root, 0);
+    expectString(andNode.text, "&&", "and operator");
+    Node eqNode = _childNode(program, andNode, 0);
+    expectString(eqNode.text, "==", "equality operator");
+    Node addNode = _childNode(program, eqNode, 0);
+    expectString(addNode.text, "+", "addition operator");
+    Node mulNode = _childNode(program, addNode, 1);
+    expectString(mulNode.text, "*", "multiplication operator");
+    Node notNode = _childNode(program, andNode, 1);
+    expectString(notNode.kind, "Unary", "unary not");
+    expectString(notNode.text, "!", "unary not operator");
+
+    Node p1 = _childNode(program, body, 1);
+    Node chain = _childNode(program, p1, 0);
+    expectString(chain.kind, "MethodCall", "method call chain");
+    expectString(chain.text, "c", "method name");
+    expectInt(chain.children.length, 3, "receiver and two arguments");
+    Node indexNode = _childNode(program, chain, 0);
+    expectString(indexNode.kind, "Index", "index in chain");
+    Node fieldNode = _childNode(program, indexNode, 0);
+    expectString(fieldNode.kind, "Field", "field in chain");
+    expectString(fieldNode.text, "b", "field name");
+
+    Node p2 = _childNode(program, body, 2);
+    Node listLit = _childNode(program, p2, 0);
+    expectString(listLit.kind, "ListLit", "list literal");
+    expectInt(listLit.children.length, 2, "list literal items");
+
+    Node p3 = _childNode(program, body, 3);
+    Node mapLit = _childNode(program, p3, 0);
+    expectString(mapLit.kind, "MapLit", "map literal");
+    expectInt(mapLit.children.length, 2, "map key and value");
+    expectString(_childNode(program, mapLit, 1).kind, "ListLit", "nested list value");
+
+    Node p4 = _childNode(program, body, 4);
+    Node emptyBrace = _childNode(program, p4, 0);
+    expectString(emptyBrace.kind, "BraceLit", "empty brace literal");
+    expectInt(emptyBrace.children.length, 0, "empty brace children");
+
+    Node p5 = _childNode(program, body, 5);
+    Node emptyList = _childNode(program, p5, 0);
+    expectString(emptyList.kind, "CollectionEmpty", "typed empty collection");
+    expectString(emptyList.text, "List<int>", "typed empty collection type");
+    expectString(_childNode(program, emptyList, 0).kind, "Type", "typed empty collection type node");
+
+    Node p6 = _childNode(program, body, 6);
+    Node bareList = _childNode(program, p6, 0);
+    expectString(bareList.kind, "CollectionEmpty", "bare empty collection");
+    expectString(bareList.text, "List", "bare empty collection type");
+
+    Node p7 = _childNode(program, body, 7);
+    Node stringCall = _childNode(program, p7, 0);
+    expectString(stringCall.kind, "StringCall", "string conversion");
+    expectString(_childNode(program, stringCall, 0).kind, "Int", "string conversion argument");
+
+    Node p8 = _childNode(program, body, 8);
+    Node newArray = _childNode(program, p8, 0);
+    expectString(newArray.kind, "NewArray", "new array expression");
+    expectString(newArray.text, "byte", "new array element");
+}
+
+void testCollectionDeclarations() {
+    String src = "void main() {\n    List<int> xs = [1, 2];\n    Map<String, List<int>> m = {\"a\": [1]};\n    List<int> empty = [];\n    Map<String, int> none = {};\n    List<int> c = List();\n    Map<String, int> d = Map();\n    int[] arr = {1};\n    byte[] bytes = {255};\n}\n";
+    ParseResult result = parseSource("coll.qiu", src, false);
+    expect(result.ok, "collection declarations parse");
+    Program program = result.program;
+    int mainIdx = _findDecl(program, "FuncDecl", "main");
+    Node mainNode = _node(program, mainIdx);
+    Node body = _childNode(program, mainNode, 1);
+    expectInt(body.children.length, 8, "collection statement count");
+
+    Node let0 = _childNode(program, body, 0);
+    expectString(_childNode(program, let0, 0).text, "List<int>", "list type");
+    expectString(_childNode(program, let0, 1).kind, "ListLit", "list initializer");
+    Node let1 = _childNode(program, body, 1);
+    Node mapType = _childNode(program, let1, 0);
+    expectString(mapType.text, "Map<String,List<int>>", "canonical map type");
+    expectInt(mapType.children.length, 2, "map type arguments");
+    expectString(_childNode(program, mapType, 1).text, "List<int>", "nested type argument");
+    expectString(_childNode(program, let1, 1).kind, "MapLit", "map initializer");
+    Node let2 = _childNode(program, body, 2);
+    expectString(_childNode(program, let2, 1).kind, "ListLit", "empty list literal");
+    Node let3 = _childNode(program, body, 3);
+    expectString(_childNode(program, let3, 1).kind, "BraceLit", "empty map literal");
+    Node let4 = _childNode(program, body, 4);
+    Node emptyList = _childNode(program, let4, 1);
+    expectString(emptyList.kind, "CollectionEmpty", "List() initializer");
+    expectString(emptyList.text, "List", "List() type");
+    Node let5 = _childNode(program, body, 5);
+    Node emptyMap = _childNode(program, let5, 1);
+    expectString(emptyMap.kind, "CollectionEmpty", "Map() initializer");
+    expectString(emptyMap.text, "Map", "Map() type");
+    Node let6 = _childNode(program, body, 6);
+    expectString(_childNode(program, let6, 0).text, "int[]", "int array type");
+    expectString(_childNode(program, let6, 1).kind, "ArrayLit", "int array literal");
+    Node let7 = _childNode(program, body, 7);
+    expectString(_childNode(program, let7, 0).text, "byte[]", "byte array type");
+}
+
+void testPositions() {
+    ParseResult result = parseSource("pos.qiu", "void main() {\n\tint x = 1;\n}\n", false);
+    expect(result.ok, "position source parses");
+    Program program = result.program;
+    int mainIdx = _findDecl(program, "FuncDecl", "main");
+    Node mainNode = _node(program, mainIdx);
+    Node body = _childNode(program, mainNode, 1);
+    Node letNode = _childNode(program, body, 0);
+    expectInt(letNode.line, 2, "let line");
+    expectInt(letNode.column, 6, "let name column");
+    expectInt(letNode.offset, 19, "let name offset");
+    Node typeNode = _childNode(program, letNode, 0);
+    expectInt(typeNode.line, 2, "type line");
+    expectInt(typeNode.column, 2, "type column after tab");
+    Node intNode = _childNode(program, letNode, 1);
+    expectInt(intNode.line, 2, "literal line");
+    expectInt(intNode.column, 10, "literal column");
+}
+
+void testGenericCallAndComparison() {
+    String src = "void main() {\n    println(a < b && c > (d));\n    println(id<int>(9));\n}\n";
+    ParseResult result = parseSource("cmp.qiu", src, false);
+    expect(result.ok, "comparison and generic call parse");
+    Program program = result.program;
+    int mainIdx = _findDecl(program, "FuncDecl", "main");
+    Node mainNode = _node(program, mainIdx);
+    Node body = _childNode(program, mainNode, 1);
+    Node p0 = _childNode(program, body, 0);
+    Node root = _childNode(program, p0, 0);
+    expectString(root.kind, "Binary", "comparison expression is binary");
+    expectString(root.text, "&&", "comparison root operator");
+    Node left = _childNode(program, root, 0);
+    expectString(left.text, "<", "left comparison");
+    Node right = _childNode(program, root, 1);
+    expectString(right.text, ">", "right comparison");
+    Node p1 = _childNode(program, body, 1);
+    Node call = _childNode(program, p1, 0);
+    expectString(call.kind, "Call", "generic call");
+    expectString(call.text, "id", "generic call name");
+    expectString(_childNode(program, call, 0).kind, "Type", "generic call type argument");
+    expectString(_childNode(program, call, 1).kind, "Int", "generic call value argument");
+}
+
+void testErrors() {
+    _checkError(parseSource("bad.qiu", "void main() { int x = 1 }", false), 1, 25, "需要 \";\"，得到 \"}\"");
+    _checkError(parseSource("bad.qiu", "void main(){println(\"ab);}", false), 1, 21, "literal not terminated");
+    _checkError(parseSource("bad.qiu", "import std.files; import std.files; void main(){}", false), 1, 30, "重复导入 std.files");
+    _checkError(parseSource("bad.qiu", "void f(){} void f(){}", false), 1, 17, "重复定义 f");
+    _checkError(parseSource("bad.qiu", "class A {}", false), 1, 7, "class 至少需要一个字段");
+    _checkError(parseSource("bad.qiu", "class A { int x; int x; }", false), 1, 22, "重复名称 x");
+    _checkError(parseSource("bad.qiu", "void f(int x, int x){}", false), 1, 19, "重复名称 x");
+    _checkError(parseSource("bad.qiu", "class A<T, T> { int x; }", false), 1, 12, "重复类型参数 T");
+    _checkError(parseSource("bad.qiu", "void f<T>(int T){}", false), 1, 15, "重复名称 T");
+    _checkError(parseSource("bad.qiu", "void main(){ byte x = 1; }", false), 1, 14, "byte 仅支持 byte[] 数组");
+    _checkError(parseSource("bad.qiu", "void main(){ int[] a = {}; }", false), 1, 25, "需要表达式，得到 \"}\"");
+    _checkError(parseSource("bad.qiu", "void main(){ int[] a = new byte[1]; }", false), 1, 28, "需要 \"int\"，得到 \"byte\"");
+    _checkError(parseSource("bad.qiu", "void main(){ return; println(1); }", false), 1, 22, "不可达语句");
+    _checkError(parseSource("bad.qiu", "void main(){ return 1; }", false), 1, 21, "需要 \";\"，得到 \"1\"");
+    _checkError(parseSource("bad.qiu", "int f(){ return; } void main(){}", false), 1, 16, "需要表达式，得到 \";\"");
+    _checkError(parseSource("bad.qiu", "void main(){ if (true) {} else if (true) {} }", false), 1, 32, "需要 \"{\"，得到 \"if\"");
+    _checkError(parseSource("bad.qiu", "void main() {", false), 1, 14, "意外到达文件末尾");
+    _checkError(parseSource("bad.qiu", "void main(){ int x = 1; int x = 2; }", false), 1, 29, "变量 x 已定义");
+    _checkError(parseSource("bad.qiu", "void main(){ println(1 +); }", false), 1, 25, "需要表达式，得到 \")\"");
+    _checkError(parseSource("bad.qiu", "void main(){ println(a.); }", false), 1, 24, "需要标识符，得到 \")\"");
+    _checkError(parseSource("bad.qiu", "void main(){ println(a[1); }", false), 1, 25, "需要 \"]\"，得到 \")\"");
+    _checkError(parseSource("bad.qiu", "void main(){ println(f(1,)); }", false), 1, 26, "需要表达式，得到 \")\"");
+    _checkError(parseSource("bad.qiu", "void main(){ println(1 2); }", false), 1, 24, "需要 \")\"，得到 \"2\"");
+    _checkError(parseSource("bad.qiu", "void main(){ println(List<int>); }", false), 1, 31, "需要 \"(\"，得到 \")\"");
+    _checkError(parseSource("bad.qiu", "void main(){ println(String()); }", false), 1, 29, "需要表达式，得到 \")\"");
+    _checkError(parseSource("bad.qiu", "void main(){ int[] a = {1,}; }", false), 1, 27, "需要表达式，得到 \"}\"");
+    _checkError(parseSource("bad.qiu", "void main(){ int[] a = new int[]; }", false), 1, 32, "需要表达式，得到 \"]\"");
+    _checkError(parseSource("bad.qiu", "void main(){ int[] a = {1 2}; }", false), 1, 27, "需要 \",\"，得到 \"2\"");
+    _checkError(parseSource("bad.qiu", "void main(){ 1 + 2; }", false), 1, 14, "需要标识符，得到 \"1\"");
+    _checkError(parseSource("bad.qiu", "void main(){ ; }", false), 1, 14, "需要标识符，得到 \";\"");
+    _checkError(parseSource("bad.qiu", "void main(){ class A { int x; } }", false), 1, 14, "保留字 class 不能用作名称");
+    _checkError(parseSource("bad.qiu", "void main(){ println(1 == == 2); }", false), 1, 27, "需要表达式，得到 \"==\"");
+}

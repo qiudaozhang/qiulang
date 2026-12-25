@@ -119,13 +119,19 @@ PASS testParseInt
 
 ## 编译器重写
 
-编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成[词法分析器](compiler/lexer.qiu)：`Token` 保留文件名、行列、字节偏移和原始文本，`LexResult` 同时返回 token 列表或首个错误的位置与消息。`lexBytes` 接受任意字节输入，按源码位置报告非法 UTF-8、NUL、未终止字符串或注释以及非法转义；`lexSource` 接受 UTF-8 `String`。
+编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成词法分析器和语法分析器。
 
-行为与 Go 前端使用的 `text/scanner` 配置一致：Unicode 标识符规则、Go 风格字符串转义、跳过的 `//` 与 `/* */` 注释、合并连续十进制数字、`==`/`!=`/`<=`/`>=`/`&&`/`||` 双字符运算符、首字符 BOM、CRLF、制表符和按码点计数的列。字母与数字分类使用由 Go 1.27.1（Unicode 17.0.0）生成并内嵌的完整区间表。见[秋浪词法测试](compiler/lexer_test.qiu)、[Go 对照测试](lexer_rewrite_test.go) 和[差分输出工具](compiler/lexer_dump.qiu)。Go 前端目前仍使用原词法器；秋浪词法器独立验证，供后续语法分析器使用。
+[词法分析器](compiler/lexer.qiu) 的 `Token` 保留文件名、行列、字节偏移和原始文本，`LexResult` 同时返回 token 列表或首个错误的位置与消息。`lexBytes` 接受任意字节输入，按源码位置报告非法 UTF-8、NUL、未终止字符串或注释以及非法转义；`lexSource` 接受 UTF-8 `String`。行为与 Go 前端使用的 `text/scanner` 配置一致：Unicode 标识符规则、Go 风格字符串转义、跳过的 `//` 与 `/* */` 注释、合并连续十进制数字、`==`/`!=`/`<=`/`>=`/`&&`/`||` 双字符运算符、首字符 BOM、CRLF、制表符和按码点计数的列。字母与数字分类使用由 Go 1.27.1（Unicode 17.0.0）生成并内嵌的完整区间表。见[秋浪词法测试](compiler/lexer_test.qiu)、[Go 对照测试](lexer_rewrite_test.go) 和[差分输出工具](compiler/lexer_dump.qiu)。
+
+[语法分析器](compiler/parser.qiu) 消费词法 token 并生成 [AST](compiler/ast.qiu)。AST 使用节点数组和子节点下标，避免递归类字段，同时为每个节点保留文件名、行列和字节偏移。解析覆盖导入、类与泛型参数、函数与标准库原生声明、参数 `mut` 与数组类型、局部变量、`shared`、`if`/`else`、`while`、`return`、`println`、赋值、调用、方法调用、字段与下标、全部运算符优先级、泛型调用、集合字面量、`List()`/`Map()`、`String(...)` 和 `new` 数组。语法阶段同时检查重复导入、重复声明、重复字段/参数/类型参数、局部变量重复、不可达语句、`byte` 非数组声明、数组字面量/`new` 元素匹配和 `return` 形态；类型、借用、入口签名和缺失返回路径留给后续检查阶段。`parseBytes`/`parseSource` 的 `allowNative` 控制是否接受标准库中的 `;` 原生声明。见[秋浪语法测试](compiler/parser_test.qiu)、[Go 对照测试](parser_rewrite_test.go) 和[差分输出工具](compiler/parser_dump.qiu)。
+
+Go 前端目前仍使用原词法器和解析器；秋浪实现独立验证，供后续类型与借用检查阶段使用。
 
 ```sh
 ./ql test compiler/lexer_test.qiu
 go test -count=1 -run '^TestLexerRewrite' ./...
+./ql test compiler/parser_test.qiu
+go test -count=1 -run '^TestParserRewrite' ./...
 ```
 
 ## 查看编译过程
@@ -586,6 +592,8 @@ go test -count=1 -run TestLinux ./...
 go test -count=1 -run '^TestTestRunner' ./...
 ./ql test compiler/lexer_test.qiu
 go test -count=1 -run '^TestLexerRewrite' ./...
+./ql test compiler/parser_test.qiu
+go test -count=1 -run '^TestParserRewrite' ./...
 go vet ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go test -bench=BenchmarkCompile -benchmem
@@ -612,6 +620,8 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 [测试运行器测试](test_runner_test.go) 覆盖测试发现与签名诊断、入口和本地模块、`std.test` 的隐式依赖和声明归属、通过/失败/连续失败输出、运行时错误隔离与源码行号、退出状态、缓存命中、原生宿主不启动外部进程构建，以及 C 与原生后端输出对照。
 
 [词法重写测试](lexer_rewrite_test.go) 编译并运行[秋浪词法器差分工具](compiler/lexer_dump.qiu)，逐 token 对照 Go 前端的类型、文本、行列和字节偏移，并比较首个错误的位置、消息和诊断行。用例覆盖仓库中全部 `.qiu` 源文件、空输入、BOM、CRLF、注释和转义边界、数字与运算符合并、非法 UTF-8 序列、NUL、位置失效规则，以及 Unicode 字母和数字区间的全部边界。[秋浪单元测试](compiler/lexer_test.qiu) 同时验证 `lexSource`、`lexBytes` 和错误结果。
+
+[语法重写测试](parser_rewrite_test.go) 编译并运行[秋浪语法差分工具](compiler/parser_dump.qiu)，解析仓库中全部 `.qiu` 源文件并检查 AST 节点可达性、子节点范围和源码位置；对一组语法错误逐项比较 Go 前端与秋浪解析器的错误位置、消息和诊断行，并覆盖词法错误传播、BOM、泛型调用与比较表达式消歧、集合字面量、数组、`shared`、控制流和运算符优先级。[秋浪语法测试](compiler/parser_test.qiu) 验证 AST 结构、声明与表达式节点、位置和错误结果。
 
 [原生调用 IR 测试](ir_native_test.go) 覆盖 `now()` 与文件读写、追加和多字节分块传输，原生函数与普通函数的嵌套调用，`mut Result<String>` 与 `mut byte[]` 参数，临时返回值清理，文件错误、提前返回和逐分配点失败注入。测试还检查生成 C 的原生调用行号参数、全部示例的 `emit-ir` 输出不含 `legacy`，并对比包含原生调用的新旧路径输出、退出码和内存计数；`now()` 只检查确定性布尔结果，不比较时间戳值。
 
