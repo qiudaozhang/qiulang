@@ -6,9 +6,28 @@ import (
 	"strings"
 )
 
+// irOutput is the parser-independent C emitter state shared by normal checked
+// programs and restored checked programs.
+type irOutput struct {
+	out     *strings.Builder
+	funcs   map[string]*decl
+	managed map[string]bool
+}
+
+func (o *irOutput) emit(format string, args ...any) {
+	fmt.Fprintf(o.out, format+"\n", args...)
+}
+
+func (o *irOutput) keep(typ, code string) string {
+	if o.managed[typ] {
+		return "keep_" + ctype(typ) + "(" + code + ")"
+	}
+	return code
+}
+
 // All operands have already been evaluated, even for calls with side effects.
-func (f *functionIR) emitC(p *parser) {
-	p.emit("%s {", f.decl.signature())
+func (f *functionIR) emitC(o *irOutput) {
+	o.emit("%s {", f.decl.signature())
 	types := map[string]string{}
 	places := map[string]string{}
 	boxes := map[string]string{} // shared slot -> owning box variable
@@ -20,7 +39,7 @@ func (f *functionIR) emitC(p *parser) {
 		}
 	}
 	guard := func(name string) {
-		p.emit("rt_guard g_%s; protect(&g_%s,&%s,drop_%s);", name, name, name, ctype(types[name]))
+		o.emit("rt_guard g_%s; protect(&g_%s,&%s,drop_%s);", name, name, name, ctype(types[name]))
 	}
 	for _, x := range f.code {
 		a := x.args
@@ -54,20 +73,20 @@ func (f *functionIR) emitC(p *parser) {
 			types[x.dst] = x.typ
 			continue
 		case "class.new":
-			expr = p.keep(x.typ, "("+ctype(x.typ)+"){"+strings.Join(a, ",")+"}")
+			expr = o.keep(x.typ, "("+ctype(x.typ)+"){"+strings.Join(a, ",")+"}")
 		case "class.local", "class.copy", "class.return":
-			expr = p.keep(x.typ, a[0])
+			expr = o.keep(x.typ, a[0])
 		case "class.replace":
 			typ := types[x.args[0]]
 			if f.managed[typ] {
-				p.emit("{%s replacement=%s; drop_%s(&%s); %s=replacement;}", ctype(typ), p.keep(typ, a[1]), ctype(typ), a[0], a[0])
+				o.emit("{%s replacement=%s; drop_%s(&%s); %s=replacement;}", ctype(typ), o.keep(typ, a[1]), ctype(typ), a[0], a[0])
 			} else {
-				p.emit("%s = %s;", a[0], a[1])
+				o.emit("%s = %s;", a[0], a[1])
 			}
 		case "shared.new":
 			c, box := ctype(x.typ), "rc_"+x.dst
-			p.emit("box_%s *%s = allocate(1,sizeof(box_%s),%d);", c, box, c, x.pos.Line)
-			p.emit("%s->refs=1; %s->item=%s;", box, box, p.keep(x.typ, a[0]))
+			o.emit("box_%s *%s = allocate(1,sizeof(box_%s),%d);", c, box, c, x.pos.Line)
+			o.emit("%s->refs=1; %s->item=%s;", box, box, o.keep(x.typ, a[0]))
 			boxes[x.dst], types[x.dst], places[x.dst] = box, x.typ, box+"->item"
 			continue
 		case "shared.alias":
@@ -75,8 +94,8 @@ func (f *functionIR) emitC(p *parser) {
 			if src == "" {
 				panic("unknown shared source " + x.args[0])
 			}
-			p.emit("box_%s *%s = %s;", c, box, src)
-			p.emit("retain(&%s->refs,%d);", box, x.pos.Line)
+			o.emit("box_%s *%s = %s;", c, box, src)
+			o.emit("retain(&%s->refs,%d);", box, x.pos.Line)
 			boxes[x.dst], types[x.dst], places[x.dst] = box, x.typ, box+"->item"
 			continue
 		case "shared.guard":
@@ -85,17 +104,17 @@ func (f *functionIR) emitC(p *parser) {
 			if box == "" {
 				panic("unknown shared guard " + slot)
 			}
-			p.emit("rt_guard g_%s; push_guard(&g_%s,%s,&%s->refs);", slot, slot, box, box)
-			p.emit("g_%s.drop=release_%s;", slot, ctype(types[slot]))
+			o.emit("rt_guard g_%s; push_guard(&g_%s,%s,&%s->refs);", slot, slot, box, box)
+			o.emit("g_%s.drop=release_%s;", slot, ctype(types[slot]))
 			continue
 		case "array.alloc.guarded":
 			// Register the binding before any subsequent operation can fail.
 			if x.typ == "byte[]" {
-				p.emit("rt_bytes %s = make_bytes(%s,%d);", x.dst, a[0], x.pos.Line)
-				p.emit("rt_guard g_%s; protect(&g_%s,&%s,drop_bytes);", x.dst, x.dst, x.dst)
+				o.emit("rt_bytes %s = make_bytes(%s,%d);", x.dst, a[0], x.pos.Line)
+				o.emit("rt_guard g_%s; protect(&g_%s,&%s,drop_bytes);", x.dst, x.dst, x.dst)
 			} else {
-				p.emit("rt_slice %s = make_slice(%s,%d);", x.dst, a[0], x.pos.Line)
-				p.emit("rt_guard g_%s; push_guard(&g_%s,%s.data,NULL);", x.dst, x.dst, x.dst)
+				o.emit("rt_slice %s = make_slice(%s,%d);", x.dst, a[0], x.pos.Line)
+				o.emit("rt_guard g_%s; push_guard(&g_%s,%s.data,NULL);", x.dst, x.dst, x.dst)
 			}
 			continue
 		case "array.literal":
@@ -103,21 +122,21 @@ func (f *functionIR) emitC(p *parser) {
 			if x.typ == "byte[]" {
 				storage = "unsigned char"
 			}
-			p.emit("%s data_%s[] = {%s};", storage, x.dst, strings.Join(a, ", "))
-			p.emit("%s %s = {data_%s,%d};", ctype(x.typ), x.dst, x.dst, len(a))
+			o.emit("%s data_%s[] = {%s};", storage, x.dst, strings.Join(a, ", "))
+			o.emit("%s %s = {data_%s,%d};", ctype(x.typ), x.dst, x.dst, len(a))
 			continue
 		case "string.literal":
 			raw, _ := strconv.Unquote(a[0])
 			expr = stringLiteral(raw)
 		case "string.param.retain":
-			p.emit("keep_q_String(%s);", a[0])
+			o.emit("keep_q_String(%s);", a[0])
 			guard(a[0])
 		case "string.guard", "class.guard":
 			guard(a[0])
 		case "string.retain", "string.local.retain", "string.return.retain":
 			expr = "keep_q_String(" + a[0] + ")"
 		case "string.replace":
-			p.emit("{q_String replacement=keep_q_String(%s); drop_q_String(&%s); %s=replacement;}", a[1], a[0], a[0])
+			o.emit("{q_String replacement=keep_q_String(%s); drop_q_String(&%s); %s=replacement;}", a[1], a[0], a[0])
 		case "string.bytes.copy", "string.bytes.take":
 			expr = fmt.Sprintf("string_bytes(%s,%t,%d)", a[0], x.op == "string.bytes.take", x.pos.Line)
 		case "string.int", "string.bool", "string.appendInt", "string.concat", "string.byteAt", "string.substring", "string.byteSlice":
@@ -132,21 +151,21 @@ func (f *functionIR) emitC(p *parser) {
 		case "string.contains":
 			expr = "string_contains(" + a[0] + "," + a[1] + ")"
 		case "guard.drop", "temp.drop":
-			p.emit("pop_guard();")
+			o.emit("pop_guard();")
 		case "array.resize":
-			p.emit("resize_bytes(&%s,%s,%d);", a[0], a[1], x.pos.Line)
+			o.emit("resize_bytes(&%s,%s,%d);", a[0], a[1], x.pos.Line)
 		case "array.length":
 			expr = a[0] + ".len"
 		case "checked.index":
-			p.emit("q_int %s = checked_index(%s,%s.len,%d);", x.dst, a[1], a[0], x.pos.Line)
+			o.emit("q_int %s = checked_index(%s,%s.len,%d);", x.dst, a[1], a[0], x.pos.Line)
 			continue
 		case "checked.byte":
-			p.emit("unsigned char %s = checked_byte(%s,%d);", x.dst, a[0], x.pos.Line)
+			o.emit("unsigned char %s = checked_byte(%s,%d);", x.dst, a[0], x.pos.Line)
 			continue
 		case "array.load":
 			expr = a[0] + ".data[" + a[1] + "]"
 		case "array.store":
-			p.emit("%s.data[%s] = %s;", a[0], a[1], a[2])
+			o.emit("%s.data[%s] = %s;", a[0], a[1], a[2])
 		case "const":
 			expr = a[0]
 			if x.typ == "int" {
@@ -174,7 +193,7 @@ func (f *functionIR) emitC(p *parser) {
 				expr = a[0] + " " + x.op + " " + a[1]
 			}
 		case "call":
-			callee := p.funcs[x.callee]
+			callee := o.funcs[x.callee]
 			args := append([]string(nil), a...)
 			for i, b := range callee.fields {
 				if f.aggregate(b.typ.text) {
@@ -186,23 +205,23 @@ func (f *functionIR) emitC(p *parser) {
 			}
 			expr = functionName(x.callee) + "(" + strings.Join(args, ", ") + ")"
 		case "print":
-			p.emit("print_%s(%s);", types[x.args[0]], a[0])
+			o.emit("print_%s(%s);", types[x.args[0]], a[0])
 		case "store":
-			p.emit("%s = %s;", a[0], a[1])
+			o.emit("%s = %s;", a[0], a[1])
 		case "return":
-			p.emit("return %s;", strings.Join(a, ""))
+			o.emit("return %s;", strings.Join(a, ""))
 		case "loop":
-			p.emit("for (;;) {")
+			o.emit("for (;;) {")
 		case "while":
-			p.emit("if (!%s) break;", a[0])
+			o.emit("if (!%s) break;", a[0])
 		case "if":
-			p.emit("if (%s) {", a[0])
+			o.emit("if (%s) {", a[0])
 		case "unless":
-			p.emit("if (!%s) {", a[0])
+			o.emit("if (!%s) {", a[0])
 		case "else":
-			p.emit("} else {")
+			o.emit("} else {")
 		case "end":
-			p.emit("}")
+			o.emit("}")
 		default:
 			op, ok := strings.CutPrefix(x.op, "collection.")
 			if !ok {
@@ -214,17 +233,17 @@ func (f *functionIR) emitC(p *parser) {
 			if mut {
 				args[0] = "&(" + args[0] + ")"
 			}
-			expr = p.keep(x.typ, fmt.Sprintf("%s_%s(%s,%d)", op, ctype(typ), strings.Join(args, ","), x.pos.Line))
+			expr = o.keep(x.typ, fmt.Sprintf("%s_%s(%s,%d)", op, ctype(typ), strings.Join(args, ","), x.pos.Line))
 		}
 		if x.dst != "" {
 			types[x.dst] = x.typ
-			p.emit("%s %s = %s;", ctype(x.typ), x.dst, expr)
+			o.emit("%s %s = %s;", ctype(x.typ), x.dst, expr)
 			if f.temporary(x.op, x.typ) {
 				guard(x.dst)
 			}
 		} else if expr != "" {
-			p.emit("%s;", expr)
+			o.emit("%s;", expr)
 		}
 	}
-	p.emit("}")
+	o.emit("}")
 }

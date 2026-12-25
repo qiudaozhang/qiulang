@@ -154,19 +154,23 @@ var nativeCallbacks = map[string][]string{
 }
 
 func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
+	return emitNativeCode(p.modules, p.declared, reachable)
+}
+
+func emitNativeCode(modules *moduleSet, declared []*decl, reachable map[string]bool) (string, error) {
 	needed := map[string]bool{}
 	if reachable == nil {
-		for _, m := range p.modules.OrderedModules() {
+		for _, m := range modules.OrderedModules() {
 			if m.HeaderPath != "" {
 				needed[m.ID] = true
 			}
 		}
 	} else {
-		for _, d := range p.declared {
+		for _, d := range declared {
 			if d.start != nativeBody || !reachable[d.name.text] {
 				continue
 			}
-			m := p.modules.ModuleOf(d)
+			m := modules.ModuleOf(d)
 			if m == nil || m.HeaderPath == "" {
 				id := "?"
 				if m != nil {
@@ -177,20 +181,20 @@ func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
 			needed[m.ID] = true
 		}
 		var work []string
-		for _, m := range p.modules.OrderedModules() {
+		for _, m := range modules.OrderedModules() {
 			if needed[m.ID] {
 				work = append(work, m.ID)
 			}
 		}
 		for i := 0; i < len(work); i++ {
-			for _, dep := range p.modules.DirectDependencies(work[i]) {
+			for _, dep := range modules.DirectDependencies(work[i]) {
 				if dep.Kind != moduleNative {
 					continue
 				}
 				if needed[dep.To] {
 					continue
 				}
-				target := p.modules.Module(dep.To)
+				target := modules.Module(dep.To)
 				if target == nil || target.HeaderPath == "" {
 					return "", fmt.Errorf("可达性错误：原生模块 %s 缺少依赖模块 %s 的实现", work[i], dep.To)
 				}
@@ -200,7 +204,7 @@ func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
 		}
 	}
 	var out strings.Builder
-	for _, m := range p.modules.OrderedModules() {
+	for _, m := range modules.OrderedModules() {
 		if needed[m.ID] {
 			out.WriteString(m.Header)
 			out.WriteString("\n")

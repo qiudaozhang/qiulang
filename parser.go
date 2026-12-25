@@ -60,12 +60,24 @@ type binding struct {
 // start is zero for classes, nativeBody for embedded C, or the first body token.
 const nativeBody = -1
 
+// declCategory explicitly records the backend-visible declaration kind. It is
+// separate from start, which is a source token position used only while
+// parsing and checking source functions.
+type declCategory string
+
+const (
+	declCategoryClass    declCategory = "class"
+	declCategoryFunction declCategory = "function"
+	declCategoryNative   declCategory = "native"
+)
+
 type decl struct {
 	name, ret token
 	fields    []binding
 	start     int
 	params    []string
 	env       map[string]string
+	category  declCategory
 }
 type parser struct {
 	ir                         *functionIR
@@ -84,6 +96,7 @@ type parser struct {
 	pending, depth             int
 	header                     strings.Builder
 	defined, defining, managed map[string]bool
+	definedOrder               []string
 	queue                      []*decl
 	instances                  map[string]*decl
 	subst                      map[string]string
@@ -138,7 +151,10 @@ func (p *parser) collect() {
 		}
 		d := new(decl)
 		class := p.eat("class")
-		if !class {
+		if class {
+			d.category = declCategoryClass
+		} else {
+			d.category = declCategoryFunction
 			d.ret = p.readType()
 		}
 		d.name = p.name()
@@ -199,6 +215,7 @@ func (p *parser) collect() {
 			}
 			if owner.Kind == moduleStandard && p.eat(";") {
 				d.start = nativeBody
+				d.category = declCategoryNative
 				p.funcs[n] = d
 				p.modules.recordDecl(d, owner)
 				p.order = append(p.order, d)
@@ -264,6 +281,51 @@ func translateWithModules(path, src string, mode outputMode) (out string, module
 // observe the loaded module table without parsing again or computing unused
 // digests during ordinary compilation.
 func translateWithFrontendHook(path, src string, mode outputMode, afterImports func(*moduleSet) error) (out string, modules *moduleSet, err error) {
+	out, modules, _, err = translateWithContext(path, src, mode, DefaultBuildContext(), DefaultGlobalResources(), afterImports)
+	return out, modules, err
+}
+
+// translateWithContext is the shared production translation path with explicit
+// key inputs. It performs the complete frontend check, then requests output
+// from the checked program boundary. Ordinary compilation never encodes or
+// decodes the program.
+func translateWithContext(path, src string, mode outputMode, context BuildContext, resources GlobalResources, afterImports func(*moduleSet) error) (out string, modules *moduleSet, snapshot *Snapshot, err error) {
+	p, snapshot, modules, err := runFrontend(path, src, context, resources, afterImports, mode == legacyC)
+	if err != nil {
+		return "", modules, snapshot, err
+	}
+	if mode == legacyC {
+		// The old generator keeps every declared function for differential tests.
+		for _, d := range p.declared {
+			fmt.Fprintln(&p.header, d.signature()+";")
+		}
+		p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
+		native, err := p.nativeCode(nil)
+		if err != nil {
+			return "", modules, snapshot, err
+		}
+		return runtimeC + stringsC + p.header.String() + native + p.String(), modules, snapshot, nil
+	}
+	program, err := captureCheckedProgram(p, snapshot.CheckKey())
+	if err != nil {
+		return "", modules, snapshot, err
+	}
+	switch mode {
+	case outputIR:
+		out, err = program.IR()
+	case outputC:
+		out, err = program.C()
+	}
+	if err != nil {
+		return "", modules, snapshot, err
+	}
+	return out, modules, snapshot, nil
+}
+
+// runFrontend performs source loading, declaration collection, type checking,
+// generic instantiation and (unless legacy) verification of every IR function.
+// It does not generate IR/C text.
+func runFrontend(path, src string, context BuildContext, resources GlobalResources, afterImports func(*moduleSet) error, legacy bool) (p *parser, snapshot *Snapshot, modules *moduleSet, err error) {
 	defer func() {
 		if x := recover(); x != nil {
 			if e, ok := x.(diagnostic); ok {
@@ -273,14 +335,18 @@ func translateWithFrontendHook(path, src string, mode outputMode, afterImports f
 			}
 		}
 	}()
-	p := &parser{ts: lex(path, src), classes: map[string]*decl{}, funcs: map[string]*decl{}}
+	p = &parser{ts: lex(path, src), classes: map[string]*decl{}, funcs: map[string]*decl{}}
 	p.startModules(path, src)
 	modules = p.modules
 	p.imports()
 	if afterImports != nil {
 		if e := afterImports(modules); e != nil {
-			return "", modules, e
+			return nil, nil, modules, e
 		}
+	}
+	snapshot, err = BuildSnapshot(modules, context, resources)
+	if err != nil {
+		return nil, nil, modules, err
 	}
 	p.collect()
 	main := p.funcs["main"]
@@ -314,13 +380,13 @@ func translateWithFrontendHook(path, src string, mode outputMode, afterImports f
 	for i := 0; i < len(p.queue); i++ {
 		d := p.queue[i]
 		p.id = 0
-		if mode != legacyC {
+		if !legacy {
 			f := &functionIR{decl: d, classes: p.classes, managed: p.managed}
 			p.ir = f
 			p.function(d)
 			p.ir = nil
 			if e := f.verify(p.funcs); e != nil {
-				return "", modules, e
+				return nil, snapshot, modules, e
 			}
 			p.irs[d.name.text] = f
 			p.irList = append(p.irList, f)
@@ -328,48 +394,16 @@ func translateWithFrontendHook(path, src string, mode outputMode, afterImports f
 			p.function(d)
 		}
 	}
-	if mode == outputIR {
-		var dump strings.Builder
-		for _, d := range p.order {
-			if d.start == nativeBody {
-				fmt.Fprintf(&dump, "native %s  @%s\n", d.name.text, d.name.pos)
-			}
-		}
-		for _, f := range p.irList {
-			f.dump(&dump)
-		}
-		return dump.String(), modules, nil
-	}
-	if mode == legacyC {
-		// The old generator keeps every declared function for differential tests.
-		for _, d := range p.declared {
-			fmt.Fprintln(&p.header, d.signature()+";")
-		}
-		p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
-		native, err := p.nativeCode(nil)
-		if err != nil {
-			return "", modules, err
-		}
-		return runtimeC + stringsC + p.header.String() + native + p.String(), modules, nil
-	}
-	reachable, err := reachableIR("main", p.funcs, p.irs, nativeCallbacks)
+	return p, snapshot, modules, nil
+}
+
+// CheckProgram runs one complete successful frontend check and returns its
+// structured, serializable result. It does not encode or decode unless the
+// caller invokes Encode or RestoreCheckedProgram.
+func CheckProgram(path, src string, context BuildContext, resources GlobalResources) (*CheckedProgram, error) {
+	p, snapshot, _, err := runFrontend(path, src, context, resources, nil, false)
 	if err != nil {
-		return "", modules, err
+		return nil, err
 	}
-	for _, d := range p.declared {
-		if d.start != nativeBody && reachable[d.name.text] {
-			fmt.Fprintln(&p.header, d.signature()+";")
-		}
-	}
-	native, err := p.nativeCode(reachable)
-	if err != nil {
-		return "", modules, err
-	}
-	for _, f := range p.irList {
-		if reachable[f.decl.name.text] {
-			f.emitC(p)
-		}
-	}
-	p.emit("int main(void){ fn_main(); verify_empty(); return 0; }")
-	return runtimeC + stringsC + p.header.String() + native + p.String(), modules, nil
+	return captureCheckedProgram(p, snapshot.CheckKey())
 }

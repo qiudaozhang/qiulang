@@ -560,15 +560,7 @@ func BuildSnapshot(modules *moduleSet, context BuildContext, resources GlobalRes
 // input snapshot together with a non-nil error and empty output; the snapshot
 // only describes inputs and never represents a successful check result.
 func translateWithSnapshot(path, src string, mode outputMode, context BuildContext, resources GlobalResources) (out string, modules *moduleSet, snapshot *Snapshot, err error) {
-	out, modules, err = translateWithFrontendHook(path, src, mode, func(ms *moduleSet) error {
-		s, e := BuildSnapshot(ms, context, resources)
-		if e != nil {
-			return e
-		}
-		snapshot = s
-		return nil
-	})
-	return out, modules, snapshot, err
+	return translateWithContext(path, src, mode, context, resources, nil)
 }
 
 // ReasonKind identifies the category of an invalidation reason.

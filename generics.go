@@ -142,6 +142,52 @@ func (p *parser) validatePattern(t token, d *decl) {
 		p.validatePattern(child, d)
 	}
 }
+
+// emitTypeDefinition is the single type-level C header generator shared by
+// source checking and restored checked programs.
+func emitTypeDefinition(h *strings.Builder, name string, d *decl, managed map[string]bool) error {
+	c := ctype(name)
+	if container(name) {
+		base, args := splitType(name)
+		if base == "List" && len(args) != 1 || base == "Map" && len(args) != 2 || base != "List" && base != "Map" {
+			return fmt.Errorf("无效集合类型 %s", name)
+		}
+		key, body := "", listC
+		if base == "Map" {
+			if !primitive(args[0]) {
+				return fmt.Errorf("Map 键必须是 int、bool 或 String")
+			}
+			key, body = ctype(args[0]), mapC
+		}
+		h.WriteString(strings.NewReplacer("@K", key, "@V", ctype(args[len(args)-1]), "@C", c).Replace(body))
+		return nil
+	}
+	if d == nil {
+		return fmt.Errorf("缺少类型 %s 的类声明", name)
+	}
+	fmt.Fprintln(h, "typedef struct {")
+	for _, b := range d.fields {
+		fmt.Fprintf(h, "%s f_%s;\n", ctype(b.typ.text), b.name.text)
+	}
+	fmt.Fprintf(h, "} %s;\ntypedef struct {size_t refs; %s item;} box_%s;\n", c, c, c)
+	fmt.Fprintf(h, "static %s keep_%s(%s v){\n", c, c, c)
+	for _, b := range d.fields {
+		if managed[b.typ.text] {
+			fmt.Fprintf(h, "keep_%s(v.f_%s);\n", ctype(b.typ.text), b.name.text)
+		}
+	}
+	fmt.Fprintln(h, "return v;}")
+	fmt.Fprintf(h, "static void drop_%s(void *ptr){\n", c)
+	for _, b := range d.fields {
+		if managed[b.typ.text] {
+			fmt.Fprintf(h, "drop_%s(&((%s*)ptr)->f_%s);\n", ctype(b.typ.text), c, b.name.text)
+		}
+	}
+	fmt.Fprintln(h, "}")
+	fmt.Fprintf(h, "static void release_%s(void *ptr){drop_%s(&((box_%s*)ptr)->item);}\n", c, c, c)
+	return nil
+}
+
 func (p *parser) valid(t token) {
 	name := t.text
 	if primitive(name) || arrayType(name) || p.defined[name] {
@@ -163,16 +209,14 @@ func (p *parser) valid(t token) {
 		a.text = s
 		p.valid(a)
 	}
-	c := ctype(name)
 	if container(name) {
-		key, body := "", listC
-		if base == "Map" {
-			if !primitive(args[0]) {
-				t.fail("Map 键必须是 int、bool 或 String")
-			}
-			key, body = ctype(args[0]), mapC
+		if base == "Map" && !primitive(args[0]) {
+			t.fail("Map 键必须是 int、bool 或 String")
 		}
-		p.header.WriteString(strings.NewReplacer("@K", key, "@V", ctype(args[len(args)-1]), "@C", c).Replace(body))
+		p.definedOrder = append(p.definedOrder, name)
+		if err := emitTypeDefinition(&p.header, name, nil, p.managed); err != nil {
+			t.fail("%v", err)
+		}
 		p.managed[name] = true
 	} else {
 		template := p.classes[base]
@@ -190,27 +234,10 @@ func (p *parser) valid(t token) {
 			}
 		}
 		p.classes[name] = d
-		h := &p.header
-		fmt.Fprintln(h, "typedef struct {")
-		for _, b := range d.fields {
-			fmt.Fprintf(h, "%s f_%s;\n", ctype(b.typ.text), b.name.text)
+		p.definedOrder = append(p.definedOrder, name)
+		if err := emitTypeDefinition(&p.header, name, d, p.managed); err != nil {
+			t.fail("%v", err)
 		}
-		fmt.Fprintf(h, "} %s;\ntypedef struct {size_t refs; %s item;} box_%s;\n", c, c, c)
-		fmt.Fprintf(h, "static %s keep_%s(%s v){\n", c, c, c)
-		for _, b := range d.fields {
-			if p.managed[b.typ.text] {
-				fmt.Fprintf(h, "keep_%s(v.f_%s);\n", ctype(b.typ.text), b.name.text)
-			}
-		}
-		fmt.Fprintln(h, "return v;}")
-		fmt.Fprintf(h, "static void drop_%s(void *ptr){\n", c)
-		for _, b := range d.fields {
-			if p.managed[b.typ.text] {
-				fmt.Fprintf(h, "drop_%s(&((%s*)ptr)->f_%s);\n", ctype(b.typ.text), c, b.name.text)
-			}
-		}
-		fmt.Fprintln(h, "}")
-		fmt.Fprintf(h, "static void release_%s(void *ptr){drop_%s(&((box_%s*)ptr)->item);}\n", c, c, c)
 	}
 	p.defined[name] = true
 }
