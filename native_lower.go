@@ -48,7 +48,7 @@ type nativePlan struct {
 	funcReturn bool
 }
 
-func addrFromSP(a *arm64Asm, reg uint32, off int) {
+func addrFromSP(a nativeAsm, reg uint32, off int) {
 	if off == 0 {
 		a.addImm(reg, regSP, 0)
 	} else if off <= 4095 {
@@ -288,7 +288,7 @@ func planNativeFunction(p *CheckedProgram, f *functionIR, t *nativeTypes) (*nati
 }
 
 type nativeLowerer struct {
-	a        *arm64Asm
+	a        nativeAsm
 	p        *CheckedProgram
 	f        *functionIR
 	t        *nativeTypes
@@ -480,7 +480,7 @@ func (l *nativeLowerer) lineOf(x instruction) int {
 	return 1
 }
 
-func lowerNativeFunction(a *arm64Asm, p *CheckedProgram, f *functionIR, labels map[string]int, rt nativeRuntime, t *nativeTypes) error {
+func lowerNativeFunction(a nativeAsm, p *CheckedProgram, f *functionIR, labels map[string]int, rt nativeRuntime, t *nativeTypes) error {
 	d := f.decl
 	if err := validateNativeSignature(d); err != nil {
 		return err

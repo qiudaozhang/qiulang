@@ -212,9 +212,11 @@ func cli(args []string) error {
 			if nativeErr == nil {
 				return writeNativeExecutable(mode, out, executable)
 			}
-			// Linux x86-64 currently lowers the scalar subset natively. Other
-			// programs keep the existing C transition path on Linux hosts;
-			// explicit emit commands still report the missing native feature.
+			// Native backends currently cover every checked language feature
+			// and platform declaration. Keep the explicit error unless a
+			// future target gap reports a typed unsupported-feature error on
+			// Linux, in which case the C transition path still applies;
+			// explicit emit commands always report the native error.
 			if target != targetLinuxAMD64 || !isNativeUnsupported(nativeErr) {
 				return nativeErr
 			}

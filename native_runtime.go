@@ -39,7 +39,7 @@ type nativeRuntime struct {
 	hashInt, hashBool, hashString          int
 }
 
-func (a *arm64Asm) jumpFail(rt nativeRuntime, lineReg uint32, msg string) {
+func nativeJumpFail(a nativeAsm, rt nativeRuntime, lineReg uint32, msg string) {
 	if lineReg != 0 {
 		a.movReg(0, lineReg)
 	}
@@ -53,7 +53,11 @@ type nativeSavedReg struct {
 	off int
 }
 
-func (a *arm64Asm) saveFrame(frame int, regs []nativeSavedReg, lrOff int) {
+func (a *arm64Asm) jumpFail(rt nativeRuntime, lineReg uint32, msg string) {
+	nativeJumpFail(a, rt, lineReg, msg)
+}
+
+func nativeSaveFrame(a nativeAsm, frame int, regs []nativeSavedReg, lrOff int) {
 	adjustNativeSP(a, frame, true)
 	if lrOff >= 0 {
 		a.strImm(30, regSP, uint32(lrOff))
@@ -63,7 +67,11 @@ func (a *arm64Asm) saveFrame(frame int, regs []nativeSavedReg, lrOff int) {
 	}
 }
 
-func (a *arm64Asm) restoreFrame(frame int, regs []nativeSavedReg, lrOff int) {
+func (a *arm64Asm) saveFrame(frame int, regs []nativeSavedReg, lrOff int) {
+	nativeSaveFrame(a, frame, regs, lrOff)
+}
+
+func nativeRestoreFrame(a nativeAsm, frame int, regs []nativeSavedReg, lrOff int) {
 	if lrOff >= 0 {
 		a.ldrImm(30, regSP, uint32(lrOff))
 	}
@@ -73,14 +81,20 @@ func (a *arm64Asm) restoreFrame(frame int, regs []nativeSavedReg, lrOff int) {
 	adjustNativeSP(a, frame, false)
 }
 
+func (a *arm64Asm) restoreFrame(frame int, regs []nativeSavedReg, lrOff int) {
+	nativeRestoreFrame(a, frame, regs, lrOff)
+}
+
 func (a *arm64Asm) blLabel(label int) {
 	a.bl(label)
 }
 
-// emitNativeRuntime writes the self-contained Darwin arm64 platform/runtime
-// layer. Every helper is reached by internal branches; no libc or project C
-// runtime symbol is referenced.
-func emitNativeRuntime(a *arm64Asm) nativeRuntime {
+// emitNativeRuntime writes the self-contained platform/runtime layer shared
+// by the native targets. On macOS arm64 the helpers issue Darwin syscalls; on
+// Linux x86-64 the shared lowering is translated and svc goes through the
+// Linux syscall bridge. Every helper is reached by internal branches; no libc
+// or project C runtime symbol is referenced.
+func emitNativeRuntime(a nativeAsm) nativeRuntime {
 	var rt nativeRuntime
 	newLabel := func() int {
 		l := a.newLabel()
@@ -117,7 +131,7 @@ func emitNativeRuntime(a *arm64Asm) nativeRuntime {
 	return rt
 }
 
-func emitNativeSyscallHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativeSyscallHelpers(a nativeAsm, rt nativeRuntime) {
 	// x0=fd, x1=buffer, x2=len -> bytes written or -1
 	a.bind(rt.sysWrite)
 	a.movImm(16, 4) // SYS_write
@@ -222,7 +236,7 @@ func emitNativeSyscallHelpers(a *arm64Asm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeAllocator(a *arm64Asm, rt nativeRuntime) {
+func emitNativeAllocator(a nativeAsm, rt nativeRuntime) {
 	// alloc(x0=count, x1=size, x2=line) -> x0=zeroed pointer
 	a.bind(rt.alloc)
 	a.saveFrame(48, []nativeSavedReg{{19, 32}, {20, 24}, {21, 16}, {22, 8}}, 40)
@@ -302,7 +316,7 @@ func emitNativeAllocator(a *arm64Asm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeGuardHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativeGuardHelpers(a nativeAsm, rt nativeRuntime) {
 	// retain(x0=refs pointer, x1=line)
 	a.bind(rt.retain)
 	a.ldrImm(2, 0, 0)
@@ -366,7 +380,7 @@ func emitNativeGuardHelpers(a *arm64Asm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeStatsHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativeStatsHelpers(a nativeAsm, rt nativeRuntime) {
 	// writeStat(x0=label pointer, x1=label length, x2=value): stderr fragment.
 	a.bind(rt.writeStat)
 	a.saveFrame(96, []nativeSavedReg{{19, 64}, {20, 56}, {21, 48}}, 88)
@@ -408,7 +422,7 @@ func emitNativeStatsHelpers(a *arm64Asm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeFail(a *arm64Asm, rt nativeRuntime) {
+func emitNativeFail(a nativeAsm, rt nativeRuntime) {
 	// fail(x0=line, x1=message pointer, x2=message length): unwind, report, exit 1.
 	a.bind(rt.fail)
 	a.subImm(regSP, regSP, 80)

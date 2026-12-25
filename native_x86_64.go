@@ -26,17 +26,20 @@ const (
 
 // x86-64 condition codes shared by Jcc and SETcc.
 const (
-	ccOverflow  = 0x0
-	ccBelow     = 0x2
-	ccEqual     = 0x4
-	ccNotEqual  = 0x5
-	ccAbove     = 0x7
-	ccSign      = 0x8
-	ccNotSign   = 0x9
-	ccLess      = 0xc
-	ccGreaterEq = 0xd
-	ccLessEq    = 0xe
-	ccGreater   = 0xf
+	ccOverflow    = 0x0
+	ccNotOverflow = 0x1
+	ccBelow       = 0x2
+	ccAboveEq     = 0x3
+	ccEqual       = 0x4
+	ccNotEqual    = 0x5
+	ccBelowEq     = 0x6
+	ccAbove       = 0x7
+	ccSign        = 0x8
+	ccNotSign     = 0x9
+	ccLess        = 0xc
+	ccGreaterEq   = 0xd
+	ccLessEq      = 0xe
+	ccGreater     = 0xf
 )
 
 type amd64Fixup struct {
@@ -195,6 +198,25 @@ func (a *amd64Asm) leaReg(dst, base uint32, disp int32) {
 	a.modrmMem(dst, base, disp)
 }
 
+// leaRegIndex computes dst = base + index + disp without touching flags.
+func (a *amd64Asm) leaRegIndex(dst, base, index uint32, disp int32) {
+	a.rex(true, dst, index, base, false)
+	a.emit8(0x8D)
+	a.emit8(0x80 | byte((dst&7)<<3) | 4)
+	a.emit8(byte((index&7)<<3) | byte(base&7))
+	a.emit32(uint32(disp))
+}
+
+// leaRip loads the PC-relative address of an internal label.
+func (a *amd64Asm) leaRip(dst uint32, label int) {
+	a.rex(true, dst, 0, 0, false)
+	a.emit8(0x8D)
+	a.emit8(byte((dst&7)<<3) | 5)
+	at := len(a.code)
+	a.emit32(0)
+	a.fixups = append(a.fixups, amd64Fixup{at: at, target: label})
+}
+
 // leaString emits a RIP-relative LEA and records its disp32 for final string
 // layout patching (executable) or PC32 relocation (object).
 func (a *amd64Asm) leaString(dst uint32, s string) int {
@@ -262,6 +284,29 @@ func (a *amd64Asm) idivReg(src uint32) {
 
 func (a *amd64Asm) cqo() { a.emit8(0x48); a.emit8(0x99) }
 
+func (a *amd64Asm) imulOneReg(src uint32) {
+	a.rex(true, 0, 0, src, false)
+	a.emit8(0xF7)
+	a.modrmReg(5, src)
+}
+
+func (a *amd64Asm) notReg(src uint32) {
+	a.rex(true, 0, 0, src, false)
+	a.emit8(0xF7)
+	a.modrmReg(2, src)
+}
+
+// shiftImm emits SHL/SHR/SAR r64, imm8 (ext 4/5/7).
+func (a *amd64Asm) shiftImm(src uint32, ext byte, count uint8) {
+	a.rex(true, 0, 0, src, false)
+	a.emit8(0xC1)
+	a.modrmReg(uint32(ext), src)
+	a.emit8(count & 63)
+}
+
+func (a *amd64Asm) stc() { a.emit8(0xF9) }
+func (a *amd64Asm) clc() { a.emit8(0xF8) }
+
 func (a *amd64Asm) subRSP(n int32) {
 	if n > 0 {
 		a.subImm(RSP, n)
@@ -287,6 +332,12 @@ func (a *amd64Asm) call(label int) {
 	at := len(a.code)
 	a.emit32(0)
 	a.fixups = append(a.fixups, amd64Fixup{at: at, target: label})
+}
+
+func (a *amd64Asm) callReg(rn uint32) {
+	a.rex(false, 0, 0, rn, false)
+	a.emit8(0xFF)
+	a.modrmReg(2, rn)
 }
 
 func (a *amd64Asm) jcc(cond byte, label int) {

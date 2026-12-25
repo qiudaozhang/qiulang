@@ -1,6 +1,6 @@
 package main
 
-func emitNativeStringHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativeStringHelpers(a nativeAsm, rt nativeRuntime) {
 	// dropString(addr): decrement the optional owner; free it at zero.
 	// byte[] values share the same owner layout, so resize cleanup reuses it.
 	a.bind(rt.dropString)
@@ -689,7 +689,7 @@ func emitNativeStringHelpers(a *arm64Asm, rt nativeRuntime) {
 	}
 }
 
-func emitNativeArrayHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativeArrayHelpers(a nativeAsm, rt nativeRuntime) {
 	// makeSlice(len, line) -> data, len
 	a.bind(rt.makeSlice)
 	{
@@ -820,7 +820,7 @@ func emitNativeArrayHelpers(a *arm64Asm, rt nativeRuntime) {
 	}
 }
 
-func emitNativeHashHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativeHashHelpers(a nativeAsm, rt nativeRuntime) {
 	// hashInt(x) -> xorshift-multiply mix (matches the C runtime).
 	a.bind(rt.hashInt)
 	a.movReg(1, 0)
@@ -864,7 +864,7 @@ func emitNativeHashHelpers(a *arm64Asm, rt nativeRuntime) {
 	}
 }
 
-func emitNativeEnvHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativeEnvHelpers(a nativeAsm, rt nativeRuntime) {
 	// initRuntime(envp): parse QIU_TEST_LIMIT and QIU_MEMORY_TEST.
 	a.bind(rt.initRuntime)
 	{

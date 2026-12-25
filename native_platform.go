@@ -14,7 +14,7 @@ const (
 	nativeFaultClose
 )
 
-func emitNativePlatformHelpers(a *arm64Asm, rt nativeRuntime) {
+func emitNativePlatformHelpers(a nativeAsm, rt nativeRuntime) {
 	// read(x0=fd, x1=buffer, x2=len) -> bytes or -1
 	a.bind(rt.sysRead)
 	a.movImm(16, 3)
@@ -116,7 +116,7 @@ func emitNativePlatformHelpers(a *arm64Asm, rt nativeRuntime) {
 	}
 }
 
-func emitNativeNow(a *arm64Asm, rt nativeRuntime) {
+func emitNativeNow(a nativeAsm, rt nativeRuntime) {
 	const frame = 32
 	regs := []nativeSavedReg{{19, 16}}
 	a.saveFrame(frame, regs, 24)
@@ -148,7 +148,7 @@ func emitNativeNow(a *arm64Asm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeRead(a *arm64Asm, rt nativeRuntime) {
+func emitNativeRead(a nativeAsm, rt nativeRuntime) {
 	const frame = 48
 	regs := []nativeSavedReg{{19, 0}, {20, 8}, {21, 16}, {22, 24}}
 	a.saveFrame(frame, regs, 32)
@@ -203,7 +203,7 @@ func emitNativeRead(a *arm64Asm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeWrite(a *arm64Asm, rt nativeRuntime) {
+func emitNativeWrite(a nativeAsm, rt nativeRuntime) {
 	const frame = 48
 	regs := []nativeSavedReg{{19, 0}, {20, 8}, {21, 16}, {22, 24}}
 	a.saveFrame(frame, regs, 32)
@@ -254,7 +254,7 @@ func emitNativeWrite(a *arm64Asm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeWithFile(a *arm64Asm, rt nativeRuntime, transfer int) error {
+func emitNativeWithFile(a nativeAsm, rt nativeRuntime, transfer int) error {
 	const frame = 160
 	// frame layout: 0..23 scope (fd,status,calls), 24..55 guard record,
 	// 56..103 @files_transfer argument block, 112..152 saved registers/LR.
@@ -351,7 +351,7 @@ func emitNativeWithFile(a *arm64Asm, rt nativeRuntime, transfer int) error {
 	return nil
 }
 
-func emitNativeDeclarations(a *arm64Asm, rt nativeRuntime, decls []*decl, labels map[string]int) error {
+func emitNativeDeclarations(a nativeAsm, rt nativeRuntime, decls []*decl, labels map[string]int) error {
 	for _, d := range decls {
 		name := d.name.text
 		label := a.newLabel()

@@ -8,7 +8,7 @@ import (
 // nativeTypes owns layout, keep/drop helper generation and type metadata for
 // aggregate values in the native backend.
 type nativeTypes struct {
-	a        *arm64Asm
+	a        nativeAsm
 	rt       nativeRuntime
 	classes  map[string]*decl
 	managed  map[string]bool
@@ -22,7 +22,7 @@ type nativeTypes struct {
 	releaseLabel map[string]int
 }
 
-func newNativeTypes(a *arm64Asm, rt nativeRuntime, funcs []*functionIR) *nativeTypes {
+func newNativeTypes(a nativeAsm, rt nativeRuntime, funcs []*functionIR) *nativeTypes {
 	t := &nativeTypes{
 		a:            a,
 		rt:           rt,

@@ -54,10 +54,10 @@ func defaultOutputTarget() nativeTarget {
 	return targetDarwinArm64
 }
 
-// nativeUnsupportedError marks an input feature that the selected native
-// backend does not implement yet. It is separate from malformed input so the
-// Linux build transition can fall back to C while explicit emit commands
-// report the missing feature clearly.
+// nativeUnsupportedError marks an input feature that a selected native
+// backend does not implement. It is separate from malformed input so the
+// Linux build path can retain its C transition fallback for future target
+// gaps while explicit emit commands report the missing feature clearly.
 type nativeUnsupportedError struct {
 	msg string
 }

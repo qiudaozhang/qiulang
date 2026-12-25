@@ -8,15 +8,15 @@
 | --- | --- | --- | --- |
 | 标准库以 C 实现的函数声明 | 23 | 4 | 0 |
 | 编译器和构建驱动 | Go | Go | 秋浪 |
-| 代码生成和链接 | 生成 C，调用 cc | 所有秋浪函数均生成并验证 IR，按 `main` 可达性裁剪；macOS arm64 直接写出带 ad-hoc 签名的 Mach-O 可执行文件，不调用 C 编译器、汇编器或链接器；Linux x86-64 直接写出静态 ELF 目标文件/可执行文件并运行标量最小程序，范围外 Linux 程序暂留 C 过渡路径 | 直接生成目标平台可执行文件 |
-| 运行时 | C | 秋浪集合算法，macOS 原生运行时代替 C 存储和基础操作，直接使用 Darwin 系统调用；Linux x86-64 当前标量最小范围直接使用 Linux 系统调用 | 秋浪和少量平台专用机器指令 |
-| 操作系统接口 | C 系统库 | macOS 原生平台声明由编译器生成，直接使用 Darwin 系统调用；Linux x86-64 最小程序直接使用 Linux 系统调用 | 明确列出每个平台的系统依赖 |
+| 代码生成和链接 | 生成 C，调用 cc | 所有秋浪函数均生成并验证 IR，按 `main` 可达性裁剪；macOS arm64 直接写出带 ad-hoc 签名的 Mach-O 可执行文件，Linux x86-64 直接写出静态 ELF 目标文件/可执行文件并覆盖完整语言与平台声明，均不调用 C 编译器、汇编器或链接器 | 直接生成目标平台可执行文件 |
+| 运行时 | C | 秋浪集合算法，macOS arm64 和 Linux x86-64 原生运行时代替 C 存储和基础操作，分别直接使用 Darwin/Linux 系统调用 | 秋浪和少量平台专用机器指令 |
+| 操作系统接口 | C 系统库 | macOS 原生平台声明由编译器生成，直接使用 Darwin 系统调用；Linux x86-64 平台声明直接使用 Linux 系统调用 | 明确列出每个平台的系统依赖 |
 
 当前 4 个原生声明为文件作用域 `_withFile`、字节读取 `_read`、字节写入 `_write` 和时钟 `now`。第三阶段接入目标平台的系统接口后替换这些 C 绑定。
 
 这里的 4 仅统计 `std/*.qiu` 中直接交给原生实现的函数。它不含运行时、模板、宏、编译器生成的 C 和系统库调用。将算法挪到运行时不会推进迁移目标。
 
-当前构建 `ql` 需要 Go。`ql check` 做前端检查，`emit-ir` 输出 IR，`emit-c` 输出 C；macOS arm64 的 `emit-obj`/`emit-exe`/`run`/`build` 直接写出 Mach-O 目标文件或可执行文件，Linux x86-64 的 `emit-obj`/`emit-exe` 写出静态 ELF 目标文件或可执行文件，并在 Linux x86-64 宿主上直接运行当前原生覆盖的标量最小程序，都不需要 C 工具链。生成的程序无需安装 Go 或 C 编译器；macOS 运行时由 dyld 启动，生成代码不绑定 libSystem 符号而直接使用 Darwin 系统调用，但系统 dyld 仍会加载 OS 自带的 libSystem 体系，作为系统依赖单列；Linux x86-64 标量最小静态程序不依赖 libc 或加载器，直接使用 Linux 系统调用。
+当前构建 `ql` 需要 Go。`ql check` 做前端检查，`emit-ir` 输出 IR，`emit-c` 输出 C；macOS arm64 的 `emit-obj`/`emit-exe`/`run`/`build` 直接写出 Mach-O 目标文件或可执行文件，Linux x86-64 的 `emit-obj`/`emit-exe` 写出静态 ELF 目标文件或可执行文件并在宿主上直接运行，均覆盖完整语言与平台声明、不需要 C 工具链。生成的程序无需安装 Go 或 C 编译器；macOS 运行时由 dyld 启动，生成代码不绑定 libSystem 符号而直接使用 Darwin 系统调用，但系统 dyld 仍会加载 OS 自带的 libSystem 体系，作为系统依赖单列；Linux x86-64 完整原生静态程序不依赖 libc 或加载器，直接使用 Linux 系统调用。
 
 ## 1. 用秋浪编写标准库
 
@@ -73,11 +73,12 @@
 ## 4. 独立链接与跨平台
 
 - [x] 直接写入 Mach-O 可执行文件：在最终布局中解析本地字符串 `ADRP`/`ADD` 重定位，写出 `__PAGEZERO`、`__TEXT`（`__text`/`__cstring`）与 `__LINKEDIT`，用 `LC_MAIN` 指定入口、`LC_LOAD_DYLINKER` 指定系统 dyld、`LC_BUILD_VERSION`/确定性 `LC_UUID` 描述目标，并嵌入按页 SHA-256 校验的 ad-hoc `LC_CODE_SIGNATURE`。`emit-exe`、`build`、`run` 在 macOS arm64 直接生成并运行，不调用 C 编译器、汇编器、链接器或签名工具；伪造 `CC` 与空 `PATH` 回归确认构建无外部进程。产物无 `LC_LOAD_DYLIB`、无未定义符号；系统 dyld 仍加载 OS 自带 libSystem 栈，单列系统依赖。见[独立可执行文件测试](native_exec_test.go)。
-- [x] 增加 Linux x86-64 的 ELF 输出和系统调用层，验证无需 libc 的最小静态程序：自行编码 x86-64 指令并写出 `ET_EXEC`（单个 `RX` `PT_LOAD`、不可执行 `PT_GNU_STACK`、`.text`/`.rodata`/`.shstrtab`，无 `PT_INTERP`/`PT_DYNAMIC`/动态段/符号表，RIP 相对地址直接回填）和 `ET_REL` 目标文件（`R_X86_64_PC32` 重定位、已定义 `_start`、无未定义符号、`.note.GNU-stack`，可由 `ld -static` 链接）。运行时仅使用 Linux `write`/`exit_group` 系统调用；当前原生覆盖标量 `int`/`bool` 值、栈参数块、递归/互递归、泛型标量实例、条件/循环/短路、受检算术与行号诊断以及字符串字面量输出，范围外特性返回明确错误，Linux 宿主 `build`/`run` 在范围外保留 C 回退。已在 linux/amd64 容器和只含生成二进制的空 chroot 中运行，`emit-*` 支持 `--target linux/amd64` 且产物确定。见[独立可执行文件测试](native_exec_test.go)和 [ELF 与 Linux 测试](native_elf_test.go)。
-- [ ] **下一项** 将 Linux x86-64 原生覆盖从标量最小静态程序扩展到字符串运行时、数组/字节数组、类、集合、共享对象和 `now`/文件平台声明，保持无 libc 静态 ELF 验收，再扩展到其他目标。
-- [x] 检查产物的动态依赖和构建时调用的外部进程，按平台公布结果。macOS arm64：构建命令不启动外部进程（`run` 仅启动产物），产物无声明动态库和未定义符号，运行依赖系统 `/usr/lib/dyld` 及其加载的 libSystem 体系，暂不标记为无系统库目标。Linux x86-64 标量最小静态程序：`emit-obj`/`emit-exe`/`build`/`run` 在原生覆盖内不启动外部进程（伪造 `CC` 与空 `PATH` 回归通过），`ET_EXEC` 无 `PT_INTERP`/`PT_DYNAMIC`/动态段/未定义符号，不依赖 libc 或加载器，直接使用 `write`/`exit_group`，已在 linux/amd64 容器和空 chroot 中运行，`readelf -d` 无动态段，目标文件经 `ld -static` 链接后可运行；范围外 Linux 程序暂走 C 回退。其余平台随目标接入补充。
+- [x] 增加 Linux x86-64 的 ELF 输出和系统调用层，验证无需 libc 的最小静态程序：自行编码 x86-64 指令并写出 `ET_EXEC`（单个 `RX` `PT_LOAD`、不可执行 `PT_GNU_STACK`、`.text`/`.rodata`/`.shstrtab`，无 `PT_INTERP`/`PT_DYNAMIC`/动态段/符号表，RIP 相对地址直接回填）和 `ET_REL` 目标文件（`R_X86_64_PC32` 重定位、已定义 `_start`、无未定义符号、`.note.GNU-stack`，可由 `ld -static` 链接）。该步运行时仅使用 Linux `write`/`exit_group` 系统调用，覆盖标量 `int`/`bool` 值、栈参数块、递归/互递归、泛型标量实例、条件/循环/短路、受检算术与行号诊断以及字符串字面量输出；后续扩展见下一项。已在 linux/amd64 容器和只含生成二进制的空 chroot 中运行，`emit-*` 支持 `--target linux/amd64` 且产物确定。见[独立可执行文件测试](native_exec_test.go)和 [ELF 与 Linux 测试](native_elf_test.go)。
+- [x] 将 Linux x86-64 原生覆盖从标量最小静态程序扩展到完整语言与平台声明：复用共享原生降级，经内部 AArch64 形态指令翻译到 x86-64（内存寄存器文件与 Linux 系统调用桥），支持字符串运行时、`int[]`/`byte[]`、类和泛型实例、`List`/`Map` 写时复制、`shared` 共享对象、逐分配点失败注入与内存统计，以及 `now`/文件读写追加平台声明。未知可达原生声明返回明确错误，Linux 宿主 `build`/`run` 直接生成并运行静态 ELF。无 libc 静态 ELF 验收、确定性、目标文件重定位与 `ld -static` 链接、完整聚合/集合/共享/平台执行、与 C 基线的输出/诊断/退出码/计数差分均通过。见[ELF 与 Linux 测试](native_elf_test.go)。
+- [ ] **下一项** 将独立静态原生后端扩展到其他目标平台，按平台验收无 libc/系统依赖、产物确定性和与 C 基线的差分测试。
+- [x] 检查产物的动态依赖和构建时调用的外部进程，按平台公布结果。macOS arm64：构建命令不启动外部进程（`run` 仅启动产物），产物无声明动态库和未定义符号，运行依赖系统 `/usr/lib/dyld` 及其加载的 libSystem 体系，暂不标记为无系统库目标。Linux x86-64 完整原生覆盖：`emit-obj`/`emit-exe`/`build`/`run` 不启动外部进程（伪造 `CC` 与空 `PATH` 的聚合/集合/平台程序回归通过），`ET_EXEC` 无 `PT_INTERP`/`PT_DYNAMIC`/动态段/未定义符号，不依赖 libc 或加载器，直接使用 `mmap`/`munmap`、`open`/`read`/`write`/`close`、`gettimeofday`、`exit_group`，已在 linux/amd64 容器和空 chroot 中运行完整程序，`readelf -d` 无动态段，完整目标文件经 `ld -static` 链接后可运行。其余平台随目标接入补充。
 
-**验收** 使用发布的 `ql` 在无 C 开发工具的干净环境完成构建和运行。macOS 仍可能需要系统提供的 libSystem，必须单列。无 libc 的目标单独验收，只有通过动态依赖检查的平台才标记为无 libc。macOS arm64 已通过空 `PATH`/伪造 `CC` 构建与运行检查；Linux x86-64 标量最小静态程序已通过无动态依赖检查、空 `PATH`/伪造 `CC` 构建和空 chroot 运行检查，标记为无 libc；Linux 完整语言覆盖的扩展见下一项，其他平台待接入后验收。
+**验收** 使用发布的 `ql` 在无 C 开发工具的干净环境完成构建和运行。macOS 仍可能需要系统提供的 libSystem，必须单列。无 libc 的目标单独验收，只有通过动态依赖检查的平台才标记为无 libc。macOS arm64 已通过空 `PATH`/伪造 `CC` 构建与运行检查；Linux x86-64 完整原生覆盖已通过无动态依赖检查、空 `PATH`/伪造 `CC` 构建和空 chroot 运行检查，标记为无 libc；其他平台待接入后验收。
 
 ## 5. 编译器自举与移除 Go
 
@@ -111,4 +112,4 @@ go vet ./...
 python3 bench.py
 ```
 
-[迁移测试](migration_test.go) 覆盖原生依赖、字节边界、缓冲区所有权、整数运算、JSON 嵌套边界和无分配查询。[共享对象测试](ir_shared_test.go) 覆盖只读访问、引用计数、提前返回和失败清理。[原生调用测试](ir_native_test.go) 覆盖 `now()`、文件读写与分块传输、`mut Result<String>` 和 `mut byte[]` 参数、行号参数、临时值清理、验证器拒绝非法调用及新旧路径差分。[可达性测试](ir_reachability_test.go) 覆盖函数和泛型实例的传递闭包、原生回调完整依赖、模块裁剪、完整诊断保留、输出确定性、新旧路径差分及裁剪后故障清理。[模块测试](modules_test.go) 覆盖模块顺序、显式/隐式/集合/原生依赖边、声明与实例归属、路径来源分离、私有符号、原生输出选择和并发隔离。[原生测试](native_test.go) 覆盖 AArch64 指令编码产生的 Mach-O 结构、确定性目标文件、标量函数、递归与互递归、短路控制流、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组、字节数组、字符串、类、集合、共享对象、混合参数、诊断行号、逐分配点失败注入及与 C 基线一致的分配/保留/峰值计数；[平台层原生测试](native_platform_test.go) 覆盖时钟、文件适配、故障注入、全量示例和跨模块标准库差分；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、ad-hoc SHA-256 签名校验、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存、退出码，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建；[ELF 与 Linux 测试](native_elf_test.go) 覆盖 Linux x86-64 静态 ELF 头部/程序头/节、无动态段和无未定义符号、确定性输出、目标文件符号与重定位、`ld -static` 链接、`--target` CLI/跨目标缓存隔离、标量最小程序的递归/短路/泛型/诊断执行、范围外特性错误、Linux 宿主 `build`/`run` 无外部工具构建及 C 回退。原生 macOS 执行用例需要 macOS arm64；Linux 执行与链接用例需要 linux/amd64，其余平台运行结构测试并跳过执行。[标准库测试](stdlib_test.go) 覆盖主要 API、日期对照、文件句柄与分配失败。[文件专项测试](files_test.go) 覆盖短读写、中途失败、零进展、关闭错误、运行时中止、扩容失败和 UTF-8 跨界。[内存](memory_test.go) 和 [集合](collection_test.go) 测试继续作为回归基线。现有消毒器依赖 C 后端，在切换后端前应准备等效的原生检查。
+[迁移测试](migration_test.go) 覆盖原生依赖、字节边界、缓冲区所有权、整数运算、JSON 嵌套边界和无分配查询。[共享对象测试](ir_shared_test.go) 覆盖只读访问、引用计数、提前返回和失败清理。[原生调用测试](ir_native_test.go) 覆盖 `now()`、文件读写与分块传输、`mut Result<String>` 和 `mut byte[]` 参数、行号参数、临时值清理、验证器拒绝非法调用及新旧路径差分。[可达性测试](ir_reachability_test.go) 覆盖函数和泛型实例的传递闭包、原生回调完整依赖、模块裁剪、完整诊断保留、输出确定性、新旧路径差分及裁剪后故障清理。[模块测试](modules_test.go) 覆盖模块顺序、显式/隐式/集合/原生依赖边、声明与实例归属、路径来源分离、私有符号、原生输出选择和并发隔离。[原生测试](native_test.go) 覆盖 AArch64 指令编码产生的 Mach-O 结构、确定性目标文件、标量函数、递归与互递归、短路控制流、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组、字节数组、字符串、类、集合、共享对象、混合参数、诊断行号、逐分配点失败注入及与 C 基线一致的分配/保留/峰值计数；[平台层原生测试](native_platform_test.go) 覆盖时钟、文件适配、故障注入、全量示例和跨模块标准库差分；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、ad-hoc SHA-256 签名校验、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存、退出码，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建；[ELF 与 Linux 测试](native_elf_test.go) 覆盖 Linux x86-64 静态 ELF 头部/程序头/节、无动态段和无未定义符号、确定性输出、目标文件符号与重定位、`ld -static` 链接、`--target` CLI/跨目标缓存隔离、完整聚合/集合/共享/平台声明的静态 ELF 执行与诊断、逐分配点失败注入与 C 基线差分、未知原生声明错误，以及 Linux 宿主完整程序 `build`/`run` 无外部工具构建。聚合、平台和差分执行用例在 macOS arm64 或 linux/amd64 宿主上运行各自的原生目标；ELF 结构用例在任意平台运行，其他平台跳过执行。[标准库测试](stdlib_test.go) 覆盖主要 API、日期对照、文件句柄与分配失败。[文件专项测试](files_test.go) 覆盖短读写、中途失败、零进展、关闭错误、运行时中止、扩容失败和 UTF-8 跨界。[内存](memory_test.go) 和 [集合](collection_test.go) 测试继续作为回归基线。现有消毒器依赖 C 后端，在切换后端前应准备等效的原生检查。

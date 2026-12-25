@@ -215,7 +215,7 @@ func validateNativeSignature(d *decl) error {
 
 func alignNative16(n int) int { return (n + 15) &^ 15 }
 
-func adjustNativeSP(a *arm64Asm, bytes int, subtract bool) {
+func adjustNativeSP(a nativeAsm, bytes int, subtract bool) {
 	const chunk = 4080 // largest 16-byte multiple expressible as an ADD/SUB immediate.
 	for bytes > 0 {
 		part := bytes

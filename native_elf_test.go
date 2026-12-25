@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,24 @@ import (
 	"strings"
 	"testing"
 )
+
+// linuxAggregateProgram exercises managed strings, arrays, classes, generic
+// instances, collections, shared objects and a platform declaration (now)
+// in one native Linux x86-64 image.
+const linuxAggregateProgram = `import std.time;
+class Box<T>{T value;}
+T id<T>(T x){return x;}
+void main(){
+  List<String> xs=["秋"+"浪","ab"];
+  Map<String,int> m={"k":2};
+  shared Box<List<String>> b=Box(xs);
+  byte[] raw={65,66};
+  String s=String(raw);
+  raw[0]=67;
+  println(b.value[0]+String(m["k"]));
+  println(s);
+  println(id(true) && now().ok);
+}`
 
 func linuxTargetProgram(t *testing.T, src string) *CheckedProgram {
 	t.Helper()
@@ -306,12 +325,13 @@ func inspectLinuxObject(t *testing.T, data []byte) {
 
 func TestLinuxStaticExecutableELF(t *testing.T) {
 	for _, tc := range []struct {
-		name, src, want string
+		name, src, literal string
 	}{
-		{"scalar", "void main(){println(6);}", "6\n"},
-		{"hello", "void main(){println(\"你好，秋浪！\");}", "你好，秋浪！\n"},
+		{"scalar", "void main(){println(6);}", ""},
+		{"hello", "void main(){println(\"你好，秋浪！\");}", "你好，秋浪！"},
 		{"control", `int fib(int n){if(n<2){return n;}return fib(n-1)+fib(n-2);}
 void main(){int i=0;while(i<8){println(fib(i));i=i+1;}}`, ""},
+		{"aggregate", linuxAggregateProgram, "秋"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exe := linuxExecutableBytes(t, tc.src)
@@ -323,11 +343,8 @@ void main(){int i=0;while(i<8){println(fib(i));i=i+1;}}`, ""},
 			if audit.textSize == 0 || audit.rodataSize == 0 {
 				t.Fatalf("empty sections: %+v", audit)
 			}
-			if strings.Contains(tc.src, "\"") {
-				literal := strings.TrimSuffix(tc.want, "\n")
-				if !bytes.Contains(exe, []byte(literal)) {
-					t.Fatalf(".rodata does not contain expected literal %q", literal)
-				}
+			if tc.literal != "" && !bytes.Contains(exe, []byte(tc.literal)) {
+				t.Fatalf(".rodata does not contain expected literal %q", tc.literal)
 			}
 		})
 	}
@@ -365,6 +382,9 @@ void main(){println(sum(1,2,3,4,5,6,7,8,9,10));}`, "55\n", "", 0},
 		{"rem zero", `void main(){int a=1;int b=0;println(a%b);}`, "", "line 1: division by zero\n", 1},
 		{"neg overflow", "void main(){int a=-9223372036854775808;\nprintln(-a);}", "", "line 2: integer overflow\n", 1},
 		{"sub overflow", `void main(){println(-9223372036854775808-1);}`, "", "line 1: integer overflow\n", 1},
+		{"aggregate", linuxAggregateProgram, "秋浪2\nAB\ntrue\n", "", 0},
+		{"invalid utf8", `void main(){byte[] b=new byte[3];b[0]=255;b[1]=254;b[2]=253;println(String(b));}`, "", "line 1: invalid UTF-8\n", 1},
+		{"missing map key", `void main(){Map<String,int> m={"a":1};println(m["b"+"c"]);}`, "", "line 1: missing map key\n", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := writeLinuxExecutable(t, linuxExecutableBytes(t, tc.src))
@@ -376,36 +396,35 @@ void main(){println(sum(1,2,3,4,5,6,7,8,9,10));}`, "55\n", "", 0},
 	}
 }
 
-func TestLinuxUnsupportedFeatureError(t *testing.T) {
-	for _, tc := range []struct{ name, src string }{
-		{"array", `void main(){int[] a=new int[2];println(a.length);}`},
-		{"string concat", `void main(){String s="a"+"b";println(s);}`},
-		{"string compare", `void main(){println("a"=="a");}`},
-		{"collection", `void main(){List<int> xs=[1];println(xs.length);}`},
-		{"native", `import std.time; void main(){println(now().ok);}`},
-		{"class", `class Point{int x;} void main(){Point p=Point(1);println(p.x);}`},
+func TestLinuxUnsupportedNativeDeclarationError(t *testing.T) {
+	// All language features and the standard platform declarations now have
+	// Linux x86-64 lowering. Unknown platform bindings still fail explicitly.
+	program, err := CheckProgram("bad.qiu", `import std.time; void main(){println(now().ok);}`, DefaultBuildContext(), DefaultGlobalResources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	program.funcs["now"].name.text = "mystery"
+	for _, emit := range []func() ([]byte, error){
+		func() ([]byte, error) { return program.ExecutableForTarget("linux/amd64") },
+		func() ([]byte, error) { return program.ObjectForTarget("linux/amd64") },
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			program := linuxTargetProgram(t, tc.src)
-			if _, err := program.ExecutableForTarget("linux/amd64"); err == nil || !strings.Contains(err.Error(), "linux/amd64 原生后端暂不支持") {
-				t.Fatalf("expected clear Linux limitation error, got %v", err)
-			}
-			if _, err := program.ObjectForTarget("linux/amd64"); err == nil || !strings.Contains(err.Error(), "linux/amd64 原生后端暂不支持") {
-				t.Fatalf("expected clear Linux object limitation error, got %v", err)
-			}
-		})
+		if _, err := emit(); err == nil || !strings.Contains(err.Error(), "native 后端暂不支持原生函数 mystery") {
+			t.Fatalf("expected clear unsupported native declaration error, got %v", err)
+		}
 	}
 }
 
 func TestLinuxELFObject(t *testing.T) {
 	src := `int gcd(int a,int b){while(b!=0){int next=a%b;a=b;b=next;}return a;}
 void main(){println(gcd(84,30));}`
-	obj := linuxObjectBytes(t, src)
-	again := linuxObjectBytes(t, src)
-	if !bytes.Equal(obj, again) {
-		t.Fatal("Linux ELF object is not deterministic")
+	for _, source := range []string{src, linuxAggregateProgram} {
+		obj := linuxObjectBytes(t, source)
+		again := linuxObjectBytes(t, source)
+		if !bytes.Equal(obj, again) {
+			t.Fatal("Linux ELF object is not deterministic")
+		}
+		inspectLinuxObject(t, obj)
 	}
-	inspectLinuxObject(t, obj)
 	// The object has exactly one relocatable string reference per unique error
 	// message plus any literal used by print; non-trivial input must have some.
 	if _, err := linuxTargetProgram(t, `void main(){println("ok");}`).ObjectForTarget("linux/amd64"); err != nil {
@@ -422,7 +441,7 @@ func TestLinuxELFLinkWithSystemLD(t *testing.T) {
 	if err != nil {
 		t.Skip("system ld unavailable")
 	}
-	obj := linuxObjectBytes(t, `void main(){println(6);}`)
+	obj := linuxObjectBytes(t, linuxAggregateProgram)
 	dir := t.TempDir()
 	objPath := filepath.Join(dir, "program.o")
 	bin := filepath.Join(dir, "program")
@@ -433,7 +452,7 @@ func TestLinuxELFLinkWithSystemLD(t *testing.T) {
 		t.Fatalf("ld failed: %v\n%s", err, out)
 	}
 	got, errOut, code := nativeRun(t, bin)
-	if got != "6\n" || errOut != "" || code != 0 {
+	if got != "秋浪2\nAB\ntrue\n" || errOut != "" || code != 0 {
 		t.Fatalf("linked program got %q %q %d", got, errOut, code)
 	}
 }
@@ -441,7 +460,7 @@ func TestLinuxELFLinkWithSystemLD(t *testing.T) {
 func TestLinuxELFCLI(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "input.qiu")
-	src := `void main(){println("direct-elf");}`
+	src := linuxAggregateProgram
 	if err := os.WriteFile(path, []byte(src), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +566,24 @@ func TestLinuxNativeBuildAndRun(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "input.qiu")
-	src := `void main(){println("built-elf");}`
+	dataPath := filepath.Join(dir, "data.txt")
+	src := fmt.Sprintf(`import std.time;
+import std.files;
+class Box<T>{T value;}
+void main(){
+  List<String> xs=["秋"+"浪","ab"];
+  Map<String,int> m={"k":2};
+  shared Box<List<String>> b=Box(xs);
+  byte[] raw={65,66};
+  String rawCopy=String(raw);
+  raw[0]=67;
+  println(b.value[0]+String(m["k"]));
+  println(rawCopy);
+  println(writeFile(%q,"秋"+"浪").ok);
+  Result<String> r=readFile(%q);
+  println(r.ok && r.value=="秋浪");
+  println(now().ok);
+}`, dataPath, dataPath)
 	if err := os.WriteFile(path, []byte(src), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -571,16 +607,53 @@ func TestLinuxNativeBuildAndRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	inspectLinuxStaticExecutable(t, data)
+	const wantOutput = "秋浪2\nAB\ntrue\ntrue\ntrue\n"
 	got, errOut, code := nativeRun(t, exe)
-	if got != "built-elf\n" || errOut != "" || code != 0 {
+	if got != wantOutput || errOut != "" || code != 0 {
 		t.Fatalf("built program got %q %q %d", got, errOut, code)
 	}
 	out, errOut, err := captureCLIOutput(t, func() error { return cli([]string{"run", path}) })
-	if err != nil || out != "built-elf\n" || errOut != "" {
+	if err != nil || out != wantOutput || errOut != "" {
 		t.Fatalf("run got out=%q err=%q err=%v", out, errOut, err)
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("Linux native build/run invoked CC")
+	}
+}
+
+func TestLinuxStaticELFMetricsAndFaults(t *testing.T) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("Linux x86-64 execution requires a linux/amd64 host")
+	}
+	src := `class Box<T>{T value;}
+void main(){
+  List<String> a=["hi"+1,"hi"+2];
+  Map<String,List<String>> m={"k":a};
+  shared Box<List<String>> b=Box(a);
+  println(b.value[0]);
+}`
+	exeBytes := linuxExecutableBytes(t, src)
+	inspectLinuxStaticExecutable(t, exeBytes)
+	bin := writeLinuxExecutable(t, exeBytes)
+	cbin := collectionBinary(t, src)
+	out, errOut, code, st := platformRun(t, bin, "", -1)
+	cout, cerr, ccode, cst := platformRun(t, cbin, "", -1)
+	if out != "hi1\n" || errOut != "" || code != 0 || st.live != 0 || st.alloc <= 0 || st.peak <= 0 {
+		t.Fatalf("native run out=%q err=%q code=%d stats=%+v", out, errOut, code, st)
+	}
+	if out != cout || errOut != cerr || code != ccode || st != cst {
+		t.Fatalf("native/C mismatch: native=%q/%q/%d/%+v C=%q/%q/%d/%+v", out, errOut, code, st, cout, cerr, ccode, cst)
+	}
+	for limit := 0; limit < st.alloc; limit++ {
+		out, errOut, code, failSt := platformRun(t, bin, "", limit)
+		cout, cerr, ccode, failC := platformRun(t, cbin, "", limit)
+		if out != cout || errOut != cerr || code != ccode || failSt != failC {
+			t.Fatalf("limit %d mismatch: native=%q/%q/%d/%+v C=%q/%q/%d/%+v",
+				limit, out, errOut, code, failSt, cout, cerr, ccode, failC)
+		}
+		if out != "" || code != 1 || !strings.HasSuffix(errOut, ": out of memory\n") || failSt.live != 0 || failSt.alloc != limit {
+			t.Fatalf("limit %d out=%q err=%q code=%d stats=%+v", limit, out, errOut, code, failSt)
+		}
 	}
 }
 
@@ -597,29 +670,5 @@ func TestLinuxTargetHostHelpers(t *testing.T) {
 	// Default target must be one of the explicit targets on every host.
 	if _, err := parseNativeTarget(defaultOutputTarget().String()); err != nil {
 		t.Fatalf("bad default target: %v", err)
-	}
-}
-
-func TestLinuxBuildFallsBackToC(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("Linux fallback routing requires linux/amd64")
-	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "array.qiu")
-	if err := os.WriteFile(path, []byte(`void main(){int[] a=new int[1];a[0]=7;println(a[0]);}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	marker := filepath.Join(dir, "cc-called")
-	fakeCC := filepath.Join(dir, "fake-cc")
-	script := "#!/bin/sh\necho invoked > " + marker + "\nexit 99\n"
-	if err := os.WriteFile(fakeCC, []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CC", fakeCC)
-	if err := cli([]string{"build", path, "-o", filepath.Join(dir, "program")}); err == nil || !strings.Contains(err.Error(), "C 编译失败") {
-		t.Fatalf("expected unsupported Linux build to fall back to C, got %v", err)
-	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("C fallback did not invoke CC: %v", err)
 	}
 }
