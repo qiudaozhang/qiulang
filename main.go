@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|run|build 文件.qiu [ -o 输出路径 ] [ --release ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+const usage = "用法: ql check|emit-ir|emit-c|run|build 文件.qiu [ -o 输出路径 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
 	if err := cli(os.Args[1:]); err != nil {
@@ -35,11 +35,8 @@ func cacheCLI(args []string) error {
 	}
 	ctx, r := DefaultBuildContext(), DefaultGlobalResources()
 	if args[0] == "store" {
-		p, err := CheckProgram(path, string(src), ctx, r)
-		if err != nil {
-			return err
-		}
-		return cache.Store(p, ctx, r)
+		_, _, err := cache.build(path, string(src), ctx, r, "")
+		return err
 	}
 	_, hit, err := cache.Load(path, string(src), ctx, r)
 	if err != nil {
@@ -63,10 +60,22 @@ func cli(args []string) error {
 		return errors.New(usage)
 	}
 	mode, path := args[0], args[1]
+	switch mode {
+	case "check", "emit-ir", "emit-c", "build", "run":
+	default:
+		return errors.New(usage)
+	}
 	out := strings.TrimSuffix(filepath.Base(path), ".qiu")
 	opt := "-O0"
+	var cacheDir string
+	var stats bool
 	for i := 2; i < len(args); i++ {
 		switch {
+		case args[i] == "--cache-dir" && i+1 < len(args) && args[i+1] != "" && cacheDir == "":
+			i++
+			cacheDir = args[i]
+		case args[i] == "--cache-stats":
+			stats = true
 		case args[i] == "--release" && (mode == "build" || mode == "run"):
 			opt = "-O2"
 		case args[i] == "-o" && mode == "build" && i+1 < len(args):
@@ -76,6 +85,9 @@ func cli(args []string) error {
 			return errors.New(usage)
 		}
 	}
+	if stats && cacheDir == "" {
+		return errors.New(usage)
+	}
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -84,7 +96,26 @@ func cli(args []string) error {
 	if mode == "emit-ir" {
 		output = outputIR
 	}
-	c, err := translate(path, string(src), output)
+	var c string
+	if cacheDir == "" {
+		c, err = translate(path, string(src), output)
+	} else {
+		program, counts, checkErr := (ModuleCache{Dir: cacheDir}).Check(path, string(src), DefaultBuildContext(), DefaultGlobalResources())
+		if program == nil {
+			return checkErr
+		}
+		if checkErr != nil {
+			fmt.Fprintln(os.Stderr, checkErr)
+		}
+		if stats {
+			fmt.Fprintf(os.Stderr, "cache exact=%t reused=%d checked=%d\n", counts.Exact, len(counts.Reused), len(counts.Checked))
+		}
+		if output == outputIR {
+			c, err = program.IR()
+		} else {
+			c, err = program.C()
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -106,8 +137,6 @@ func cli(args []string) error {
 		}
 		dir = filepath.Dir(out)
 	case "run":
-	default:
-		return errors.New(usage)
 	}
 	tmp, err := os.MkdirTemp(dir, ".qiu-*")
 	if err != nil {

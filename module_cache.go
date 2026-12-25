@@ -100,11 +100,16 @@ func publishCacheFile(dir, name string, data []byte) error {
 type cacheSpan struct {
 	module     string
 	start, end int
+	body       *functionIR
 }
 
 // Store publishes the manifest last. Unchanged objects can be shared by
 // distinct checks even if their global declaration indexes differ.
 func (c ModuleCache) Store(p *CheckedProgram, ctx BuildContext, resources GlobalResources) error {
+	return c.store(p, ctx, resources, nil)
+}
+
+func (c ModuleCache) store(p *CheckedProgram, ctx BuildContext, resources GlobalResources, inc *incrementalCheck) error {
 	if p == nil || p.modules == nil {
 		return fmt.Errorf("缺少待缓存的检查结果")
 	}
@@ -116,8 +121,8 @@ func (c ModuleCache) Store(p *CheckedProgram, ctx BuildContext, resources Global
 		return fmt.Errorf("缓存输入与检查结果不匹配")
 	}
 	var spans []cacheSpan
-	payload, err := encodeCheckedParts(p, func(id string, start, end int) {
-		spans = append(spans, cacheSpan{id, start, end})
+	payload, err := encodeCheckedParts(p, func(id string, start, end int, body *functionIR) {
+		spans = append(spans, cacheSpan{id, start, end, body})
 	})
 	if err != nil {
 		return err
@@ -146,6 +151,12 @@ func (c ModuleCache) Store(p *CheckedProgram, ctx BuildContext, resources Global
 		recipe.rawBytes(payload[last:s.start])
 		recipe.count(i)
 		recipe.count(s.end - s.start)
+		if inc != nil && s.body != nil {
+			ref := inc.entries[s.body.decl]
+			ref.module = i
+			ref.offset = len(objects[i])
+			ref.size = s.end - s.start
+		}
 		objects[i] = append(objects[i], payload[s.start:s.end]...)
 		last = s.end
 	}
@@ -153,12 +164,12 @@ func (c ModuleCache) Store(p *CheckedProgram, ctx BuildContext, resources Global
 
 	manifest := canonicalEncoder{buf: cachePrefix("manifest", p.checkKey[:])}
 	manifest.digest(sha256.Sum256(payload))
-	names := make([]string, len(ids))
+	digests := make([]keyDigest, len(ids))
 	size := 0
 	for i, obj := range objects {
 		sum := keyDigest(sha256.Sum256(obj))
 		manifest.digest(sum)
-		names[i] = sum.String() + ".module"
+		digests[i] = sum
 		size += len(obj)
 	}
 	manifest.buf = append(manifest.buf, recipe.buf...)
@@ -171,8 +182,16 @@ func (c ModuleCache) Store(p *CheckedProgram, ctx BuildContext, resources Global
 		return err
 	}
 	for i, obj := range objects {
-		if err := publishCacheFile(dir, names[i], obj); err != nil {
+		if err := publishCacheFile(dir, digests[i].String()+".module", obj); err != nil {
 			return err
+		}
+	}
+	if inc != nil {
+		for _, f := range p.irList {
+			ref := inc.entries[f.decl]
+			if err := ref.publish(dir, digests[ref.module]); err != nil {
+				return err
+			}
 		}
 	}
 	return publishCacheFile(dir, p.checkKey.String()+".manifest", manifest.buf)
@@ -284,7 +303,7 @@ func (c ModuleCache) Load(path, src string, ctx BuildContext, resources GlobalRe
 	return p, true, nil
 }
 
-var cacheFileName = regexp.MustCompile(`^([a-f0-9]{64}\.(manifest|module)|\.pending-[0-9]+)$`)
+var cacheFileName = regexp.MustCompile(`^([a-f0-9]{64}\.(manifest|module|function)|\.pending-[0-9]+)$`)
 
 // Clean is offline and scoped to this version's own regular files.
 func (c ModuleCache) Clean() error {

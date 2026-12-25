@@ -239,7 +239,7 @@ func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
 
 // report identifies module-owned records in the canonical payload. Global
 // declaration IDs and ordering indexes stay in the per-check manifest.
-func encodeCheckedParts(p *CheckedProgram, report func(module string, start, end int)) ([]byte, error) {
+func encodeCheckedParts(p *CheckedProgram, report func(module string, start, end int, body *functionIR)) ([]byte, error) {
 	decls, err := collectCheckedDecls(p)
 	if err != nil {
 		return nil, err
@@ -281,7 +281,7 @@ func encodeCheckedParts(p *CheckedProgram, report func(module string, start, end
 			e.str(d.env[k])
 		}
 		if report != nil {
-			report(m.ID, start, len(e.buf))
+			report(m.ID, start, len(e.buf), nil)
 		}
 	}
 
@@ -307,9 +307,9 @@ func encodeCheckedParts(p *CheckedProgram, report func(module string, start, end
 			return
 		}
 		if container(name) {
-			report("runtime.collections", start, len(e.buf))
+			report("runtime.collections", start, len(e.buf), nil)
 		} else if m := p.modules.ModuleOf(p.classes[name]); m != nil {
-			report(m.ID, start, len(e.buf))
+			report(m.ID, start, len(e.buf), nil)
 		}
 	}
 	managedNames := make([]string, 0, len(p.managed))
@@ -381,7 +381,7 @@ func encodeCheckedParts(p *CheckedProgram, report func(module string, start, end
 			e.u64(uint64(x.pos.Column))
 		}
 		if report != nil {
-			report(p.modules.ModuleOf(f.decl).ID, start, len(e.buf))
+			report(p.modules.ModuleOf(f.decl).ID, start, len(e.buf), f)
 		}
 	}
 	return e.buf, nil
@@ -495,6 +495,58 @@ func decodeSortedDeclMap(r *checkedReader, decls []*decl) (map[string]*decl, err
 		out[name] = decls[id]
 	}
 	return out, nil
+}
+
+func decodeInstructions(r *checkedReader) ([]instruction, error) {
+	n, err := r.count()
+	if err != nil {
+		return nil, fmt.Errorf("IR 函数表损坏: %w", err)
+	}
+	code := make([]instruction, n)
+	for j := range code {
+		var x instruction
+		if x.op, err = r.str(); err != nil {
+			return nil, fmt.Errorf("IR 指令损坏: %w", err)
+		}
+		if x.dst, err = r.str(); err != nil {
+			return nil, fmt.Errorf("IR 指令损坏: %w", err)
+		}
+		if x.typ, err = r.str(); err != nil {
+			return nil, fmt.Errorf("IR 指令损坏: %w", err)
+		}
+		if x.callee, err = r.str(); err != nil {
+			return nil, fmt.Errorf("IR 指令损坏: %w", err)
+		}
+		if x.field, err = r.str(); err != nil {
+			return nil, fmt.Errorf("IR 指令损坏: %w", err)
+		}
+		argCount, err := r.count()
+		if err != nil {
+			return nil, fmt.Errorf("IR 指令损坏: %w", err)
+		}
+		if argCount > 0 {
+			x.args = make([]string, argCount)
+			for k := range x.args {
+				if x.args[k], err = r.str(); err != nil {
+					return nil, fmt.Errorf("IR 指令损坏: %w", err)
+				}
+			}
+		}
+		if x.pos.Filename, err = r.str(); err != nil {
+			return nil, fmt.Errorf("IR 位置损坏: %w", err)
+		}
+		if x.pos.Offset, err = r.intValue(); err != nil {
+			return nil, fmt.Errorf("IR 位置损坏: %w", err)
+		}
+		if x.pos.Line, err = r.intValue(); err != nil {
+			return nil, fmt.Errorf("IR 位置损坏: %w", err)
+		}
+		if x.pos.Column, err = r.intValue(); err != nil {
+			return nil, fmt.Errorf("IR 位置损坏: %w", err)
+		}
+		code[j] = x
+	}
+	return code, nil
 }
 
 func decodeCheckedPayload(payload []byte, env *checkedEnvironment) (*CheckedProgram, error) {
@@ -711,53 +763,9 @@ func decodeCheckedPayload(payload []byte, env *checkedEnvironment) (*CheckedProg
 		if id < 0 || id >= len(decls) {
 			return nil, fmt.Errorf("IR 函数引用未知声明 ID %d", id)
 		}
-		n, err := r.count()
+		code, err := decodeInstructions(r)
 		if err != nil {
-			return nil, fmt.Errorf("IR 函数表损坏: %w", err)
-		}
-		code := make([]instruction, n)
-		for j := range code {
-			var x instruction
-			if x.op, err = r.str(); err != nil {
-				return nil, fmt.Errorf("IR 指令损坏: %w", err)
-			}
-			if x.dst, err = r.str(); err != nil {
-				return nil, fmt.Errorf("IR 指令损坏: %w", err)
-			}
-			if x.typ, err = r.str(); err != nil {
-				return nil, fmt.Errorf("IR 指令损坏: %w", err)
-			}
-			if x.callee, err = r.str(); err != nil {
-				return nil, fmt.Errorf("IR 指令损坏: %w", err)
-			}
-			if x.field, err = r.str(); err != nil {
-				return nil, fmt.Errorf("IR 指令损坏: %w", err)
-			}
-			argCount, err := r.count()
-			if err != nil {
-				return nil, fmt.Errorf("IR 指令损坏: %w", err)
-			}
-			if argCount > 0 {
-				x.args = make([]string, argCount)
-				for k := range x.args {
-					if x.args[k], err = r.str(); err != nil {
-						return nil, fmt.Errorf("IR 指令损坏: %w", err)
-					}
-				}
-			}
-			if x.pos.Filename, err = r.str(); err != nil {
-				return nil, fmt.Errorf("IR 位置损坏: %w", err)
-			}
-			if x.pos.Offset, err = r.intValue(); err != nil {
-				return nil, fmt.Errorf("IR 位置损坏: %w", err)
-			}
-			if x.pos.Line, err = r.intValue(); err != nil {
-				return nil, fmt.Errorf("IR 位置损坏: %w", err)
-			}
-			if x.pos.Column, err = r.intValue(); err != nil {
-				return nil, fmt.Errorf("IR 位置损坏: %w", err)
-			}
-			code[j] = x
+			return nil, err
 		}
 		irs[i] = checkedIRRecord{declID: id, code: code}
 	}

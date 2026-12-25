@@ -80,6 +80,7 @@ type decl struct {
 	category  declCategory
 }
 type parser struct {
+	recording                  *functionEntry
 	ir                         *functionIR
 	modules                    *moduleSet
 	declared                   []*decl
@@ -334,6 +335,10 @@ func translateWithContext(path, src string, mode outputMode, context BuildContex
 // generic instantiation and (unless legacy) verification of every IR function.
 // It does not generate IR/C text.
 func runFrontend(path, src string, context BuildContext, resources GlobalResources, afterImports func(*moduleSet) error, legacy bool) (p *parser, snapshot *Snapshot, modules *moduleSet, err error) {
+	return runFrontendIncremental(path, src, context, resources, afterImports, legacy, nil)
+}
+
+func runFrontendIncremental(path, src string, context BuildContext, resources GlobalResources, afterImports func(*moduleSet) error, legacy bool, inc *incrementalCheck) (p *parser, snapshot *Snapshot, modules *moduleSet, err error) {
 	defer func() {
 		if x := recover(); x != nil {
 			if e, ok := x.(diagnostic); ok {
@@ -390,9 +395,13 @@ func runFrontend(path, src string, context BuildContext, resources GlobalResourc
 		p.id = 0
 		if !legacy {
 			f := &functionIR{decl: d, classes: p.classes, managed: p.managed}
-			p.ir = f
-			p.function(d)
-			p.ir = nil
+			reused := inc != nil && inc.restore(p, f, snapshot)
+			if !reused {
+				p.ir = f
+				p.function(d)
+				p.ir = nil
+				p.recording = nil
+			}
 			if e := f.verify(p.funcs); e != nil {
 				return nil, snapshot, modules, e
 			}

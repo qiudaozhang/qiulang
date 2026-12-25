@@ -189,6 +189,10 @@ func emitTypeDefinition(h *strings.Builder, name string, d *decl, managed map[st
 }
 
 func (p *parser) valid(t token) {
+	// Log requests even when a preceding function already defined this type.
+	if p.recording != nil && p.depth == 0 && !primitive(t.text) && !arrayType(t.text) {
+		p.recording.actions = append(p.recording.actions, bodyAction{at: t})
+	}
 	name := t.text
 	if primitive(name) || arrayType(name) || p.defined[name] {
 		return
@@ -279,6 +283,16 @@ func infer(t token, pattern, actual string, env map[string]string) {
 func (p *parser) specialize(t token, d *decl, env map[string]string) *decl {
 	if len(d.params) == 0 {
 		return d
+	}
+	// specialize replays its own nested type requests.
+	if entry := p.recording; entry != nil {
+		action := bodyAction{at: t, template: d.name.text}
+		for _, param := range d.params {
+			action.args = append(action.args, env[param])
+		}
+		entry.actions = append(entry.actions, action)
+		p.recording = nil
+		defer func() { p.recording = entry }()
 	}
 	var args []string
 	for _, k := range d.params {
