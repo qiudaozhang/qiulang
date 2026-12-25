@@ -11,14 +11,21 @@ import (
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql run 文件.qiu [ 编译选项 ] [ -- 程序参数... ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql test 文件.qiu [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql run 文件.qiu [ 编译选项 ] [ -- 程序参数... ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+
+// exitCodeError carries a nonzero program status without a diagnostic line,
+// like an executed program returning a failing exit status.
+type exitCodeError int
+
+func (e exitCodeError) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+func (e exitCodeError) ExitCode() int { return int(e) }
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
 }
 func runCLI(args []string) int {
 	if err := cli(args); err != nil {
-		var e *exec.ExitError
+		var e interface{ ExitCode() int }
 		if errors.As(err, &e) && e.ExitCode() > 0 {
 			return e.ExitCode()
 		}
@@ -157,7 +164,7 @@ func cli(args []string) error {
 	}
 	mode, path := args[0], args[1]
 	switch mode {
-	case "check", "emit-ir", "emit-c", "emit-obj", "emit-exe", "build", "run":
+	case "check", "emit-ir", "emit-c", "emit-obj", "emit-exe", "build", "run", "test":
 	default:
 		return errors.New(usage)
 	}
@@ -185,7 +192,7 @@ func cli(args []string) error {
 		case args[i] == "--target" && (mode == "emit-obj" || mode == "emit-exe") && i+1 < len(args) && targetName == "":
 			i++
 			targetName = args[i]
-		case args[i] == "--release" && (mode == "build" || mode == "run" || mode == "emit-exe"):
+		case args[i] == "--release" && (mode == "build" || mode == "run" || mode == "emit-exe" || mode == "test"):
 			opt = "-O2"
 		case args[i] == "-o" && (mode == "build" || mode == "emit-obj" || mode == "emit-exe") && i+1 < len(args):
 			i++
@@ -211,6 +218,9 @@ func cli(args []string) error {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if mode == "test" {
+		return runQiuTests(path, string(src), testRunnerOptions{cacheDir: cacheDir, stats: stats, release: opt == "-O2"}, os.Stdout)
 	}
 	if mode == "emit-obj" || mode == "emit-exe" {
 		ctx := DefaultBuildContext()

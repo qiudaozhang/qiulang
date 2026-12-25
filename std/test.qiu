@@ -1,0 +1,30 @@
+// Test assertions report failures through std.diagnostics. Execution continues
+// so later expectations in the same test can report too; normal cleanup runs
+// and the process exits with status 1 when any expectation failed.
+// ql test runs each test function in a separate process.
+
+void fail(String message) {
+    reportError("", 0, 0, message);
+}
+
+void expect(bool condition, String message) {
+    if (!condition) { fail(message); }
+}
+
+void expectInt(int actual, int expected, String message) {
+    if (actual != expected) {
+        fail(message + " (expected " + expected + ", got " + actual + ")");
+    }
+}
+
+void expectBool(bool actual, bool expected, String message) {
+    if (actual != expected) {
+        fail(message + " (expected " + expected + ", got " + actual + ")");
+    }
+}
+
+void expectString(String actual, String expected, String message) {
+    if (actual != expected) {
+        fail(message + " (expected \"" + expected + "\", got \"" + actual + "\")");
+    }
+}

@@ -13,6 +13,7 @@ go build -o ql .
 ./ql run examples/hello.qiu
 ./ql run examples/collections.qiu
 ./ql run examples/stdlib.qiu
+./ql test examples/tests/strings_test.qiu
 ./ql check examples/sum.qiu
 ./ql emit-ir examples/scalar.qiu
 ./ql emit-ir examples/arrays.qiu
@@ -84,6 +85,37 @@ void main() {
 ```
 
 `reportError` 自动添加换行。路径为空时只输出消息，行号非正时省略行和列，列号非正时省略列。只导入模块、未调用该函数的程序仍可正常返回 0。文件错误的用法见[二进制复制示例](examples/binary.qiu)。
+
+## 测试运行器
+
+`ql test 文件.qiu` 编译并运行入口文件及已导入本地模块中的测试。测试文件需要 `import std.test;`，不能定义 `main()`；每个测试必须是无参数、非泛型的 `void` 函数，名称以 `test` 开头且后面的第一个字符不是小写字母（例如 `testAdd`、`test_split`、`test解析`；`testing` 和 `tester` 不当作测试）。其他函数和类会被忽略。测试按声明和模块加载顺序执行，没有测试函数时报告错误并以状态码 1 退出。
+
+[测试示例](examples/tests/strings_test.qiu) 演示 `std.strings` 的断言：
+
+```sh
+./ql test examples/tests/strings_test.qiu
+```
+
+```text
+PASS testTrim
+PASS testSplitJoin
+PASS testParseInt
+3 passed, 0 failed
+```
+
+[std.test](std/test.qiu) 提供以下断言：
+
+| 调用 | 行为 |
+| --- | --- |
+| `expect(condition, message)` | `condition` 为 false 时报告 `message`。 |
+| `expectInt(actual, expected, message)` | 实际值与期望值不等时报告 `message (expected 期望值, got 实际值)`。 |
+| `expectBool(actual, expected, message)` | 同上，输出 `true` 或 `false`。 |
+| `expectString(actual, expected, message)` | 同上，期望值和实际值加双引号。 |
+| `fail(message)` | 直接报告失败。 |
+
+断言通过 `std.diagnostics` 写入标准错误并把进程退出码记为 1。失败不会中断当前测试函数，后面的语句和断言仍会执行并继续报告；测试正常清理后以状态码 1 结束。`ql test` 为每个测试单独启动一个进程，因此运行时报错、越界、除零或意外非零退出只使该测试失败，后续测试仍会运行。通过的测试不显示标准输出和标准错误；失败的测试缩进显示捕获到的标准输出和标准错误，最后输出 `N passed, M failed`，有失败时 `ql test` 的状态码为 1。`std.test` 隐式依赖 `std.args` 和 `std.diagnostics`；测试运行器用参数 `arg(0)` 选择测试，测试函数不应依赖用户命令行参数。
+
+`ql test` 把按测试名分发的 `main` 追加在原源码末尾，原文件的行列和诊断不变；测试文件只编译一次，然后逐个执行。macOS arm64、Linux x86-64 和 arm64 宿主直接使用原生后端生成临时可执行文件，不启动外部进程；其他宿主及 Linux x86-64 的过渡回退使用 C 编译器。支持 `--release`、`--cache-dir 目录` 和 `--cache-stats`；缓存按追加分发入口后的完整测试源码计算。
 
 ## 查看编译过程
 
@@ -325,7 +357,7 @@ go build -o ql .
 
 在文件开头用 `import std.files;` 等语句导入随编译器嵌入的标准库。本地模块也可以导入标准库。所有加载的模块都接受完整检查，`emit-ir` 保留完整 IR。C 和原生后端只生成从 `main` 可达的函数及对应的原生实现。修改 [std](std) 后需重新构建编译器。
 
-每次编译独立记录模块身份、来源路径、源码与原生头文件资源、token 区间、声明归属和直接依赖。入口文件是 `main` 模块，本地模块是 `local.<路径>`，标准库是 `std.<name>`，集合运行时是 `runtime.collections`；传入路径即使与嵌入文件相同，入口文件仍归 `main`。依赖方向是使用方到依赖方，分为用户显式导入、标准库源码隐式依赖（五个库依赖 `std.errors`）、集合运行时依赖（源码命中 `List`/`Map` 的模块指向 `runtime.collections`）和原生实现依赖（`std.time` 对 `std.errors` 的结果宏依赖，只在时钟实现被选中参与输出时使用）。依赖按来源、目标和类别去重；模块只加载一次，但保留不同来源的边。泛型函数和类的具体实例继承模板所属模块，例如 `id<int>` 随用户定义归 `main`，`success<int>`、`Result<int>` 归 `std.errors`，`@runtime_add<int>` 归 `runtime.collections`。这些结构化模块信息由加载、声明收集、原生输出和后续缓存复用；当前的模块加载图还不能单独充当完整缓存键。
+每次编译独立记录模块身份、来源路径、源码与原生头文件资源、token 区间、声明归属和直接依赖。入口文件是 `main` 模块，本地模块是 `local.<路径>`，标准库是 `std.<name>`，集合运行时是 `runtime.collections`；传入路径即使与嵌入文件相同，入口文件仍归 `main`。依赖方向是使用方到依赖方，分为用户显式导入、标准库源码隐式依赖（五个库依赖 `std.errors`，`std.test` 依赖 `std.args` 和 `std.diagnostics`）、集合运行时依赖（源码命中 `List`/`Map` 的模块指向 `runtime.collections`）和原生实现依赖（`std.time` 对 `std.errors` 的结果宏依赖，只在时钟实现被选中参与输出时使用）。依赖按来源、目标和类别去重；模块只加载一次，但保留不同来源的边。泛型函数和类的具体实例继承模板所属模块，例如 `id<int>` 随用户定义归 `main`，`success<int>`、`Result<int>` 归 `std.errors`，`@runtime_add<int>` 归 `runtime.collections`。这些结构化模块信息由加载、声明收集、原生输出和后续缓存复用；当前的模块加载图还不能单独充当完整缓存键。
 
 从项目根目录执行 `./ql run examples/stdlib.qiu`。[示例](examples/stdlib.qiu) 读取 [scores.json](examples/scores.json)，检查姓名、首个成绩和日期，再输出 JSON 对象。对象字段顺序可能变化。
 
@@ -451,6 +483,7 @@ void main() {
 | [std.files](std/files.qiu) | `readFile(path)` 整体读取并检查 UTF-8，返回 `Result<String>`。`writeFile(path, text)` 创建或覆盖，`appendFile(path, text)` 创建或追加，均返回 `Result<bool>`。用 [二进制接口](#二进制文件) 读写任意字节。写入非原子，失败可能留下部分内容。相对路径基于进程工作目录，路径不能包含 NUL。 |
 | [std.time](std/time.qiu) | `now()` 和 `parseTime(text)` 返回 Unix 秒数 `Result<int>`。接受 UTC 的 `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM:SSZ`，日期默认午夜。`formatTime(seconds)` 返回完整 UTC 时间 `Result<String>`。年份范围 0001 至 9999。另有 `isLeapYear(year)`。 |
 | [std.math](std/math.qiu) | `min(a,b)`、`max(a,b)` 直接返回整数。`abs(n)`、`clamp(n,low,high)`、`pow(base,exponent)`、`sqrt(n)` 返回 `Result<int>`，可处理溢出和无效输入。指数须非负，零次幂为 1，平方根向下取整。 |
+| [std.test](std/test.qiu) | 供[测试运行器](#测试运行器)使用的断言：`expect`、`expectInt`、`expectBool`、`expectString` 和 `fail`。失败经 `std.diagnostics` 报告，不新增原生声明。 |
 
 `split("a,,b,", ",")` 保留空项，空分隔符按 Unicode 码点拆分。用 `join(parts, "-")` 拼接。`replace(text, before, after)` 从左到右替换所有不重叠匹配，空搜索串保持原文。分割和裁剪的结果可能持有原串存储。
 
@@ -525,6 +558,8 @@ void main() {
 
 编译器使用 Go 标准库。第一遍加载本次用户源码、标准库依赖和按需集合运行时，记录每项声明及实例的模块归属；第二遍为每个函数实例生成并验证 IR，随后计算可达性，再用声明归属选择原生实现、只把可达函数交给后端。macOS arm64 直接生成 Mach-O 目标文件或带签名的可执行文件，Linux x86-64 和 arm64 直接生成静态 ELF，均不调用系统 C 编译器、汇编器或链接器；C 后端仍用于 `emit-c` 差分和其余宿主的过渡路径。无需下载第三方包。编译器自身使用 Go 的 GC。
 
+`ql test` 复用同一套完整检查和原生/C 后端，用一个追加的分发入口按测试名逐个启动独立进程隔离运行测试。
+
 生成的程序没有语言级 GC。局部值和定长数组字面量使用自动存储期，字符串字面量使用静态数据。动态数组、共享对象、拼接产生的字符串和集合的底层存储使用受管堆，macOS arm64 与 Linux（x86-64、arm64）原生后端分别通过 Darwin/Linux `mmap`/`munmap` 和自维护的引用计数清理。List 使用可扩容连续数组，Map 使用开放寻址哈希表。大对象复制会增加开销，过深递归或过大局部数组可能耗尽栈。支持本地多文件模块，尚无语言级并发。可通过 `--cache-dir` 启用前端增量编译。当前适合验证语法与执行模型。
 
 ## 验证与测速
@@ -536,6 +571,8 @@ go test -count=1 -run 'TestNative(Aggregate|Feature|Shared|Collection|Mixed|Empt
 go test -count=1 -run 'TestNative(Executable|EmitExecutable|DirectBuild)' ./...
 go test -count=1 -run 'TestNative(Time|File|Std|Examples)' ./...
 go test -count=1 -run TestLinux ./...
+./ql test examples/tests/strings_test.qiu
+go test -count=1 -run '^TestTestRunner' ./...
 go vet ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go test -bench=BenchmarkCompile -benchmem
@@ -558,6 +595,8 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 [原生目标文件测试](native_test.go) 覆盖 AArch64 指令编码、Mach-O 结构、确定性输出、标量函数、递归、短路、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组与字节数组调整大小、字符串方法与 UTF-8 错误、类和泛型复制、集合写时复制、共享对象、混合参数、边界诊断行号、逐分配点失败注入以及与 C 基线一致的分配/保留/峰值计数；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、内置 ad-hoc 签名页哈希、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存统计、退出码穿透，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建；[ELF 与 Linux 测试](native_elf_test.go) 覆盖 Linux x86-64 和 arm64 静态 ELF 头部/程序头/节、无动态段与无未定义符号、确定性输出、目标文件符号与重定位、`ld -static` 链接、`--target` CLI、跨目标缓存隔离、完整聚合/集合/共享/平台声明的静态 ELF 执行与诊断、逐分配点失败注入与 C 基线差分、未知原生声明错误，以及 Linux 宿主完整程序 `build`/`run` 无外部工具构建。聚合、平台和差分执行用例在 macOS arm64 或 linux/amd64、linux/arm64 宿主上运行各自的原生目标；ELF 结构用例在任意平台运行，其他平台跳过执行。
 
 [平台层原生测试](native_platform_test.go) 覆盖 `now`、文件读写与追加、缺失/非法 UTF-8 和 UTF-8 边界、`QIU_IO_FAULT` 六类故障、逐分配点失败注入、全量示例与跨模块标准库差分，逐项对照 C 后端的输出、诊断、退出码和分配/保留/存活/峰值计数；在 macOS arm64 和 linux/amd64、linux/arm64 宿主上分别执行对应原生目标。
+
+[测试运行器测试](test_runner_test.go) 覆盖测试发现与签名诊断、入口和本地模块、`std.test` 的隐式依赖和声明归属、通过/失败/连续失败输出、运行时错误隔离与源码行号、退出状态、缓存命中、原生宿主不启动外部进程构建，以及 C 与原生后端输出对照。
 
 [原生调用 IR 测试](ir_native_test.go) 覆盖 `now()` 与文件读写、追加和多字节分块传输，原生函数与普通函数的嵌套调用，`mut Result<String>` 与 `mut byte[]` 参数，临时返回值清理，文件错误、提前返回和逐分配点失败注入。测试还检查生成 C 的原生调用行号参数、全部示例的 `emit-ir` 输出不含 `legacy`，并对比包含原生调用的新旧路径输出、退出码和内存计数；`now()` 只检查确定性布尔结果，不比较时间戳值。
 

@@ -12,7 +12,7 @@
 | 运行时 | C | 秋浪集合算法，macOS arm64 和 Linux x86-64 和 arm64 原生运行时代替 C 存储和基础操作，分别直接使用 Darwin/Linux 系统调用 | 秋浪和少量平台专用机器指令 |
 | 操作系统接口 | C 系统库 | macOS 原生平台声明由编译器生成，直接使用 Darwin 系统调用；Linux x86-64 和 arm64 平台声明直接使用 Linux 系统调用 | 明确列出每个平台的系统依赖 |
 
-当前 9 个原生声明包括文件操作 `_withFile`、`_withBytes`、`_read`、`_write`、`_writeBytes`，时钟 `now`、启动参数 `argCount`、`arg` 和诊断输出 `@diagnostics_report`。二进制接口使用独立的回调签名和只读字节写入参数，保留 `String` 的 UTF-8 约束和数组的借用规则。启动参数来自进程入口。诊断复用标准错误写入，程序清理后返回累计错误状态。三个原生目标均复用现有平台能力。移除过渡 C 后端时一并移除 [std/files.h](std/files.h)、[std/args.h](std/args.h) 和 [std/diagnostics.h](std/diagnostics.h)。
+当前 9 个原生声明包括文件操作 `_withFile`、`_withBytes`、`_read`、`_write`、`_writeBytes`，时钟 `now`、启动参数 `argCount`、`arg` 和诊断输出 `@diagnostics_report`。二进制接口使用独立的回调签名和只读字节写入参数，保留 `String` 的 UTF-8 约束和数组的借用规则。启动参数来自进程入口。诊断复用标准错误写入，程序清理后返回累计错误状态；测试断言失败复用同一诊断通道和退出状态，不增加原生声明。三个原生目标均复用现有平台能力。移除过渡 C 后端时一并移除 [std/files.h](std/files.h)、[std/args.h](std/args.h) 和 [std/diagnostics.h](std/diagnostics.h)。
 
 这里只统计 `std/*.qiu` 中直接交给原生实现的函数，不含运行时、模板、宏、编译器生成的 C 和系统库调用。
 
@@ -86,8 +86,8 @@
 - [x] 用 [std.args](std/args.qiu) 提供 `argCount()`、`arg(i)` 和 `args()`，通过 `ql run 文件.qiu -- 参数...` 转发参数。macOS arm64、Linux arm64、Linux amd64 和 C 后端共用从 0 开始且不含程序名的语义。见[示例](examples/args.qiu)和[参数测试](args_test.go)。
 - [x] 在 [std.files](std/files.qiu) 实现 `readBytes`、`writeBytes`、`appendBytes`，支持任意字节、缓冲区不足时返回所需长度及重试。文本接口继续验证 UTF-8。见[二进制复制示例](examples/binary.qiu)和[回归测试](binary_files_test.go)。
 - [x] 补齐[编译器诊断](diagnostics.go)。命令行显示源码行、列指示和关联位置。[std.diagnostics](std/diagnostics.qiu) 支持连续报告错误，程序完成清理后以状态码 1 退出。见[诊断测试](diagnostics_test.go)。
-- [ ] **下一项** 实现测试运行器。
-- [ ] 按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 顺序用秋浪重写。
+- [x] 实现测试运行器。`ql test 文件.qiu` 加载入口及本地用户模块，收集以 `test` 开头且后续字符不小写的无参数非泛型 `void` 函数，在源码末尾追加按测试名分发的 `main`（保持原行列不变），编译一次后为每个测试启动独立进程。新增 [std.test](std/test.qiu) 提供 `expect`、`expectInt`、`expectBool`、`expectString` 和 `fail`，通过 `std.diagnostics` 连续报告失败并复用退出状态，不新增原生声明；`std.test` 隐式依赖 `std.args` 和 `std.diagnostics`。运行器输出逐测试的 `PASS`/`FAIL`、缩进失败输出和汇总，支持 `--release`、`--cache-dir`、`--cache-stats`；原生宿主不启动外部进程，其他宿主过渡使用 C 后端。见[测试运行器测试](test_runner_test.go)和[测试示例](examples/tests/strings_test.qiu)。
+- [ ] **下一项** 按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 顺序用秋浪重写。
 - [ ] 用最后一版 Go 编译器生成第一代秋浪编译器。用第一代编译同一份源码生成第二代，再生成第三代。固定输入、路径、构建时间和目标选项，比较第二代与第三代产物。
 - [ ] 将依赖 Go 的测试驱动和生成工具迁移到秋浪。发布可复验的引导编译器、校验值和重建说明，归档旧工具链。
 
@@ -115,6 +115,8 @@ go test -count=1 -run TestLocalModule ./...
 go test -count=1 -run TestProgramArgs ./...
 go test -count=1 -run TestBinaryFiles ./...
 ./ql run examples/args.qiu -- "秋 浪" "" --release
+go test -count=1 -run '^TestTestRunner' ./...
+./ql test examples/tests/strings_test.qiu
 go test -count=1 ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go vet ./...
@@ -122,4 +124,4 @@ go vet ./...
 python3 bench.py
 ```
 
-[迁移测试](migration_test.go) 覆盖原生依赖、字节边界、缓冲区所有权、整数运算、JSON 嵌套边界和无分配查询。[共享对象测试](ir_shared_test.go) 覆盖只读访问、引用计数、提前返回和失败清理。[原生调用测试](ir_native_test.go) 覆盖 `now()`、文件读写与分块传输、`mut Result<String>` 和 `mut byte[]` 参数、行号参数、临时值清理、验证器拒绝非法调用及新旧路径差分。[可达性测试](ir_reachability_test.go) 覆盖函数和泛型实例的传递闭包、原生回调完整依赖、模块裁剪、完整诊断保留、输出确定性、新旧路径差分及裁剪后故障清理。[模块测试](modules_test.go) 覆盖模块顺序、显式/隐式/集合/原生依赖边、声明与实例归属、路径来源分离、私有符号、原生输出选择和并发隔离。[原生测试](native_test.go) 覆盖 AArch64 指令编码产生的 Mach-O 结构、确定性目标文件、标量函数、递归与互递归、短路控制流、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组、字节数组、字符串、类、集合、共享对象、混合参数、诊断行号、逐分配点失败注入及与 C 基线一致的分配/保留/峰值计数；[平台层原生测试](native_platform_test.go) 覆盖时钟、文件适配、故障注入、全量示例和跨模块标准库差分；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、ad-hoc SHA-256 签名校验、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存、退出码，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建；[ELF 与 Linux 测试](native_elf_test.go) 覆盖 Linux x86-64 静态 ELF 头部/程序头/节、无动态段和无未定义符号、确定性输出、目标文件符号与重定位、`ld -static` 链接、`--target` CLI/跨目标缓存隔离、完整聚合/集合/共享/平台声明的静态 ELF 执行与诊断、逐分配点失败注入与 C 基线差分、未知原生声明错误，以及 Linux 宿主完整程序 `build`/`run` 无外部工具构建。聚合、平台和差分执行用例在 macOS arm64 或 linux/amd64、linux/arm64 宿主上运行各自的原生目标；ELF 结构用例在任意平台运行，其他平台跳过执行。[标准库测试](stdlib_test.go) 覆盖主要 API、日期对照、文件句柄与分配失败。[文件专项测试](files_test.go) 覆盖短读写、中途失败、零进展、关闭错误、运行时中止、扩容失败和 UTF-8 跨界。[内存](memory_test.go) 和 [集合](collection_test.go) 测试继续作为回归基线。现有消毒器依赖 C 后端，在切换后端前应准备等效的原生检查。
+[迁移测试](migration_test.go) 覆盖原生依赖、字节边界、缓冲区所有权、整数运算、JSON 嵌套边界和无分配查询。[共享对象测试](ir_shared_test.go) 覆盖只读访问、引用计数、提前返回和失败清理。[原生调用测试](ir_native_test.go) 覆盖 `now()`、文件读写与分块传输、`mut Result<String>` 和 `mut byte[]` 参数、行号参数、临时值清理、验证器拒绝非法调用及新旧路径差分。[可达性测试](ir_reachability_test.go) 覆盖函数和泛型实例的传递闭包、原生回调完整依赖、模块裁剪、完整诊断保留、输出确定性、新旧路径差分及裁剪后故障清理。[模块测试](modules_test.go) 覆盖模块顺序、显式/隐式/集合/原生依赖边、声明与实例归属、路径来源分离、私有符号、原生输出选择和并发隔离。[原生测试](native_test.go) 覆盖 AArch64 指令编码产生的 Mach-O 结构、确定性目标文件、标量函数、递归与互递归、短路控制流、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组、字节数组、字符串、类、集合、共享对象、混合参数、诊断行号、逐分配点失败注入及与 C 基线一致的分配/保留/峰值计数；[平台层原生测试](native_platform_test.go) 覆盖时钟、文件适配、故障注入、全量示例和跨模块标准库差分；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、ad-hoc SHA-256 签名校验、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存、退出码，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建；[ELF 与 Linux 测试](native_elf_test.go) 覆盖 Linux x86-64 静态 ELF 头部/程序头/节、无动态段和无未定义符号、确定性输出、目标文件符号与重定位、`ld -static` 链接、`--target` CLI/跨目标缓存隔离、完整聚合/集合/共享/平台声明的静态 ELF 执行与诊断、逐分配点失败注入与 C 基线差分、未知原生声明错误，以及 Linux 宿主完整程序 `build`/`run` 无外部工具构建。聚合、平台和差分执行用例在 macOS arm64 或 linux/amd64、linux/arm64 宿主上运行各自的原生目标；ELF 结构用例在任意平台运行，其他平台跳过执行。[测试运行器测试](test_runner_test.go) 覆盖测试发现和签名诊断、入口与本地模块、`std.test` 隐式依赖和声明归属、通过/失败/连续失败输出、运行时错误隔离与源码行号、退出状态、缓存命中、原生宿主无外部工具构建，以及 C 与原生后端输出对照。[标准库测试](stdlib_test.go) 覆盖主要 API、日期对照、文件句柄与分配失败。[文件专项测试](files_test.go) 覆盖短读写、中途失败、零进展、关闭错误、运行时中止、扩容失败和 UTF-8 跨界。[内存](memory_test.go) 和 [集合](collection_test.go) 测试继续作为回归基线。现有消毒器依赖 C 后端，在切换后端前应准备等效的原生检查。

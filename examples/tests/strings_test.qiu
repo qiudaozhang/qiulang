@@ -1,0 +1,19 @@
+import std.test;
+import std.strings;
+
+void testTrim() {
+    expectString(trim("  秋浪 \t"), "秋浪", "trim removes ASCII whitespace");
+}
+
+void testSplitJoin() {
+    List<String> parts = split("a,,b", ",");
+    expectInt(parts.length, 3, "split keeps empty items");
+    expectString(join(parts, "|"), "a||b", "join restores separators");
+}
+
+void testParseInt() {
+    Result<int> value = parseInt("+42");
+    expect(value.ok, "parseInt accepts a leading plus");
+    expectInt(value.value, 42, "parseInt value");
+    expect(!parseInt("12x").ok, "parseInt rejects trailing text");
+}

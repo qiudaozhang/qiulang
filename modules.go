@@ -152,6 +152,7 @@ var standardSourceDeps = map[string][]string{
 	"json":    {"errors"},
 	"time":    {"errors"},
 	"math":    {"errors"},
+	"test":    {"args", "diagnostics"},
 }
 
 var standardNativeDeps = map[string][]string{
