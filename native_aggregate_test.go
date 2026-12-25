@@ -55,11 +55,6 @@ func nativeRunEnv(t *testing.T, bin string, limit int, stats bool) (string, stri
 	return stdout.String(), stderr.String(), code, st
 }
 
-func nativeCompile(t *testing.T, src string) string {
-	t.Helper()
-	return nativeLink(t, nativeObject(t, src))
-}
-
 func TestNativeAggregatePrograms(t *testing.T) {
 	if testing.Short() {
 		t.Skip("native link tests")

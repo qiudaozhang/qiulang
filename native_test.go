@@ -24,27 +24,34 @@ func nativeObject(t *testing.T, src string) []byte {
 	return object
 }
 
-func nativeLink(t *testing.T, object []byte) string {
+func nativeExecutable(t *testing.T, src string) []byte {
 	t.Helper()
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		t.Skip("native object target is macOS arm64")
-	}
-	sdk, err := exec.Command("xcrun", "--show-sdk-path").Output()
+	program, err := CheckProgram("test.qiu", src, DefaultBuildContext(), DefaultGlobalResources())
 	if err != nil {
-		t.Skipf("macOS SDK unavailable: %v", err)
-	}
-	dir := t.TempDir()
-	objectPath := filepath.Join(dir, "test.o")
-	bin := filepath.Join(dir, "test")
-	if err := os.WriteFile(objectPath, object, 0644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("ld", "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
-		"-syslibroot", strings.TrimSpace(string(sdk)), "-lSystem", "-o", bin, objectPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("ld failed: %v\n%s", err, out)
+	executable, err := program.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return executable
+}
+
+func nativeWriteExecutable(t *testing.T, executable []byte) string {
+	t.Helper()
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("native executable target is macOS arm64")
+	}
+	bin := filepath.Join(t.TempDir(), "program")
+	if err := os.WriteFile(bin, executable, 0755); err != nil {
+		t.Fatal(err)
 	}
 	return bin
+}
+
+func nativeCompile(t *testing.T, src string) string {
+	t.Helper()
+	return nativeWriteExecutable(t, nativeExecutable(t, src))
 }
 
 func nativeRun(t *testing.T, bin string) (string, string, int) {
@@ -121,7 +128,7 @@ func TestNativeObjectUnsupported(t *testing.T) {
 	}
 	// Only the reachable part is lowered, matching the C path's trimming.
 	src := `int helper(){int[] a={1};return a[0];} void main(){println(7);}`
-	bin := nativeLink(t, nativeObject(t, src))
+	bin := nativeCompile(t, src)
 	out, errOut, code := nativeRun(t, bin)
 	if out != "7\n" || errOut != "" || code != 0 {
 		t.Fatalf("got %q %q %d", out, errOut, code)
@@ -192,7 +199,7 @@ func TestNativeObjectRun(t *testing.T) {
 		{"sub overflow", `void main(){println(-9223372036854775808-1);}`, "", "line 1: integer overflow\n", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bin := nativeLink(t, nativeObject(t, tc.src))
+			bin := nativeCompile(t, tc.src)
 			out, errOut, code := nativeRun(t, bin)
 			if out != tc.out || errOut != tc.errOut || code != tc.code {
 				t.Fatalf("got out=%q err=%q code=%d, want %q %q %d", out, errOut, code, tc.out, tc.errOut, tc.code)
@@ -229,16 +236,17 @@ func TestNativeEmitObjectCLI(t *testing.T) {
 	if err := cli([]string{"emit-obj", path, "-o", out, "--cache-dir", cacheDir}); err != nil {
 		t.Fatal(err)
 	}
+	cached, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, cached) {
+		t.Fatal("uncached and cached emit-obj bytes differ")
+	}
 	if err := cli([]string{"emit-obj", path, "-o", out, "--cache-dir", cacheDir}); err != nil {
 		t.Fatal(err)
 	}
 	if err := cli([]string{"bad-obj", path}); err == nil {
 		t.Fatal("accepted unknown mode")
-	}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-		bin := nativeLink(t, data)
-		if got, _, code := nativeRun(t, bin); got != "6\n" || code != 0 {
-			t.Fatalf("got %q code %d", got, code)
-		}
 	}
 }

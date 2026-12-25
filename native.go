@@ -17,11 +17,17 @@ const (
 	nativeDivideZero = "division by zero"
 )
 
-// Object emits a macOS arm64 Mach-O object for the reachable part of the
-// checked program. The native lowering covers scalar and aggregate values,
-// managed cleanup and collection storage helpers without C code or a C
-// runtime dependency.
-func (p *CheckedProgram) Object() ([]byte, error) {
+type nativeImage struct {
+	asm       *arm64Asm
+	funcs     []*functionIR
+	labels    map[string]int
+	mainLabel int
+}
+
+// nativeImage lowers the reachable part of the checked program into one
+// resolved AArch64 text and string-data image shared by Mach-O objects and
+// directly written executables. It never emits C or invokes an external tool.
+func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
 	if p == nil || p.modules == nil {
 		return nil, fmt.Errorf("检查结果缺少模块环境")
 	}
@@ -77,8 +83,8 @@ func (p *CheckedProgram) Object() ([]byte, error) {
 
 	mainLabel := a.newLabel()
 	a.bind(mainLabel)
-	// _main receives envp in x2 from libSystem. Keep the runtime state in this
-	// frame and preserve the caller's x28/x30 around internal calls.
+	// Entry receives argc/argv/envp from dyld. Keep the runtime state in
+	// this frame and preserve the caller's x28/x30 around internal calls.
 	a.subImm(regSP, regSP, 96)
 	a.strImm(28, regSP, 80)
 	a.strImm(30, regSP, 88)
@@ -101,56 +107,84 @@ func (p *CheckedProgram) Object() ([]byte, error) {
 	if err := a.resolve(); err != nil {
 		return nil, err
 	}
+	return &nativeImage{asm: a, funcs: funcs, labels: labels, mainLabel: mainLabel}, nil
+}
 
-	text := make([]byte, 4*len(a.words))
-	for i, w := range a.words {
+// Object emits a macOS arm64 Mach-O object for the reachable part of the
+// checked program. The native lowering covers scalar and aggregate values,
+// managed cleanup and collection storage helpers without C code or a C
+// runtime dependency.
+func (p *CheckedProgram) Object() ([]byte, error) {
+	image, err := p.nativeImage()
+	if err != nil {
+		return nil, err
+	}
+	return image.object()
+}
+
+// Executable emits a directly runnable, ad-hoc signed macOS arm64 Mach-O
+// executable. String relocations are patched internally, the entry point is
+// passed through LC_MAIN, and no assembler, linker or C compiler is invoked.
+func (p *CheckedProgram) Executable() ([]byte, error) {
+	image, err := p.nativeImage()
+	if err != nil {
+		return nil, err
+	}
+	return image.executable()
+}
+
+func (n *nativeImage) textBytes() []byte {
+	text := make([]byte, 4*len(n.asm.words))
+	for i, w := range n.asm.words {
 		text[i*4] = byte(w)
 		text[i*4+1] = byte(w >> 8)
 		text[i*4+2] = byte(w >> 16)
 		text[i*4+3] = byte(w >> 24)
 	}
+	return text
+}
 
+func (n *nativeImage) object() ([]byte, error) {
+	a := n.asm
+	text := n.textBytes()
 	var symbols []machoSymbol
-	symbolIndex := map[string]uint32{}
 	addLocal := func(name string, section uint8, value uint64) uint32 {
-		if idx, ok := symbolIndex[name]; ok {
-			return idx
-		}
 		idx := uint32(len(symbols))
-		symbolIndex[name] = idx
 		symbols = append(symbols, machoSymbol{name: name, local: true, section: section, value: value})
 		return idx
 	}
 	addExternal := func(name string, value uint64) uint32 {
 		idx := uint32(len(symbols))
-		symbolIndex[name] = idx
 		symbols = append(symbols, machoSymbol{name: name, section: 1, value: value})
 		return idx
 	}
+	stringIndex := map[string]int{}
 	for _, r := range a.dataRelocs {
 		id := -1
-		for i, name := range a.stringNames {
+		for j, name := range a.stringNames {
 			if name == r.symbol {
-				id = i
+				id = j
 				break
 			}
 		}
 		if id < 0 {
 			return nil, fmt.Errorf("native 字符串符号 %s 缺失", r.symbol)
 		}
-		addLocal(r.symbol, 2, uint64(len(text))+uint64(a.stringOffsets[id]))
+		if _, ok := stringIndex[r.symbol]; !ok {
+			stringIndex[r.symbol] = int(addLocal(r.symbol, 2, uint64(len(text))+uint64(a.stringOffsets[id])))
+		}
 	}
-	for _, f := range funcs {
+	for _, f := range n.funcs {
 		name := "_" + functionName(f.decl.name.text)
-		addExternal(name, uint64(a.labels[labels[f.decl.name.text]]*4))
+		addExternal(name, uint64(a.labels[n.labels[f.decl.name.text]]*4))
 	}
-	addExternal("_main", uint64(a.labels[mainLabel]*4))
+	addExternal("_main", uint64(a.labels[n.mainLabel]*4))
 
-	// String symbols must precede external symbols; record their final indexes
-	// after all locals are inserted, then attach the address relocations.
+	// String symbols must precede external symbols; attach the address
+	// relocations using their final symbol indexes.
 	var relocs []machoReloc
 	for _, r := range a.dataRelocs {
-		idx := symbolIndex[r.symbol]
+		idx := uint32(stringIndex[r.symbol])
 		relocs = append(relocs,
 			machoReloc{offset: uint32(r.adrp * 4), symbol: idx, pcrel: true, extern: true, typ: machoArm64RelocPage21},
 			machoReloc{offset: uint32(r.add * 4), symbol: idx, pcrel: false, extern: true, typ: machoArm64RelocPageOff12},

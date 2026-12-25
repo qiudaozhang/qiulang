@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-构建编译器需要 Go 1.22 或更高版本。构建秋浪程序需要支持 C11 和整数溢出内建函数的 Clang 或 GCC。默认调用 `cc`，可以用环境变量 `CC` 指定编译器路径。已在 macOS arm64 验证。
+构建编译器需要 Go 1.22 或更高版本。macOS arm64 上，`emit-obj`、`emit-exe`、`run` 和 `build` 直接生成 Mach-O 目标文件或可执行文件，不需要 C 编译器、汇编器或系统链接器；`emit-c` 仍可输出供检查的 C，其他宿主上的 `build`/`run` 过渡期回退到 C 工具链。C 路径需要支持 C11 和整数溢出内建函数的 Clang 或 GCC，默认调用 `cc`，可用 `CC` 指定。已在 macOS arm64 验证。
 
 ```sh
 go build -o ql .
@@ -23,7 +23,7 @@ go build -o ql .
 ./points
 ```
 
-`check` 执行词法、语法和类型检查并在内存中生成 C，不启动 C 编译器。`emit-c` 将 C 源码写到标准输出，便于检查。`run` 编译到临时目录并执行。`build` 默认在当前目录生成同名可执行文件，成功后会替换已有的同名可执行文件。默认使用 `-O0`，加 `--release` 使用 `-O2`。分发时只需将产物复制到兼容架构和系统库的机器，无需安装 Go、JVM 或秋浪编译器。
+`check` 执行词法、语法和类型检查并在内存中生成 C，不启动 C 编译器。`emit-c` 将 C 源码写到标准输出，便于检查。`emit-exe` 和 `build` 直接写出可执行 Mach-O 文件，`run` 生成临时可执行文件并执行；macOS arm64 的构建路径不调用 C 编译器、汇编器或系统链接器。`build` 默认在当前目录生成同名可执行文件，成功后会替换已有的同名可执行文件。`--release` 仍被接受；原生后端目前未区分优化级别，C 过渡路径对应 `-O0`/`-O2`。分发时只需将产物复制到兼容架构的 macOS 机器，无需安装 Go、JVM 或秋浪编译器。
 
 ## 查看编译过程
 
@@ -39,38 +39,42 @@ go build -o ql .
 
 用 `./ql emit-ir examples/memory.qiu` 查看[共享对象示例](examples/memory.qiu)。`shared.new` 把类值复制到带引用计数的共享盒，`shared.alias` 复用已有共享盒并增加引用，随后由 `shared.guard` 在当前作用域登记清理。来源表达式的临时值在登记前释放；共享绑定及其字段保持只读，可复制为普通值后修改。
 
-用 `./ql emit-ir examples/stdlib.qiu` 可以查看标准库的原生声明和调用。`native` 标出由 C 平台适配层实现的 `_withFile`、`_read`、`_write` 和 `now`；`call` 记录调用位置，生成 C 时原生调用会追加行号参数，普通函数调用不会。所有具有秋浪函数体的函数（包括调用这些原生声明的标准库包装函数）都生成 `func` 形式的 IR 并通过校验器，`emit-ir` 不再输出 `legacy`。
+用 `./ql emit-ir examples/stdlib.qiu` 可以查看标准库的原生声明和调用。`native` 标出由原生平台层实现的 `_withFile`、`_read`、`_write` 和 `now`；`call` 记录调用位置，C 后端生成原生调用时追加行号参数，普通函数调用不追加。所有具有秋浪函数体的函数（包括调用这些原生声明的标准库包装函数）都生成 `func` 形式的 IR 并通过校验器，`emit-ir` 不再输出 `legacy`。
 
 编译器总是先为所有函数和泛型实例生成并验证 IR，因此不可达函数里的类型错误、非法借用、只读写入、shared 错误和泛型实例化错误仍会保留原有诊断及源码位置。验证完成后，从 `main` 沿 IR 中的 `call` 指令和显式记录的原生回调表计算可达闭包；每条调用边都会考虑，包括位于不会执行的分支中的调用。
 
-`emit-ir` 保留全部已验证的函数、具体泛型实例和已导入的原生声明，方便检查完整程序。`emit-c`、`run` 和 `build` 只输出可达秋浪函数的原型与定义，以及可达原生函数所需的 C 模块；未调用的普通函数、`@runtime_*` 泛型实例、标准库函数和原生模块不会进入 C。`id<int>` 与 `id<String>` 按完整内部名称分别裁剪；原生文件适配层通过集中维护的回调表记录 `@files_withFile -> @files_transfer` 这类在 IR 中不可见的同步调用，并继续遍历回调的全部传递依赖。当前只做函数级裁剪，保留基础运行时、字符串运行时、类型布局与辅助函数以及 List/Map 的 C 存储操作；尚未做类型裁剪、常量折叠或内联。
+`emit-ir` 保留全部已验证的函数、具体泛型实例和已导入的原生声明，方便检查完整程序。`emit-c` 只输出可达秋浪函数的原型与定义，以及可达原生函数所需的 C 模块；未调用的普通函数、`@runtime_*` 泛型实例、标准库函数和原生模块不会进入 C。`id<int>` 与 `id<String>` 按完整内部名称分别裁剪；原生文件适配层通过集中维护的回调表记录 `@files_withFile -> @files_transfer` 这类在 IR 中不可见的同步调用，并继续遍历回调的全部传递依赖。当前只做函数级裁剪，保留基础运行时、字符串运行时、类型布局与辅助函数以及 List/Map 的 C 存储操作；尚未做类型裁剪、常量折叠或内联。macOS arm64 的 `run`/`build` 使用同一可达集合交给原生后端，不生成 C。
 
-`emit-ir` 只输出检查结果，不启动系统编译器。`check`、`emit-c`、`run` 和 `build` 都使用同一条 IR 路径；旧生成器仅保留用于差分测试，无需修改源码。
+`emit-ir` 只输出检查结果，不启动系统编译器。`check`、`emit-ir`、`emit-c` 和原生后端都使用同一条 IR 路径；旧生成器仅保留用于差分测试，无需修改源码。
 
-## 原生目标文件（实验性）
+## 原生目标文件与可执行文件（实验性）
 
-`emit-obj` 复用同一份可达 IR 直接生成 macOS arm64 的 Mach-O 目标文件，不生成 C，也不启动 C 编译器。覆盖标量 `int`/`bool`、字符串、`int[]`/`byte[]`、类（含嵌套与泛型实例）、`List`/`Map` 集合和 `shared` 共享对象；支持值/借用/可写参数（含混合聚合参数）、递归、条件与循环、受检算术、下标与字节范围检查、字符串方法、写时复制、别名、提前返回和失败清理。诊断保留源码行号并以状态码 1 退出。
+`emit-obj`、`emit-exe`、`run` 和 `build` 复用同一份可达 IR 直接生成 macOS arm64 的 Mach-O 目标文件或可执行文件，不生成 C，也不启动 C 编译器、汇编器、系统链接器或签名工具。覆盖标量 `int`/`bool`、字符串、`int[]`/`byte[]`、类（含嵌套与泛型实例）、`List`/`Map` 集合和 `shared` 共享对象；支持值/借用/可写参数（含混合聚合参数）、递归、条件与循环、受检算术、下标与字节范围检查、字符串方法、写时复制、别名、提前返回和失败清理。诊断保留源码行号并以状态码 1 退出。
 
-编译器自己编码 AArch64 指令、类型布局、符号、本地字符串重定位和 `__text`/`__cstring` 段。目标文件内的原生运行时直接使用 Darwin 系统调用：`mmap`/`munmap` 分配和释放托管存储，`write`/`exit` 输出和退出；引用计数、清理栈、字符串存储、`List`/`Map` 的存储原语及类/集合的保留与释放助手都由编译器生成。运行时状态放在入口栈帧中，目标文件没有未定义符号，既不依赖项目 C 运行时也不调用 libc。仍按可达性裁剪函数。
+编译器自己编码 AArch64 指令、类型布局、本地字符串重定位和 `__text`/`__cstring` 段。目标文件内的原生运行时直接使用 Darwin 系统调用：`mmap`/`munmap` 分配和释放托管存储，`write`/`exit` 输出和退出；引用计数、清理栈、字符串存储、`List`/`Map` 的存储原语及类/集合的保留与释放助手都由编译器生成。运行时状态放在入口栈帧中，目标文件没有未定义符号，既不依赖项目 C 运行时也不调用 libc。仍按可达性裁剪函数。
 
-原生平台声明同样由编译器生成并直接使用系统调用：`std.time.now` 通过 `gettimeofday` 返回 `Result<int>`；`std.files` 的 `_withFile`、`_read`、`_write` 使用 `open`/`read`/`write`/`close` 同步回调 `@files_transfer`，保留路径缓冲分配、关闭守卫、分块读写、UTF-8 错误和失败清理。全量示例（含 `examples/stdlib.qiu`）以及 `std.strings`、`std.json`、`std.math`、`std.time`、`std.files`、`std.errors` 的跨模块程序均可由 `emit-obj` 生成并运行；未知可达原生声明仍返回包含 `native 后端暂不支持原生函数` 的错误。
+原生平台声明同样由编译器生成并直接使用系统调用：`std.time.now` 通过 `gettimeofday` 返回 `Result<int>`；`std.files` 的 `_withFile`、`_read`、`_write` 使用 `open`/`read`/`write`/`close` 同步回调 `@files_transfer`，保留路径缓冲分配、关闭守卫、分块读写、UTF-8 错误和失败清理。全量示例（含 `examples/stdlib.qiu`）以及 `std.strings`、`std.json`、`std.math`、`std.time`、`std.files`、`std.errors` 的跨模块程序均可直接生成并运行；未知可达原生声明仍返回包含 `native 后端暂不支持原生函数` 的错误。
+
+`emit-exe` 和 macOS arm64 的 `build`/`run` 直接写出 `MH_EXECUTE`：布局 `__PAGEZERO`、`__TEXT`（`__text`/`__cstring`）和 `__LINKEDIT`，写出前解析本地字符串 `ADRP`/`ADD` 重定位，通过 `LC_MAIN` 指定入口、`LC_LOAD_DYLINKER` 指定 `/usr/lib/dyld`、`LC_BUILD_VERSION`/确定性 `LC_UUID` 描述目标，并在 `LC_CODE_SIGNATURE` 中嵌入按页 SHA-256 校验的 ad-hoc `CodeDirectory`。可执行文件没有 `LC_LOAD_DYLIB`、未定义符号或符号表，也不调用外部工具。
+
+| 检查项（macOS arm64 直接可执行文件） | 结果 |
+| --- | --- |
+| 构建时启动的外部进程 | `check`/`emit-ir`/`emit-c`/`emit-obj`/`emit-exe`/`build`：无；`run` 只启动生成的程序 |
+| 声明的动态库依赖（`LC_LOAD_DYLIB`、`otool -L`、`dyld_info -dependents`） | 无 |
+| 系统依赖与加载器 | 系统提供 `/usr/lib/dyld` 和 Darwin 内核系统调用；dyld 启动时仍会加载 OS 自带的 libSystem 体系（`DYLD_PRINT_LIBRARIES=1` 可见），但生成代码不导入或绑定 libSystem 符号，`nm -u` 无未定义符号 |
+| 代码签名（`codesign --verify` 与内置页哈希校验） | ad-hoc SHA-256 `CodeDirectory` 有效 |
+
+因此 macOS 暂不标记为无系统库目标，其系统 dyld/libSystem 环境单列。非 macOS 宿主的 `build`/`run` 当前仍留 C 过渡路径；Linux x86-64 ELF 是下一项。
 
 ```sh
 ./ql emit-obj examples/scalar.qiu -o scalar.o
-./ql emit-obj examples/collections.qiu -o collections.o
-./ql emit-obj examples/stdlib.qiu -o stdlib.o
-ld -arch arm64 -platform_version macos 11.0 11.0 -lSystem \
-   -syslibroot "$(xcrun --show-sdk-path)" -o scalar scalar.o
-ld -arch arm64 -platform_version macos 11.0 11.0 -lSystem \
-   -syslibroot "$(xcrun --show-sdk-path)" -o collections collections.o
-ld -arch arm64 -platform_version macos 11.0 11.0 -lSystem \
-   -syslibroot "$(xcrun --show-sdk-path)" -o stdlib stdlib.o
-./scalar
+./ql emit-exe examples/collections.qiu -o collections
+./ql build examples/stdlib.qiu -o stdlib
 ./collections
 ./stdlib
 ```
 
-过渡期由系统链接器把目标文件链接成可执行文件；`check`、`emit-ir`、`emit-c`、`run` 和 `build` 仍走 C 后端。`emit-obj` 支持 `--cache-dir` 复用前端检查结果，输出文件默认为当前目录下的同名 `.o`。为对照 C 路径，原生程序识别三个测试用环境变量：`QIU_MEMORY_TEST=1` 在 stderr 输出形如 `allocations=8 retains=28 live=0 peak=7` 的统计，`QIU_TEST_LIMIT=N` 在第 N 次分配前注入 `out of memory`，`QIU_IO_FAULT` 支持 `read`、`short`、`fatal`、`write`、`zero` 和 `close` 文件故障注入，用于核对每个分配点和故障路径的清理与计数。实现见 [native.go](native.go)、[native_lower.go](native_lower.go)、[native_collection.go](native_collection.go)、[native_types.go](native_types.go)、[native_platform.go](native_platform.go)、[native_runtime.go](native_runtime.go)、[native_runtime_ops.go](native_runtime_ops.go)、[native_arm64.go](native_arm64.go)、[native_macho.go](native_macho.go)，测试见 [native_test.go](native_test.go)、[native_aggregate_test.go](native_aggregate_test.go) 和 [native_platform_test.go](native_platform_test.go)。
+`emit-obj` 和 `emit-exe` 支持 `--cache-dir` 复用前端检查结果；`emit-obj` 默认输出当前目录下的同名 `.o`，`emit-exe`/`build` 默认输出当前目录下的同名可执行文件。`check`、`emit-ir`、`emit-c` 仍只做检查、IR 或 C 输出。为对照 C 路径，原生程序识别三个测试用环境变量：`QIU_MEMORY_TEST=1` 在 stderr 输出形如 `allocations=8 retains=28 live=0 peak=7` 的统计，`QIU_TEST_LIMIT=N` 在第 N 次分配前注入 `out of memory`，`QIU_IO_FAULT` 支持 `read`、`short`、`fatal`、`write`、`zero` 和 `close` 文件故障注入，用于核对每个分配点和故障路径的清理与计数。实现见 [native.go](native.go)、[native_lower.go](native_lower.go)、[native_collection.go](native_collection.go)、[native_types.go](native_types.go)、[native_platform.go](native_platform.go)、[native_runtime.go](native_runtime.go)、[native_runtime_ops.go](native_runtime_ops.go)、[native_arm64.go](native_arm64.go)、[native_macho.go](native_macho.go) 和 [main.go](main.go)，测试见 [native_test.go](native_test.go)、[native_aggregate_test.go](native_aggregate_test.go)、[native_platform_test.go](native_platform_test.go) 和 [native_exec_test.go](native_exec_test.go)。
 
 ## 示例
 
@@ -285,7 +289,7 @@ void main() {
 
 ### 启用增量编译
 
-`check`、`emit-ir`、`emit-c`、`run`、`build` 都接受 `--cache-dir 目录`。默认不读写缓存。可同时指定 `--cache-stats` 将命中统计写到标准错误，标准输出仍可直接重定向。
+`check`、`emit-ir`、`emit-c`、`emit-obj`、`emit-exe`、`run`、`build` 都接受 `--cache-dir 目录`。默认不读写缓存。可同时指定 `--cache-stats` 将命中统计写到标准错误，标准输出仍可直接重定向。
 
 ```sh
 ./ql check examples/stdlib.qiu --cache-dir .qiu-cache --cache-stats
@@ -293,7 +297,7 @@ void main() {
 ```
 
 - `exact=true` 表示完整检查键命中。编译器加载当前 token 和模块环境，恢复检查结果并重新验证 IR，跳过声明收集、函数体检查和 IR 构造。此时两项函数级计数均为零。
-- `exact=false` 时重新收集声明、检查类型模式并建立实例队列。`reused` 统计跳过源码函数体检查和 IR 构造的具体函数数，`checked` 统计本次从源码检查的函数数。两者都包含不可达函数和具体泛型实例。无论命中与否，都根据当前声明验证 IR，并按需重新输出 IR 或 C。`run` 和 `build` 仍调用 C 编译器。
+- `exact=false` 时重新收集声明、检查类型模式并建立实例队列。`reused` 统计跳过源码函数体检查和 IR 构造的具体函数数，`checked` 统计本次从源码检查的函数数。两者都包含不可达函数和具体泛型实例。无论命中与否，都根据当前声明验证 IR，并按需重新输出 IR、C、目标文件或可执行文件。macOS arm64 的 `run` 和 `build` 使用同一缓存检查结果直接生成可执行文件；其他宿主的过渡回退仍调用 C 编译器。
 - 例如，使用空目录首次检查 `examples/stdlib.qiu` 会检查 76 个函数。保持路径不变并在文件末尾追加 `void extra(){}` 后，实测为 `exact=false reused=76 checked=1`。这些计数不代表耗时收益。
 
 函数级判断发生在函数体检查前。编译器用带位置的函数 token、实例替换、检查上下文、可能引用的声明签名和传递字段类型计算函数键。隐式集合调用还保守计入已加载的集合运行时模块键。仅改被调函数体时，位置未移动的调用者可以复用。签名或布局变化、位置移动以及某些同名符号变化可能触发重查。全局 C 资源变化会使整次检查键失效，函数 IR 仍可按上述规则复用。
@@ -382,9 +386,9 @@ void main() {
 
 ## 实现与边界
 
-编译器使用 Go 标准库。第一遍加载本次用户源码、标准库依赖和按需集合运行时，记录每项声明及实例的模块归属；第二遍为每个函数实例生成并验证 IR，随后计算可达性，再用声明归属选择原生实现、只把可达函数交给 C 后端，最后通过管道调用系统编译器。无需下载第三方包。编译器自身使用 Go 的 GC。
+编译器使用 Go 标准库。第一遍加载本次用户源码、标准库依赖和按需集合运行时，记录每项声明及实例的模块归属；第二遍为每个函数实例生成并验证 IR，随后计算可达性，再用声明归属选择原生实现、只把可达函数交给后端。macOS arm64 直接生成 Mach-O 目标文件或带签名的可执行文件，不调用系统 C 编译器、汇编器或链接器；C 后端仍用于 `emit-c` 差分和非 macOS 宿主的过渡路径。无需下载第三方包。编译器自身使用 Go 的 GC。
 
-生成的程序没有语言级 GC。局部值和定长数组字面量使用自动存储期，字符串字面量使用静态数据。动态数组、共享对象、拼接产生的字符串和集合的底层存储使用堆。List 使用可扩容连续数组，Map 使用开放寻址哈希表。系统库仍可能为 I/O 等操作分配内存。大对象复制会增加开销，过深递归或过大局部数组可能耗尽栈。尚无自定义模块和语言级并发。可通过 `--cache-dir` 启用前端增量编译。当前适合验证语法与执行模型。
+生成的程序没有语言级 GC。局部值和定长数组字面量使用自动存储期，字符串字面量使用静态数据。动态数组、共享对象、拼接产生的字符串和集合的底层存储使用受管堆，原生后端通过 Darwin `mmap`/`munmap` 和自维护的引用计数清理。List 使用可扩容连续数组，Map 使用开放寻址哈希表。大对象复制会增加开销，过深递归或过大局部数组可能耗尽栈。尚无自定义模块和语言级并发。可通过 `--cache-dir` 启用前端增量编译。当前适合验证语法与执行模型。
 
 ## 验证与测速
 
@@ -392,6 +396,7 @@ void main() {
 go test -count=1 ./...
 go test -count=1 -run TestNativeObject ./...
 go test -count=1 -run 'TestNative(Aggregate|Feature|Shared|Collection|Mixed|Empty|List)' ./...
+go test -count=1 -run 'TestNative(Executable|EmitExecutable|DirectBuild)' ./...
 go test -count=1 -run 'TestNative(Time|File|Std|Examples)' ./...
 go vet ./...
 QIU_SANITIZE=1 go test -count=1 ./...
@@ -412,9 +417,9 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 
 [共享对象 IR 测试](ir_shared_test.go) 检查 `shared.new`、`shared.alias` 和 `shared.guard` 的只读访问、引用计数与失败清理。含嵌套共享的循环 10,000 轮，累计分配 35,000 次、增加共享引用 5,000 次、同时存活峰值 4 个、退出时为 0。短用例逐一模拟 5 个分配点失败，含字符串字段的返回用例模拟 3 个分配点，退出时存活分配均为 0。校验器还会拒绝写入共享字段、把普通值当作共享别名、未登记清理或遗漏释放。
 
-[原生目标文件测试](native_test.go) 覆盖 AArch64 指令编码、Mach-O 结构、确定性输出、标量函数、递归、短路、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组与字节数组调整大小、字符串方法与 UTF-8 错误、类和泛型复制、集合写时复制、共享对象、混合参数、边界诊断行号、逐分配点失败注入以及与 C 基线一致的分配/保留/峰值计数。原生执行用例需要 macOS arm64，其他平台跳过链接执行。
+[原生目标文件测试](native_test.go) 覆盖 AArch64 指令编码、Mach-O 结构、确定性输出、标量函数、递归、短路、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组与字节数组调整大小、字符串方法与 UTF-8 错误、类和泛型复制、集合写时复制、共享对象、混合参数、边界诊断行号、逐分配点失败注入以及与 C 基线一致的分配/保留/峰值计数；[独立可执行文件测试](native_exec_test.go) 覆盖 `MH_EXECUTE` 段与加载命令、确定性输出、内置 ad-hoc 签名页哈希、无声明动态库/符号表、跨页字符串重定位、`emit-exe`/`build`/`run` CLI、缓存统计、退出码穿透，以及伪造 `CC` 和空 `PATH` 下的无外部工具构建。原生执行用例需要 macOS arm64，其他平台跳过执行。
 
-[平台层原生测试](native_platform_test.go) 覆盖 `now`、文件读写与追加、缺失/非法 UTF-8 和 UTF-8 边界、`QIU_IO_FAULT` 六类故障、逐分配点失败注入、全量示例与跨模块标准库差分，逐项对照 C 后端的输出、诊断、退出码和分配/保留/存活/峰值计数；同样需要 macOS arm64 链接执行。
+[平台层原生测试](native_platform_test.go) 覆盖 `now`、文件读写与追加、缺失/非法 UTF-8 和 UTF-8 边界、`QIU_IO_FAULT` 六类故障、逐分配点失败注入、全量示例与跨模块标准库差分，逐项对照 C 后端的输出、诊断、退出码和分配/保留/存活/峰值计数；同样需要 macOS arm64 执行。
 
 [原生调用 IR 测试](ir_native_test.go) 覆盖 `now()` 与文件读写、追加和多字节分块传输，原生函数与普通函数的嵌套调用，`mut Result<String>` 与 `mut byte[]` 参数，临时返回值清理，文件错误、提前返回和逐分配点失败注入。测试还检查生成 C 的原生调用行号参数、全部示例的 `emit-ir` 输出不含 `legacy`，并对比包含原生调用的新旧路径输出、退出码和内存计数；`now()` 只检查确定性布尔结果，不比较时间戳值。
 
@@ -456,7 +461,7 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 
 ### 既有单程序基准
 
-Go 基准只测进程内前端和 C 生成。`bench.py` 测完整命令，每项预热 1 次后取 10 次中位数。一次本机记录（Apple M4、macOS、Apple Clang 21，使用 points.qiu）如下。
+Go 基准只测进程内前端和 C 生成。`bench.py` 测完整命令，每项预热 1 次后取 10 次中位数。以下为引入直接 Mach-O 可执行文件前的 C 过渡路径历史记录（Apple M4、macOS、Apple Clang 21，使用 points.qiu）：
 
 | 项目 | 结果 |
 | --- | ---: |

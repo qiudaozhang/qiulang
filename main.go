@@ -6,10 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|emit-obj|run|build 文件.qiu [ -o 输出路径 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
 	if err := cli(os.Args[1:]); err != nil {
@@ -48,6 +49,35 @@ func cacheCLI(args []string) error {
 	return nil
 }
 
+// checkedProgramCLI runs the common complete frontend check used by all
+// native build outputs. Cache write failures are reported like the C path and
+// never discard the checked program.
+func checkedProgramCLI(path, src, cacheDir string, stats bool) (*CheckedProgram, error) {
+	if cacheDir == "" {
+		return CheckProgram(path, src, DefaultBuildContext(), DefaultGlobalResources())
+	}
+	program, counts, checkErr := (ModuleCache{Dir: cacheDir}).Check(path, src, DefaultBuildContext(), DefaultGlobalResources())
+	if program == nil {
+		return nil, checkErr
+	}
+	if checkErr != nil {
+		fmt.Fprintln(os.Stderr, checkErr)
+	}
+	if stats {
+		fmt.Fprintf(os.Stderr, "cache exact=%t reused=%d checked=%d\n", counts.Exact, len(counts.Reused), len(counts.Checked))
+	}
+	return program, nil
+}
+
+func writeFileMode(path string, data []byte, mode os.FileMode) error {
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
+func nativeHost() bool { return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" }
+
 func cli(args []string) error {
 	if len(args) > 0 && args[0] == "cache" {
 		return cacheCLI(args[1:])
@@ -61,7 +91,7 @@ func cli(args []string) error {
 	}
 	mode, path := args[0], args[1]
 	switch mode {
-	case "check", "emit-ir", "emit-c", "emit-obj", "build", "run":
+	case "check", "emit-ir", "emit-c", "emit-obj", "emit-exe", "build", "run":
 	default:
 		return errors.New(usage)
 	}
@@ -79,9 +109,9 @@ func cli(args []string) error {
 			cacheDir = args[i]
 		case args[i] == "--cache-stats":
 			stats = true
-		case args[i] == "--release" && (mode == "build" || mode == "run"):
+		case args[i] == "--release" && (mode == "build" || mode == "run" || mode == "emit-exe"):
 			opt = "-O2"
-		case args[i] == "-o" && (mode == "build" || mode == "emit-obj") && i+1 < len(args):
+		case args[i] == "-o" && (mode == "build" || mode == "emit-obj" || mode == "emit-exe") && i+1 < len(args):
 			i++
 			out = args[i]
 		default:
@@ -95,35 +125,68 @@ func cli(args []string) error {
 	if err != nil {
 		return err
 	}
-	if mode == "emit-obj" {
-		var program *CheckedProgram
-		var checkErr error
-		if cacheDir == "" {
-			program, err = CheckProgram(path, string(src), DefaultBuildContext(), DefaultGlobalResources())
-		} else {
-			var counts CacheStats
-			program, counts, checkErr = (ModuleCache{Dir: cacheDir}).Check(path, string(src), DefaultBuildContext(), DefaultGlobalResources())
-			if program == nil {
-				return checkErr
-			}
-			if checkErr != nil {
-				fmt.Fprintln(os.Stderr, checkErr)
-			}
-			if stats {
-				fmt.Fprintf(os.Stderr, "cache exact=%t reused=%d checked=%d\n", counts.Exact, len(counts.Reused), len(counts.Checked))
-			}
-		}
+	if mode == "emit-obj" || mode == "emit-exe" {
+		program, err := checkedProgramCLI(path, string(src), cacheDir, stats)
 		if err != nil {
 			return err
 		}
 		if out == "" || strings.HasSuffix(out, ".qiu") {
 			return fmt.Errorf("无效输出路径 %q", out)
 		}
-		object, err := program.Object()
+		if mode == "emit-obj" {
+			object, err := program.Object()
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(out, object, 0644)
+		}
+		executable, err := program.Executable()
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(out, object, 0644)
+		return writeFileMode(out, executable, 0755)
+	}
+	if (mode == "build" || mode == "run") && nativeHost() {
+		program, err := checkedProgramCLI(path, string(src), cacheDir, stats)
+		if err != nil {
+			return err
+		}
+		executable, err := program.Executable()
+		if err != nil {
+			return err
+		}
+		dir := ""
+		if mode == "build" {
+			if out == "" || strings.HasSuffix(out, ".qiu") {
+				return fmt.Errorf("无效输出路径 %q", out)
+			}
+			self, _ := os.Executable()
+			compiler, _ := os.Stat(self)
+			if f, e := os.Lstat(out); e == nil && (!f.Mode().IsRegular() || f.Mode()&0111 == 0 || os.SameFile(f, compiler)) {
+				return fmt.Errorf("拒绝覆盖 %s", out)
+			}
+			dir = filepath.Dir(out)
+		}
+		tmp, err := os.MkdirTemp(dir, ".qiu-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		bin := filepath.Join(tmp, "program")
+		if err := writeFileMode(bin, executable, 0755); err != nil {
+			return err
+		}
+		if mode == "build" {
+			if err := os.Rename(bin, out); err != nil {
+				return err
+			}
+			return os.Chmod(out, 0755)
+		}
+		cmd := exec.Command(bin)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
 	}
 	output := outputC
 	if mode == "emit-ir" {
