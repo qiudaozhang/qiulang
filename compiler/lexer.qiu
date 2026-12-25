@@ -1,0 +1,575 @@
+// Qiu implementation of the compiler lexer. It mirrors the Go frontend's
+// text/scanner configuration: Go identifiers, double-quoted strings with Go
+// escapes, skipped // and /* */ comments, ASCII digits merged into Int tokens,
+// two-character operators, and the same byte offsets and rune-based columns.
+//
+// The public entry points take raw bytes so invalid UTF-8 is reported at its
+// source position instead of being rejected by the file loader.
+
+class Token {
+    String file;
+    int kind;
+    int line;
+    int column;
+    int offset;
+    String text;
+}
+
+class LexResult {
+    bool ok;
+    String file;
+    List<Token> tokens;
+    int line;
+    int column;
+    int offset;
+    String message;
+}
+
+// Named scanner token kinds, matching Go's text/scanner constants.
+int kindEOF() { return -1; }
+int kindIdent() { return -2; }
+int kindInt() { return -3; }
+int kindString() { return -6; }
+
+class _State {
+    int index;
+    int line;
+    int column;
+    int lastLineLen;
+    int lastCharLen;
+    int ch;
+    bool failed;
+    int errLine;
+    int errColumn;
+    int errOffset;
+    String errMessage;
+    int posLine;
+    int posColumn;
+    int posOffset;
+    int tmpRune;
+    int tmpWidth;
+}
+
+_State _newState() {
+    return _State(0, 1, 0, 0, 0, -2, false, 0, 0, 0, "", 0, 0, 0, 0, 0);
+}
+
+void _fail(mut _State st, String message) {
+    if (st.failed) { return; }
+    st.failed = true;
+    st.errMessage = message;
+    if (st.posLine > 0) {
+        st.errLine = st.posLine;
+        st.errColumn = st.posColumn;
+        st.errOffset = st.posOffset;
+        return;
+    }
+    st.errOffset = st.index - st.lastCharLen;
+    if (st.column > 0) {
+        st.errLine = st.line;
+        st.errColumn = st.column;
+    } else {
+        if (st.lastLineLen > 0) {
+            st.errLine = st.line - 1;
+            st.errColumn = st.lastLineLen;
+        } else {
+            st.errLine = 1;
+            st.errColumn = 1;
+        }
+    }
+}
+
+// Decode one UTF-8 sequence at st.index into tmpRune/tmpWidth. Invalid,
+// overlong, surrogate and out-of-range sequences yield U+FFFD with width 1.
+void _decode(byte[] src, mut _State st) {
+    int n = src.length;
+    int i = st.index;
+    int b0 = src[i];
+    if (b0 < 128) {
+        st.tmpRune = b0;
+        st.tmpWidth = 1;
+        return;
+    }
+    if (b0 < 194) {
+        st.tmpRune = 65533;
+        st.tmpWidth = 1;
+        return;
+    }
+    if (b0 < 224) {
+        if (i + 1 >= n) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        int b1 = src[i + 1];
+        if (b1 < 128 || b1 >= 192) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        st.tmpRune = (b0 - 192) * 64 + (b1 - 128);
+        st.tmpWidth = 2;
+        return;
+    }
+    if (b0 < 240) {
+        if (i + 1 >= n) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        int b1 = src[i + 1];
+        if (b1 < 128 || b1 >= 192) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        if ((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160)) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        if (i + 2 >= n) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        int b2 = src[i + 2];
+        if (b2 < 128 || b2 >= 192) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        st.tmpRune = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+        st.tmpWidth = 3;
+        return;
+    }
+    if (b0 < 245) {
+        if (i + 1 >= n) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        int b1 = src[i + 1];
+        if (b1 < 128 || b1 >= 192) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        if ((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144)) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        if (i + 2 >= n) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        int b2 = src[i + 2];
+        if (b2 < 128 || b2 >= 192) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        if (i + 3 >= n) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        int b3 = src[i + 3];
+        if (b3 < 128 || b3 >= 192) {
+            st.tmpRune = 65533;
+            st.tmpWidth = 1;
+            return;
+        }
+        st.tmpRune = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+        st.tmpWidth = 4;
+        return;
+    }
+    st.tmpRune = 65533;
+    st.tmpWidth = 1;
+}
+
+int _readNext(byte[] src, mut _State st) {
+    if (st.failed) { return -1; }
+    if (st.index >= src.length) {
+        if (st.lastCharLen > 0) {
+            st.column = st.column + 1;
+            st.lastCharLen = 0;
+        }
+        return -1;
+    }
+    int ch = 0;
+    int width = 1;
+    int b0 = src[st.index];
+    if (b0 < 128) {
+        ch = b0;
+    } else {
+        _decode(src, st);
+        ch = st.tmpRune;
+        width = st.tmpWidth;
+        if (ch == 65533 && width == 1) {
+            st.index = st.index + 1;
+            st.lastCharLen = 1;
+            st.column = st.column + 1;
+            _fail(st, "invalid UTF-8 encoding");
+            return ch;
+        }
+    }
+    st.index = st.index + width;
+    st.lastCharLen = width;
+    st.column = st.column + 1;
+    if (ch == 0) {
+        _fail(st, "invalid character NUL");
+        return ch;
+    }
+    if (ch == 10) {
+        st.line = st.line + 1;
+        st.lastLineLen = st.column;
+        st.column = 0;
+    }
+    return ch;
+}
+
+int _peek(byte[] src, mut _State st) {
+    if (st.failed) { return -1; }
+    if (st.ch == -2) {
+        st.ch = _readNext(src, st);
+        if (st.failed) { return st.ch; }
+        if (st.ch == 65279) {
+            st.ch = _readNext(src, st);
+        }
+    }
+    return st.ch;
+}
+
+int _nextChar(byte[] src, mut _State st) {
+    st.posLine = 0;
+    int ch = _peek(src, st);
+    if (st.failed) { return ch; }
+    if (ch != -1) {
+        int next = _readNext(src, st);
+        if (!st.failed) { st.ch = next; }
+    }
+    return ch;
+}
+
+bool _isWhitespace(int ch) {
+    return ch == 9 || ch == 10 || ch == 13 || ch == 32;
+}
+
+int _lowerAscii(int ch) {
+    if (ch >= 65 && ch <= 90) { return ch + 32; }
+    return ch;
+}
+
+int _digitVal(int ch) {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    int lower = _lowerAscii(ch);
+    if (lower >= 97 && lower <= 102) { return lower - 97 + 10; }
+    return 16;
+}
+
+int _tableCharValue(int ch) {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 65 && ch <= 90) { return ch - 55; }
+    if (ch >= 97 && ch <= 122) { return ch - 61; }
+    if (ch == 45) { return 62; }
+    return 63;
+}
+
+// Unicode range tables are generated from Go's unicode.IsLetter and
+// unicode.IsDigit (Go 1.27.1, Unicode 17.0.0). Each inclusive [lo, hi] pair is
+// stored as two 21-bit values in five base-64 characters.
+int _tableValue(String table, int index) {
+    int pos = index * 5;
+    int value = 0;
+    int i = 0;
+    while (i < 5) {
+        value = value * 64 + _tableCharValue(table.byteAt(pos + i));
+        i = i + 1;
+    }
+    return value;
+}
+
+bool _inTable(String table, int count, int r) {
+    int lo = 0;
+    int hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int start = _tableValue(table, mid * 2);
+        int end = _tableValue(table, mid * 2 + 1);
+        if (r < start) {
+            hi = mid;
+        } else {
+            if (r > end) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool _isLetter(int r) {
+    if (r < 128) {
+        return (r >= 65 && r <= 90) || (r >= 97 && r <= 122);
+    }
+    if (r > 1114111) { return false; }
+    return _inTable("000110001Q0001X0001w0002g0002g0002r0002r0002w0002w000300003M0003O0003s0003u000B1000B6000BH000BW000Ba000Bi000Bi000Bk000Bk000Dm000Dq000Ds000Dt000Dw000Dz000D_000D_000E6000E6000E8000EA000EC000EC000EE000EX000EZ000Fr000Ft000I1000IA000Kl000Kn000LM000LP000LP000LW000M8000NG000Ng000Nl000No000OW000PA000Pk000Pl000Pn000RJ000RL000RL000Rb000Rc000Rk000Rl000Rw000Ry000R_000R_000SG000SG000SI000Sl000TD000Ub000Un000Un000VA000Vg000Vq000Vr000Vw000Vw000W0000WL000WQ000WQ000Wa000Wa000We000We000X0000XO000XW000Xg000Xm000Y7000Y9000YF000YW000Z9000a4000av000az000az000bG000bG000bO000bX000bn000c0000c5000cC000cF000cG000cJ000ce000cg000cm000co000co000cs000cv000cz000cz000dE000dE000dS000dT000dV000dX000dm000dn000dy000dy000e5000eA000eF000eG000eJ000ee000eg000em000eo000ep000er000es000eu000ev000fP000fS000fU000fU000fo000fq000g5000gD000gF000gH000gJ000ge000gg000gm000go000gp000gr000gv000gz000gz000hG000hG000hW000hX000hv000hv000i5000iC000iF000iG000iJ000ie000ig000im000io000ip000ir000iv000iz000iz000jS000jT000jV000jX000jn000jn000k3000k3000k5000kA000kE000kG000kI000kL000kP000kQ000kS000kS000kU000kV000kZ000ka000ke000kg000kk000kv000lG000lG000m5000mC000mE000mG000mI000me000mg000mv000mz000mz000nO000nQ000nS000nT000nW000nX000o0000o0000o5000oC000oE000oG000oI000oe000og000op000or000ov000oz000oz000pS000pU000pW000pX000pn000po000q4000qC000qE000qG000qI000qw000qz000qz000rE000rE000rK000rM000rV000rX000rw000r_000s5000sM000sQ000sn000sp000sx000sz000sz000t0000t6000u1000um000uo000up000v0000v6000w1000w2000w4000w4000w6000wA000wC000wZ000wb000wb000wd000wm000wo000wp000wz000wz000x0000x4000x6000x6000xS000xV000y0000y0000z0000z7000z9000zi000-8000-C001000010g0010_0010_0011G0011L0011Q0011T0011X0011X0011b0011c0011k0011m0011r001210012E0012E0012W0013500137001370013D0013D0013G0013w0013y001980019A0019D0019G0019M0019O0019O0019Q0019T0019W001A8001AA001AD001AG001Am001Ao001Ar001Au001A-001B0001B0001B2001B5001B8001BM001BO001CG001CI001CL001CO001DQ001E0001EF001EW001Fr001Fu001Fz001G1001Pi001Pl001P_001Q1001QQ001QW001Rg001Rn001Ru001S0001SH001SV001Sn001T0001TH001TW001Ti001Tk001Tm001U0001Up001VN001VN001VS001VS001WW001Xu001Y0001Y4001Y7001Ye001Yg001Yg001Ym001Zr001a0001aU001bG001bj001bm001bq001c0001ch001cm001d9001e0001eM001eW001fK001gd001gd001i5001ip001j5001jC001k3001kW001kk001kl001kw001lb001m0001mZ001nD001nF001nQ001nz001o0001oA001oG001ow001oz001o_001pf001pi001pk001pp001pr001ps001pw001pw001q0001s_001u0001yL001yO001yT001yW001z5001z8001zD001zG001zN001zP001zP001zR001zR001zT001zT001zV001zz001-0001-q001-s001-y001--001--001_2001_4001_6001_C001_G001_J001_M001_R001_W001_i001_o001_q001_s001_y0021n0021n0021_0021_0022G0022S002420024200247002470024A0024J0024L0024L0024P0024T0024a0024a0024c0024c0024e0024e0024g0024j0024l0024v0024y0024_00255002590025E0025E0026300264002m0002pa002ph002pk002po002pp002q0002qb002qd002qd002qj002qj002qm002rd002rl002rl002s0002sM002sW002sc002se002sk002sm002ss002su002s-002t0002t6002t8002tE002tG002tM002tO002tU002ul002ul00305003060030n0030r0030x0030y003110032M0032T0032V0032X0033w0033y0033_003450034l0034n0036E0036W0036_0037m0037_003G0004s_004u000AIC00AJG00AJz00AK000AOC00AOG00AOV00AOg00AOh00AP000APk00AP_00AQT00AQW00ARb00ASN00ASV00ASY00AU800AUB00AVS00AVn00AW100AW300AW500AW700AWA00AWC00AWY00AX000AXp00AY200AYp00AZo00AZt00AZx00AZx00AZz00AZ-00AaA00Aab00Aam00Ab600AbW00Aby00Ac400Aco00AdF00AdF00AdW00Ada00Adc00Adl00Adw00Ad-00Ae000Aee00Af000Af200Af400AfB00AfW00Afs00Afw00Afw00Af-00Agl00Agn00Agn00Agr00Ags00Agv00Agz00Ah000Ah000Ah200Ah200AhR00AhT00AhW00Ahg00Aho00Ahq00Ai100Ai600Ai900AiE00AiH00AiM00AiW00Aic00Aie00Aik00Aim00AjQ00AjS00Ajf00Ajm00AlY00Am000DUZ00DUm00DV600DVB00DVx00Fa000Ffj00Ffm00FhP00Fi000Fi600FiJ00FiN00FiT00FiT00FiV00Fie00Fig00Fis00Fiu00Fiy00Fi-00Fi-00Fj000Fj100Fj300Fj400Fj600Fkn00FlJ00Fqz00FrG00FsF00FsI00Ft700Ftm00Ftx00Fvm00Fvq00Fvs00Fxy00FyX00Fyw00Fz100FzQ00Fzc00F--00F_200F_700F_A00F_F00F_I00F_N00F_Q00F_S00G0000G0B00G0D00G0c00G0e00G0w00G0y00G0z00G0_00G1D00G1G00G1T00G2000G3w00GA000GAS00GAW00GBG00GC000GCV00GCj00GD000GD200GD900GDG00GDr00GE000GET00GEW00GF300GF800GFF00GG000GIT00GIm00GJJ00GJO00GJx00GK000GKd00GKm00GLZ00GLm00GLw00GLy00GMA00GMC00GMI00GMK00GML00GMN00GMX00GMZ00GMn00GMp00GMv00GMx00GMy00GN000GNp00GO000GSs00GT000GTL00GTW00GTd00GU000GU500GU700GUm00GUo00GUw00GW000GW500GW800GW800GWA00GWr00GWt00GWu00GWy00GWy00GW_00GXL00GXW00GXs00GY000GYU00GZW00GZo00GZq00GZr00Ga000GaL00GaW00Gav00Gb000GbP00Gc000Gct00Gc-00Gc_00Ge000Ge000GeG00GeJ00GeL00GeN00GeP00Ger00GfW00Gfy00Gg000GgS00Gh000Gh700Gh900Gha00Gi000Gir00Gj000GjL00GjW00Gjo00Gk000GkH00Gm000Gn800Go000Goo00Gp000Gpo00Gq000GqZ00GrA00Grb00Grl00Gs500Gw000Gwf00Gwm00Gwn00Gx200Gx700Gy000GyS00Gyd00Gyd00Gym00Gz500Gzm00G-100G-m00G_400G_W00G_s00H0300H0t00H1n00H1o00H1r00H1r00H2300H2l00H3G00H3e00H4300H4c00H5400H5400H5700H5700H5G00H5o00H5s00H5s00H6300H6o00H7100H7400H7Q00H7Q00H7S00H7S00H8000H8H00H8J00H8h00H8_00H9000HA000HA600HA800HA800HAA00HAD00HAF00HAT00HAV00HAe00HAm00HBU00HC500HCC00HCF00HCG00HCJ00HCe00HCg00HCm00HCo00HCp00HCr00HCv00HCz00HCz00HDG00HDG00HDT00HDX00HE000HE900HEB00HEB00HEE00HEE00HEG00HEr00HEt00HEt00HFH00HFH00HFJ00HFJ00HG000HGq00HH700HHA00HHV00HHX00HI000HIl00HJ400HJ500HJ700HJ700HM000HMk00HNO00HNR00HO000HOl00HP400HP400HQ000HQg00HQu00HQu00HS000HSQ00HT000HT600HW000HWh00HYW00HZV00HZ_00Ha600Ha900Ha900HaC00HaJ00HaL00HaM00HaO00Hal00Ha_00Ha_00Hb100Hb100HcW00Hcd00Hcg00HdG00HdX00HdX00HdZ00HdZ00He000He000HeB00Heo00Hew00Hew00HfG00HfG00HfS00Hg900HgT00HgT00Hgm00Hhu00Hl000HlW00Hm000Hm800HmA00Hmk00Hn000Hn000Hno00HoF00Hq000Hq600Hq800Hq900HqB00Hqm00Hr600Hr600HrW00Hrb00Hrd00Hre00Hrg00Hs900HsO00HsO00Hsm00HtR00HxW00Hxo00Hy200Hy200Hy400HyG00HyI00Hyp00H-m00H-m00I0000IEP00II000IL300I-G00I_m00J0000JGl00JH100JH600JHW00KFw00KG000KP600M4000M4T00MW000Meu00Mf000MfU00Mfm00Mg-00MhG00Mhj00Mi000Mil00Mj000Mj300MjZ00Mjt00Mjz00MkF00Mr000Mri00Mv000Mv_00MwW00Mwu00Mwx00MxJ00My000MzA00MzG00MzG00M-J00M-V00M_W00M_X00M_Z00M_Z00M_o00M_p00N0000OpL00Op_00OqU00Os000Oto00Q_m00Q_p00Q_r00Q_x00Q_z00Q_-00R0000R4Y00R4o00R4o00R5G00R5I00R5L00R5L00R5a00R5d00R5m00RBx00Rm000Rng00Rnm00Rny00Ro000Ro800RoG00RoP00TG000THK00THM00TIS00TIU00TIV00TIY00TIY00TIb00TIc00TIf00TIi00TIk00TIv00TIx00TIx00TIz00TJ300TJ500TK500TK700TKA00TKD00TKK00TKM00TKS00TKU00TKv00TKx00TK-00TL000TL400TL600TL600TLA00TLG00TLI00TQb00TQe00TR000TR200TRQ00TRS00TRw00TRy00TSK00TSM00TSq00TSs00TTE00TTG00TTk00TTm00TU800TUA00TUe00TUg00TV200TV400TVB00Ty000TyU00Tyb00Tyg00U0m00U1j00U4000U4i00U4t00U4z00U5E00U5E00UAG00UAj00UB000UBh00UJG00UJh00UNG00UNj00UNm00UNm00UR000URU00URW00URY00URa00URb00URd00URj00URm00URq00UR-00UR_00UVW00UVc00UVe00UVh00UVj00UVk00UVm00UV-00UW000UZ400Ua000Ub300UbB00UbB00Uu000Uu300Uu500UuV00UuX00UuY00Uua00Uua00Uud00Uud00Uuf00Uuo00Uuq00Uut00Uuv00Uuv00Uux00Uux00Uv200Uv200Uv700Uv700Uv900Uv900UvB00UvB00UvD00UvF00UvH00UvI00UvK00UvK00UvN00UvN00UvP00UvP00UvR00UvR00UvT00UvT00UvV00UvV00UvX00UvY00Uva00Uva00Uvd00Uvg00Uvi00Uvo00Uvq00Uvt00Uvv00Uvy00Uv-00Uv-00Uw000Uw900UwB00UwR00UwX00UwZ00Uwb00Uwf00Uwh00Uwx00W0000gRV00gS000hWT00hWW00iwj00iwm00klW00klm00kvT00lW000leT00m0000nDA00nDG00pHv", 684, r);
+}
+
+bool _isDigit(int r) {
+    if (r < 128) { return r >= 48 && r <= 57; }
+    if (r > 1114111) { return false; }
+    return _inTable("0000m0000v000PW000Pf000Rm000Rv000V0000V9000bc000bl000dc000dl000fc000fl000hc000hl000jc000jl000lc000ll000nc000nl000pc000pl000rc000rl000tc000tl000vG000vP000xG000xP000yW000yf00110001190012G0012P001VW001Vf001WG001WP001b6001bF001dG001dP001g0001g9001gG001gP001jG001jP001km001kv001n0001n9001nG001nP00AOW00AOf00AZG00AZP00Aa000Aa900AdG00AdP00Adm00Adv00AfG00AfP00Alm00Alv00FyG00FyP00GIW00GIf00Gqm00Gqv00Gr000Gr900H1c00H1l00H3m00H3v00H4s00H4_00H7G00H7P00HBm00HBv00HHG00HHP00HJG00HJP00HPG00HPP00HR000HR900HRG00HRZ00HSm00HSv00HZW00HZf00HbG00HbP00Hlm00Hlv00HnG00HnP00HrG00HrP00HsW00Hsf00HtW00Htf00HzG00HzP00M4m00M4v00MfW00Mff00Mh000Mh900MjG00MjP00Mrm00Mrv00Spm00Spv00TVE00TV_00U5000U5900UBm00UBv00UJm00UJv00UNn00UNw00UbG00UbP00Vlm00Vlv", 72, r);
+}
+
+bool _isIdentRune(int ch, int i) {
+    if (ch == -1) { return false; }
+    if (ch == 95) { return true; }
+    if (_isLetter(ch)) { return true; }
+    return i > 0 && _isDigit(ch);
+}
+
+int _scanIdentifier(byte[] src, mut _State st) {
+    int ch = _readNext(src, st);
+    int i = 1;
+    while (!st.failed && _isIdentRune(ch, i)) {
+        ch = _readNext(src, st);
+        i = i + 1;
+    }
+    return ch;
+}
+
+int _scanDigits(byte[] src, mut _State st, int ch, int base, int n) {
+    int c = ch;
+    int left = n;
+    while (left > 0 && _digitVal(c) < base) {
+        c = _readNext(src, st);
+        if (st.failed) { return c; }
+        left = left - 1;
+    }
+    if (left > 0) { _fail(st, "invalid char escape"); }
+    return c;
+}
+
+int _scanEscape(byte[] src, mut _State st) {
+    int ch = _readNext(src, st);
+    if (st.failed) { return ch; }
+    if (ch == 97 || ch == 98 || ch == 102 || ch == 110 || ch == 114
+        || ch == 116 || ch == 118 || ch == 92 || ch == 34) {
+        return _readNext(src, st);
+    }
+    if (ch >= 48 && ch <= 55) {
+        return _scanDigits(src, st, ch, 8, 3);
+    }
+    if (ch == 120) {
+        int d = _readNext(src, st);
+        if (st.failed) { return d; }
+        return _scanDigits(src, st, d, 16, 2);
+    }
+    if (ch == 117) {
+        int d = _readNext(src, st);
+        if (st.failed) { return d; }
+        return _scanDigits(src, st, d, 16, 4);
+    }
+    if (ch == 85) {
+        int d = _readNext(src, st);
+        if (st.failed) { return d; }
+        return _scanDigits(src, st, d, 16, 8);
+    }
+    _fail(st, "invalid char escape");
+    return ch;
+}
+
+void _scanString(byte[] src, mut _State st) {
+    int ch = _readNext(src, st);
+    while (!st.failed && ch != 34) {
+        if (ch == 10 || ch < 0) {
+            _fail(st, "literal not terminated");
+            return;
+        }
+        if (ch == 92) {
+            ch = _scanEscape(src, st);
+        } else {
+            ch = _readNext(src, st);
+        }
+    }
+}
+
+int _scanComment(byte[] src, mut _State st, int ch) {
+    if (ch == 47) {
+        int c = _readNext(src, st);
+        while (!st.failed && c != 10 && c >= 0) {
+            c = _readNext(src, st);
+        }
+        return c;
+    }
+    int c = _readNext(src, st);
+    while (!st.failed) {
+        if (c < 0) {
+            _fail(st, "comment not terminated");
+            return c;
+        }
+        int prev = c;
+        c = _readNext(src, st);
+        if (st.failed) { return c; }
+        if (prev == 42 && c == 47) {
+            return _readNext(src, st);
+        }
+    }
+    return c;
+}
+
+String _sliceText(byte[] src, int start, int end) {
+    int n = end - start;
+    if (n <= 0) { return ""; }
+    byte[] out = new byte[n];
+    int i = 0;
+    while (i < n) {
+        out[i] = src[start + i];
+        i = i + 1;
+    }
+    return String(out);
+}
+
+LexResult _lexError(String file, _State st) {
+    List<Token> none = [];
+    return LexResult(false, file, none, st.errLine, st.errColumn, st.errOffset, st.errMessage);
+}
+
+LexResult lexBytes(String file, byte[] src) {
+    _State st = _newState();
+    List<Token> tokens = [];
+    int ch = _peek(src, st);
+    if (st.failed) { return _lexError(file, st); }
+    while (true) {
+        ch = st.ch;
+        st.posLine = 0;
+        bool ready = false;
+        int kind = 0;
+        int tokOffset = 0;
+        int tokLine = 0;
+        int tokColumn = 0;
+        while (!ready && !st.failed) {
+            while (!st.failed && _isWhitespace(ch)) {
+                ch = _readNext(src, st);
+            }
+            if (st.failed) {
+                ready = true;
+            } else {
+                tokOffset = st.index - st.lastCharLen;
+                if (st.column > 0) {
+                    tokLine = st.line;
+                    tokColumn = st.column;
+                } else {
+                    tokLine = st.line - 1;
+                    tokColumn = st.lastLineLen;
+                }
+                st.posOffset = tokOffset;
+                st.posLine = tokLine;
+                st.posColumn = tokColumn;
+                bool skipped = false;
+                if (!ready && _isIdentRune(ch, 0)) {
+                    kind = -2;
+                    ch = _scanIdentifier(src, st);
+                    ready = true;
+                }
+                if (!ready && ch >= 48 && ch <= 57) {
+                    kind = ch;
+                    ch = _readNext(src, st);
+                    ready = true;
+                }
+                if (!ready && ch == -1) {
+                    kind = -1;
+                    ready = true;
+                }
+                if (!ready && ch == 34) {
+                    _scanString(src, st);
+                    if (!st.failed) {
+                        kind = -6;
+                        ch = _readNext(src, st);
+                        ready = true;
+                    }
+                }
+                if (!ready && ch == 47) {
+                    ch = _readNext(src, st);
+                    if (!st.failed && (ch == 47 || ch == 42)) {
+                        ch = _scanComment(src, st, ch);
+                        skipped = true;
+                    } else {
+                        kind = 47;
+                        ready = true;
+                    }
+                }
+                if (!ready && !skipped) {
+                    kind = ch;
+                    ch = _readNext(src, st);
+                    ready = true;
+                }
+            }
+        }
+        if (st.failed) { return _lexError(file, st); }
+        st.ch = ch;
+        int start = tokOffset;
+        int end = st.index - st.lastCharLen;
+        if (kind >= 48 && kind <= 57) {
+            bool moreDigits = true;
+            while (!st.failed && moreDigits) {
+                int p = _peek(src, st);
+                if (st.failed) {
+                    moreDigits = false;
+                } else {
+                    if (p >= 48 && p <= 57) {
+                        _nextChar(src, st);
+                    } else {
+                        moreDigits = false;
+                    }
+                }
+            }
+            if (st.failed) { return _lexError(file, st); }
+            kind = -3;
+            end = st.index - st.lastCharLen;
+        } else {
+            if (kind > 0) {
+                int p = _peek(src, st);
+                if (st.failed) { return _lexError(file, st); }
+                bool merge = false;
+                if (kind == 61 && p == 61) { merge = true; }
+                if (kind == 33 && p == 61) { merge = true; }
+                if (kind == 60 && p == 61) { merge = true; }
+                if (kind == 62 && p == 61) { merge = true; }
+                if (kind == 38 && p == 38) { merge = true; }
+                if (kind == 124 && p == 124) { merge = true; }
+                if (merge) {
+                    _nextChar(src, st);
+                    if (st.failed) { return _lexError(file, st); }
+                    end = st.index - st.lastCharLen;
+                }
+            }
+        }
+        String text = "";
+        if (kind != -1) {
+            text = _sliceText(src, start, end);
+        }
+        tokens.add(Token(file, kind, tokLine, tokColumn, tokOffset, text));
+        if (kind == -1) {
+            return LexResult(true, file, tokens, 0, 0, 0, "");
+        }
+    }
+    List<Token> none = [];
+    return LexResult(false, file, none, 0, 0, 0, "");
+}
+
+LexResult lexSource(String file, String source) {
+    int n = source.byteLength;
+    byte[] bytes = new byte[n];
+    int i = 0;
+    while (i < n) {
+        bytes[i] = source.byteAt(i);
+        i = i + 1;
+    }
+    return lexBytes(file, bytes);
+}

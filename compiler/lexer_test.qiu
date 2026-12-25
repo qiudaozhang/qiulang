@@ -1,0 +1,223 @@
+import std.test;
+import local.lexer;
+
+List<String> _texts(LexResult result) {
+    List<String> out = [];
+    int i = 0;
+    while (i < result.tokens.length) {
+        out.add(result.tokens[i].text);
+        i = i + 1;
+    }
+    return out;
+}
+
+void testKindConstants() {
+    expectInt(kindEOF(), -1, "EOF kind");
+    expectInt(kindIdent(), -2, "Ident kind");
+    expectInt(kindInt(), -3, "Int kind");
+    expectInt(kindString(), -6, "String kind");
+}
+
+void testEmptyAndWhitespace() {
+    LexResult empty = lexSource("empty.qiu", "");
+    expect(empty.ok, "empty source lexes");
+    expectInt(empty.tokens.length, 1, "only EOF");
+    Token eof = empty.tokens[0];
+    expectInt(eof.kind, -1, "EOF kind");
+    expectInt(eof.line, 0, "empty EOF line");
+    expectInt(eof.column, 0, "empty EOF column");
+    expectInt(eof.offset, 0, "empty EOF offset");
+    expectString(eof.text, "", "EOF text");
+
+    LexResult space = lexSource("space.qiu", " ");
+    expectInt(space.tokens[0].line, 1, "space EOF line");
+    expectInt(space.tokens[0].column, 2, "space EOF column");
+    expectInt(space.tokens[0].offset, 1, "space EOF offset");
+
+    LexResult nl = lexSource("nl.qiu", "\n");
+    expectInt(nl.tokens[0].line, 2, "newline EOF line");
+    expectInt(nl.tokens[0].column, 1, "newline EOF column");
+    expectInt(nl.tokens[0].offset, 1, "newline EOF offset");
+
+    LexResult nls = lexSource("nls.qiu", "\n ");
+    expectInt(nls.tokens[0].line, 2, "newline space EOF line");
+    expectInt(nls.tokens[0].column, 2, "newline space EOF column");
+    expectInt(nls.tokens[0].offset, 2, "newline space EOF offset");
+}
+
+void testIdentifiersAndPositions() {
+    LexResult r = lexSource("u.qiu", "void main() {\n\tint 中文 = 1;\n}");
+    expect(r.ok, "source lexes");
+    expectInt(r.tokens.length, 12, "token count");
+    Token intToken = r.tokens[5];
+    expectString(intToken.text, "int", "int token");
+    expectInt(intToken.kind, -2, "identifier kind");
+    expectInt(intToken.line, 2, "line");
+    expectInt(intToken.column, 2, "tab counts one column");
+    Token name = r.tokens[6];
+    expectString(name.text, "中文", "unicode identifier");
+    expectInt(name.column, 6, "unicode column");
+    expectInt(name.offset, 19, "unicode offset");
+    Token one = r.tokens[8];
+    expectInt(one.kind, -3, "integer kind");
+    expectInt(one.line, 2, "integer line");
+    expectInt(one.column, 11, "integer column");
+
+    LexResult u = lexSource("u.qiu", "é中_1 x2 testing");
+    List<String> texts = _texts(u);
+    expectInt(texts.length, 4, "identifier token count");
+    expectString(texts[0], "é中_1", "leading unicode identifier");
+    expectString(texts[1], "x2", "trailing digit");
+    expectString(texts[2], "testing", "testing is an identifier");
+    expectInt(u.tokens[0].offset, 0, "identifier offset");
+    expectInt(u.tokens[1].column, 6, "second identifier column");
+
+    LexResult marks = lexSource("m.qiu", "a\u0301 Ⅳ a１");
+    List<String> markTexts = _texts(marks);
+    expectString(markTexts[0], "a", "combining mark ends identifier");
+    expectInt(marks.tokens[1].kind, 769, "combining mark is one rune token");
+    expectString(markTexts[2], "Ⅳ", "roman numeral is a letter");
+    expectString(markTexts[3], "a１", "fullwidth digit continues identifier");
+
+    LexResult digit = lexSource("d.qiu", "１");
+    expectInt(digit.tokens[0].kind, 65297, "digit cannot start identifier");
+    expectInt(digit.tokens[0].column, 1, "digit column");
+    expectInt(digit.tokens[1].column, 2, "digit EOF column");
+}
+
+void testNumbersAndOperators() {
+    LexResult r = lexSource("n.qiu", "1 12 123a 1_2 == === <=> &&& ||| != !");
+    List<String> texts = _texts(r);
+    List<String> want = ["1", "12", "123", "a", "1", "_2", "==", "==", "=", "<=", ">", "&&", "&", "||", "|", "!=", "!", ""];
+    expectInt(texts.length, want.length, "token count");
+    int i = 0;
+    while (i < want.length) {
+        expectString(texts[i], want[i], "token text");
+        i = i + 1;
+    }
+    expectInt(r.tokens[0].kind, -3, "merged int kind");
+    expectInt(r.tokens[6].kind, 61, "two-char operator keeps first kind");
+    expectInt(r.tokens[6].offset, 14, "operator offset");
+    expectInt(r.tokens[6].column, 15, "operator column");
+}
+
+void testStringsAndComments() {
+    LexResult r = lexSource("s.qiu", "/* head\nbody */\nString s = \"a\\n\\x41\\u4e2d\"; // tail\n@");
+    expect(r.ok, "source lexes");
+    List<String> texts = _texts(r);
+    expectString(texts[0], "String", "first token after block comment");
+    expectInt(r.tokens[0].line, 3, "block comment line");
+    expectInt(r.tokens[0].column, 1, "block comment column");
+    expectString(texts[1], "s", "variable");
+    expectString(texts[2], "=", "assign");
+    expectString(texts[3], "\"a\\n\\x41\\u4e2d\"", "string token keeps raw escapes");
+    expectInt(r.tokens[3].kind, -6, "string kind");
+    expectString(texts[4], ";", "semicolon after string");
+    Token at = r.tokens[5];
+    expectString(at.text, "@", "token after line comment");
+    expectInt(at.line, 4, "line comment line");
+    expectInt(at.column, 1, "line comment column");
+    expectInt(r.tokens[6].kind, -1, "EOF after comment");
+
+    LexResult crlf = lexSource("crlf.qiu", "a\r\nb");
+    expectString(crlf.tokens[0].text, "a", "crlf first");
+    expectInt(crlf.tokens[0].line, 1, "crlf line 1");
+    expectInt(crlf.tokens[1].line, 2, "crlf line 2");
+    expectInt(crlf.tokens[1].column, 1, "crlf column 1");
+    expectInt(crlf.tokens[1].offset, 3, "crlf offset");
+    expectInt(crlf.tokens[2].offset, 4, "crlf EOF offset");
+    expectInt(crlf.tokens[2].column, 2, "crlf EOF column");
+}
+
+void testBOMAndRawBytes() {
+    byte[] bytes = {239, 187, 191, 118, 111, 105, 100};
+    LexResult r = lexBytes("bom.qiu", bytes);
+    expect(r.ok, "BOM source lexes");
+    expectInt(r.tokens.length, 2, "BOM token count");
+    Token first = r.tokens[0];
+    expectString(first.text, "void", "BOM skipped");
+    expectInt(first.line, 1, "BOM line");
+    expectInt(first.column, 2, "BOM counts as a column");
+    expectInt(first.offset, 3, "BOM offset");
+    expectInt(r.tokens[1].column, 6, "BOM EOF column");
+    expectInt(r.tokens[1].offset, 7, "BOM EOF offset");
+
+    LexResult middle = lexSource("bom.qiu", "a\uFEFFb");
+    expectString(middle.tokens[0].text, "a", "token before middle BOM");
+    expectInt(middle.tokens[1].kind, 65279, "middle BOM is a token");
+    expectString(middle.tokens[2].text, "b", "token after middle BOM");
+}
+
+void testErrors() {
+    LexResult unterminated = lexSource("s.qiu", "void main(){println(\"ab);}");
+    expect(!unterminated.ok, "unterminated string fails");
+    expectInt(unterminated.line, 1, "unterminated line");
+    expectInt(unterminated.column, 21, "unterminated column");
+    expectString(unterminated.message, "literal not terminated", "unterminated message");
+
+    LexResult escape = lexSource("e.qiu", "\"\\q\"");
+    expect(!escape.ok, "bad escape fails");
+    expectInt(escape.column, 1, "bad escape column");
+    expectString(escape.message, "invalid char escape", "bad escape message");
+
+    LexResult octal = lexSource("o.qiu", "\"\\12\"");
+    expect(!octal.ok, "short octal escape fails");
+    expectString(octal.message, "invalid char escape", "short octal message");
+
+    LexResult comment = lexSource("c.qiu", "/* open");
+    expect(!comment.ok, "unterminated comment fails");
+    expectInt(comment.column, 1, "comment column");
+    expectString(comment.message, "comment not terminated", "comment message");
+
+    LexResult nul = lexSource("n.qiu", "  \x00");
+    expect(!nul.ok, "NUL fails");
+    expectInt(nul.line, 1, "NUL line");
+    expectInt(nul.column, 3, "NUL column");
+    expectInt(nul.offset, 2, "NUL offset");
+    expectString(nul.message, "invalid character NUL", "NUL message");
+
+    LexResult inToken = lexSource("n.qiu", "a\x00");
+    expect(!inToken.ok, "NUL in token fails");
+    expectInt(inToken.column, 1, "NUL token start column");
+    expectInt(inToken.offset, 0, "NUL token start offset");
+
+    LexResult afterComment = lexSource("n.qiu", "/*x*/ \x00");
+    expect(!afterComment.ok, "NUL after comment fails");
+    expectInt(afterComment.column, 1, "comment position is retained");
+    expectInt(afterComment.offset, 0, "comment offset is retained");
+
+    LexResult inString = lexSource("n.qiu", "\"a\x00\"");
+    expect(!inString.ok, "NUL in string fails");
+    expectInt(inString.column, 1, "string token start");
+    expectString(inString.message, "invalid character NUL", "string NUL message");
+
+    byte[] bad = {255};
+    LexResult utf8 = lexBytes("b.qiu", bad);
+    expect(!utf8.ok, "invalid UTF-8 fails");
+    expectInt(utf8.line, 1, "UTF-8 line");
+    expectInt(utf8.column, 1, "UTF-8 column");
+    expectInt(utf8.offset, 0, "UTF-8 offset");
+    expectString(utf8.message, "invalid UTF-8 encoding", "UTF-8 message");
+
+    byte[] afterDigits = {49, 50, 255};
+    LexResult merged = lexBytes("b.qiu", afterDigits);
+    expect(!merged.ok, "UTF-8 after digit fails");
+    expectInt(merged.column, 3, "Next invalidates token position");
+    expectInt(merged.offset, 2, "UTF-8 after digits offset");
+
+    byte[] overlong = {192, 175};
+    LexResult over = lexBytes("b.qiu", overlong);
+    expect(!over.ok, "overlong UTF-8 fails");
+    expectInt(over.column, 1, "overlong column");
+    expectString(over.message, "invalid UTF-8 encoding", "overlong message");
+
+    byte[] surrogate = {237, 160, 128};
+    LexResult sur = lexBytes("b.qiu", surrogate);
+    expect(!sur.ok, "surrogate UTF-8 fails");
+    expectString(sur.message, "invalid UTF-8 encoding", "surrogate message");
+
+    byte[] truncated = {228, 184};
+    LexResult cut = lexBytes("b.qiu", truncated);
+    expect(!cut.ok, "truncated UTF-8 fails");
+    expectString(cut.message, "invalid UTF-8 encoding", "truncated message");
+}

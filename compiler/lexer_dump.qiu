@@ -1,0 +1,55 @@
+// Internal differential harness for the Qiu lexer. Prints one line per token:
+//   T <kind> <line> <column> <offset> <hex text>
+// or one error line:
+//   E <line> <column> <offset> <message>
+import std.args;
+import std.diagnostics;
+import std.files;
+import local.lexer;
+
+String _hex(String text) {
+    String digits = "0123456789abcdef";
+    String out = "";
+    int i = 0;
+    while (i < text.byteLength) {
+        int b = text.byteAt(i);
+        int high = b / 16;
+        int low = b % 16;
+        out = out + digits.substring(high, high + 1) + digits.substring(low, low + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+void main() {
+    if (argCount() != 1) {
+        reportError("", 0, 0, "usage: lexer_dump FILE");
+        return;
+    }
+    String path = arg(0);
+    byte[] data = new byte[256];
+    Result<int> read = readBytes(path, data);
+    while (!read.ok && read.error == "buffer too small") {
+        int need = read.value;
+        if (need < 1) { need = 1; }
+        data.resize(need);
+        read = readBytes(path, data);
+    }
+    if (!read.ok) {
+        reportError(path, 0, 0, read.error);
+        return;
+    }
+    data.resize(read.value);
+    LexResult result = lexBytes(path, data);
+    if (!result.ok) {
+        println("E\t" + result.line + "\t" + result.column + "\t" + result.offset + "\t" + result.message);
+        reportError(result.file, result.line, result.column, result.message);
+        return;
+    }
+    int i = 0;
+    while (i < result.tokens.length) {
+        Token token = result.tokens[i];
+        println("T\t" + token.kind + "\t" + token.line + "\t" + token.column + "\t" + token.offset + "\t" + _hex(token.text));
+        i = i + 1;
+    }
+}
