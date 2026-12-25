@@ -10,7 +10,7 @@ import (
 
 // A function index references the existing instruction record in a module
 // object. Changing the dependency rules or replay format requires a new tag.
-const functionIndexVersion = "qiu-function-1"
+const functionIndexVersion = "qiu-function-2"
 
 type CacheStats struct {
 	Exact           bool
@@ -20,7 +20,7 @@ type CacheStats struct {
 type incrementalCheck struct {
 	dir     string
 	entries map[*decl]*functionEntry
-	objects map[keyDigest][]byte
+	indexes map[string]*functionIndex
 	budget  int64
 	stats   CacheStats
 }
@@ -136,9 +136,19 @@ func functionInput(p *parser, d *decl, input *Snapshot) keyDigest {
 	return sha256.Sum256(e.buf)
 }
 
-func (ref *functionEntry) publish(dir string, object keyDigest) error {
-	e := canonicalEncoder{buf: cachePrefix(functionIndexVersion, ref.key[:])}
-	e.digest(object)
+// Keep the latest optional index per entry path, target and module. The
+// function keys, not the index filename, authorize individual body reuse.
+func functionIndexKey(modules *moduleSet, input *Snapshot, id string) keyDigest {
+	var e canonicalEncoder
+	e.str(functionIndexVersion)
+	e.digest(input.contextDigest)
+	e.str(modules.Module("main").Path)
+	e.str(id)
+	return sha256.Sum256(e.buf)
+}
+
+func (ref *functionEntry) encode() []byte {
+	var e canonicalEncoder
 	e.count(ref.offset)
 	e.count(ref.size)
 	e.count(len(ref.actions))
@@ -150,24 +160,97 @@ func (ref *functionEntry) publish(dir string, object keyDigest) error {
 			e.str(arg)
 		}
 	}
-	e.digest(sha256.Sum256(e.buf))
-	return publishCacheFile(dir, ref.key.String()+".function", e.buf)
+	return e.buf
 }
 
-func (inc *incrementalCheck) read(p *parser, key keyDigest) ([]instruction, []bodyAction, bool) {
-	data, err := readCacheFile(filepath.Join(inc.dir, key.String()+".function"), &inc.budget)
+func (inc *incrementalCheck) publishIndexes(dir string, p *CheckedProgram, input *Snapshot, digests []keyDigest) error {
+	groups := make([][]*functionEntry, len(digests))
+	for _, f := range p.irList {
+		ref := inc.entries[f.decl]
+		groups[ref.module] = append(groups[ref.module], ref)
+	}
+	for i, id := range input.OrderedModuleIDs() {
+		if len(groups[i]) == 0 {
+			continue
+		}
+		key := functionIndexKey(p.modules, input, id)
+		e := canonicalEncoder{buf: cachePrefix(functionIndexVersion, key[:])}
+		e.digest(digests[i])
+		e.count(len(groups[i]))
+		// The IR list has stable order. Bind all offsets to one object and
+		// publish one checksum and one atomic replacement for this module.
+		for _, ref := range groups[i] {
+			e.digest(ref.key)
+			e.rawBytes(ref.encode())
+		}
+		e.digest(sha256.Sum256(e.buf))
+		if err := publishCacheFile(dir, key.String()+".functions", e.buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type functionIndex struct {
+	records map[keyDigest][]byte
+	object  []byte
+}
+
+func (inc *incrementalCheck) loadIndex(key keyDigest) *functionIndex {
+	data, err := readCacheFile(filepath.Join(inc.dir, key.String()+".functions"), &inc.budget)
 	prefix := cachePrefix(functionIndexVersion, key[:])
 	if err != nil || !bytes.HasPrefix(data, prefix) || len(data) < len(prefix)+2*sha256.Size {
-		return nil, nil, false
+		return nil
 	}
 	end := len(data) - sha256.Size
 	sum := sha256.Sum256(data[:end])
 	if !bytes.Equal(sum[:], data[end:]) {
-		return nil, nil, false
+		return nil
 	}
 	r := checkedReader{buf: data[len(prefix):end]}
 	raw, _ := r.fixed(sha256.Size)
 	digest := keyDigest(raw)
+	count, err := r.count()
+	if err != nil || count == 0 || count > r.remaining()/(sha256.Size+8+24) {
+		return nil
+	}
+	records := make(map[keyDigest][]byte)
+	for i := 0; i < count; i++ {
+		k, err := r.fixed(sha256.Size)
+		if err != nil || records[keyDigest(k)] != nil {
+			return nil
+		}
+		n, err := r.intValue()
+		if err != nil || n < 24 {
+			return nil
+		}
+		record, err := r.fixed(n)
+		if err != nil {
+			return nil
+		}
+		records[keyDigest(k)] = record
+	}
+	if r.remaining() != 0 {
+		return nil
+	}
+	obj, err := readCacheFile(filepath.Join(inc.dir, digest.String()+".module"), &inc.budget)
+	if err != nil || sha256.Sum256(obj) != digest {
+		return nil
+	}
+	return &functionIndex{records: records, object: obj}
+}
+
+func (inc *incrementalCheck) read(p *parser, input *Snapshot, d *decl, key keyDigest) ([]instruction, []bodyAction, bool) {
+	id := p.modules.ModuleOf(d).ID
+	index, seen := inc.indexes[id]
+	if !seen {
+		index = inc.loadIndex(functionIndexKey(p.modules, input, id))
+		inc.indexes[id] = index
+	}
+	if index == nil || index.records[key] == nil {
+		return nil, nil, false
+	}
+	r := checkedReader{buf: index.records[key]}
 	offset, err := r.intValue()
 	if err != nil {
 		return nil, nil, false
@@ -212,14 +295,7 @@ func (inc *incrementalCheck) read(p *parser, key keyDigest) ([]instruction, []bo
 	if r.remaining() != 0 {
 		return nil, nil, false
 	}
-	obj := inc.objects[digest]
-	if obj == nil {
-		obj, err = readCacheFile(filepath.Join(inc.dir, digest.String()+".module"), &inc.budget)
-		if err != nil || sha256.Sum256(obj) != digest {
-			return nil, nil, false
-		}
-		inc.objects[digest] = obj
-	}
+	obj := index.object
 	if offset > len(obj) || size > len(obj)-offset {
 		return nil, nil, false
 	}
@@ -240,7 +316,7 @@ func (inc *incrementalCheck) restore(p *parser, f *functionIR, input *Snapshot) 
 	ref := &functionEntry{key: functionInput(p, d, input)}
 	inc.entries[d] = ref
 	if inc.dir != "" {
-		if code, actions, ok := inc.read(p, ref.key); ok {
+		if code, actions, ok := inc.read(p, input, d, ref.key); ok {
 			inc.stats.Reused = append(inc.stats.Reused, d.name.text)
 			for _, a := range actions {
 				if a.template == "" {
@@ -275,7 +351,7 @@ func (c ModuleCache) Check(path, src string, ctx BuildContext, r GlobalResources
 }
 
 func (c ModuleCache) build(path, src string, ctx BuildContext, r GlobalResources, dir string) (*CheckedProgram, CacheStats, error) {
-	inc := &incrementalCheck{dir: dir, entries: map[*decl]*functionEntry{}, objects: map[keyDigest][]byte{}, budget: maxCacheBytes}
+	inc := &incrementalCheck{dir: dir, entries: map[*decl]*functionEntry{}, indexes: map[string]*functionIndex{}, budget: maxCacheBytes}
 	p, input, _, err := runFrontendIncremental(path, src, ctx, r, nil, false, inc)
 	if err != nil {
 		// Replay can mutate the type and specialization queues. Retry from a

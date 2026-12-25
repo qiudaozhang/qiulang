@@ -187,11 +187,8 @@ func (c ModuleCache) store(p *CheckedProgram, ctx BuildContext, resources Global
 		}
 	}
 	if inc != nil {
-		for _, f := range p.irList {
-			ref := inc.entries[f.decl]
-			if err := ref.publish(dir, digests[ref.module]); err != nil {
-				return err
-			}
+		if err := inc.publishIndexes(dir, p, input, digests); err != nil {
+			return err
 		}
 	}
 	return publishCacheFile(dir, p.checkKey.String()+".manifest", manifest.buf)
@@ -303,7 +300,7 @@ func (c ModuleCache) Load(path, src string, ctx BuildContext, resources GlobalRe
 	return p, true, nil
 }
 
-var cacheFileName = regexp.MustCompile(`^([a-f0-9]{64}\.(manifest|module|function)|\.pending-[0-9]+)$`)
+var cacheFileName = regexp.MustCompile(`^([a-f0-9]{64}\.(manifest|module|functions?)|\.pending-[0-9]+)$`)
 
 // Clean is offline and scoped to this version's own regular files.
 func (c ModuleCache) Clean() error {
