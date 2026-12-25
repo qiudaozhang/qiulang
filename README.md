@@ -47,6 +47,19 @@ go build -o ql .
 
 `emit-ir` 只输出检查结果，不启动系统编译器。`check`、`emit-c`、`run` 和 `build` 都使用同一条 IR 路径；旧生成器仅保留用于差分测试，无需修改源码。
 
+## 原生目标文件（实验性）
+
+`emit-obj` 复用同一份可达 IR 直接生成 macOS arm64 的 Mach-O 目标文件，不生成 C，也不启动 C 编译器。目前覆盖标量 `int`/`bool` 函数、值调用（含超过 8 个参数的栈传参）、条件与循环、受检算术、比较和 `println`；溢出、除零与取余诊断保留源码行号并以状态码 1 退出。编译器自己编码 AArch64 指令、符号、本地字符串重定位和 `__text`/`__cstring` 段；平台层直接使用 Darwin `write`/`exit` 系统调用，目标文件没有未定义符号，不依赖项目 C 运行时。可达代码中暂不支持 `String`、数组、类、集合、共享对象和原生声明，遇到时返回明确错误；不可达函数仍按可达性裁剪跳过。
+
+```sh
+./ql emit-obj examples/scalar.qiu -o scalar.o
+ld -arch arm64 -platform_version macos 11.0 11.0 -lSystem \
+   -syslibroot "$(xcrun --show-sdk-path)" -o scalar scalar.o
+./scalar
+```
+
+过渡期由系统链接器把目标文件链接成可执行文件；`check`、`emit-ir`、`emit-c`、`run` 和 `build` 仍走 C 后端。`emit-obj` 支持 `--cache-dir` 复用前端检查结果，输出文件默认为当前目录下的同名 `.o`。实现与测试见 [native.go](native.go)、[native_arm64.go](native_arm64.go)、[native_macho.go](native_macho.go) 和 [native_test.go](native_test.go)。
+
 ## 示例
 
 ```java
@@ -365,6 +378,7 @@ void main() {
 
 ```sh
 go test -count=1 ./...
+go test -count=1 -run TestNativeObject ./...
 go vet ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go test -bench=BenchmarkCompile -benchmem

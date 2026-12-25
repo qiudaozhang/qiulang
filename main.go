@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|run|build 文件.qiu [ -o 输出路径 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+const usage = "用法: ql check|emit-ir|emit-c|emit-obj|run|build 文件.qiu [ -o 输出路径 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
 	if err := cli(os.Args[1:]); err != nil {
@@ -61,11 +61,14 @@ func cli(args []string) error {
 	}
 	mode, path := args[0], args[1]
 	switch mode {
-	case "check", "emit-ir", "emit-c", "build", "run":
+	case "check", "emit-ir", "emit-c", "emit-obj", "build", "run":
 	default:
 		return errors.New(usage)
 	}
 	out := strings.TrimSuffix(filepath.Base(path), ".qiu")
+	if mode == "emit-obj" {
+		out += ".o"
+	}
 	opt := "-O0"
 	var cacheDir string
 	var stats bool
@@ -78,7 +81,7 @@ func cli(args []string) error {
 			stats = true
 		case args[i] == "--release" && (mode == "build" || mode == "run"):
 			opt = "-O2"
-		case args[i] == "-o" && mode == "build" && i+1 < len(args):
+		case args[i] == "-o" && (mode == "build" || mode == "emit-obj") && i+1 < len(args):
 			i++
 			out = args[i]
 		default:
@@ -91,6 +94,36 @@ func cli(args []string) error {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if mode == "emit-obj" {
+		var program *CheckedProgram
+		var checkErr error
+		if cacheDir == "" {
+			program, err = CheckProgram(path, string(src), DefaultBuildContext(), DefaultGlobalResources())
+		} else {
+			var counts CacheStats
+			program, counts, checkErr = (ModuleCache{Dir: cacheDir}).Check(path, string(src), DefaultBuildContext(), DefaultGlobalResources())
+			if program == nil {
+				return checkErr
+			}
+			if checkErr != nil {
+				fmt.Fprintln(os.Stderr, checkErr)
+			}
+			if stats {
+				fmt.Fprintf(os.Stderr, "cache exact=%t reused=%d checked=%d\n", counts.Exact, len(counts.Reused), len(counts.Checked))
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if out == "" || strings.HasSuffix(out, ".qiu") {
+			return fmt.Errorf("无效输出路径 %q", out)
+		}
+		object, err := program.Object()
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(out, object, 0644)
 	}
 	output := outputC
 	if mode == "emit-ir" {
