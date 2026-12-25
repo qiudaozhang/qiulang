@@ -176,7 +176,11 @@ func (p *parser) readParameters(seen map[string]bool) []binding {
 
 func (p *parser) collect() {
 	p.ensureMainModule()
-	for p.peek().kind != scanner.EOF {
+	for p.i < len(p.ts)-1 {
+		if p.peek().kind == scanner.EOF {
+			p.i++
+			continue
+		}
 		owner := p.modules.moduleAt(p.i)
 		if owner == nil {
 			p.peek().fail("内部错误：声明不属于任何模块")
@@ -191,6 +195,9 @@ func (p *parser) collect() {
 		}
 		d.name = p.name()
 		n := d.name.text
+		if n == "main" && owner.ID != "main" {
+			d.name.fail("入口 main 只能定义在入口文件中")
+		}
 		if p.classes[n] != nil || p.funcs[n] != nil {
 			d.name.fail("重复定义 %s", n)
 		}

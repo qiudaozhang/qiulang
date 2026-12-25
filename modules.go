@@ -1,7 +1,7 @@
 package main
 
-// A module is one source unit participating in a compilation. The user input
-// is always module "main", standard library units are "std.<name>", and the
+// A module is one source unit participating in a compilation. The entry is
+// "main", local files are "local.<path>", standard library units are "std.<name>", and the
 // embedded collection runtime is "runtime.collections". Module identity is
 // independent of the source path supplied for the user input.
 type moduleKind string

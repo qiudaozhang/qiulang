@@ -41,17 +41,13 @@ func usesCollections(ts []token) bool {
 // Only declarations in embedded modules may refer to native implementations.
 func (p *parser) imports() {
 	p.ensureMainModule()
-	seen, loaded := map[string]bool{}, map[string]bool{}
-	var modules []token
-	type pendingModule struct {
-		info   *moduleInfo
-		tokens []token
-	}
-	var pending []pendingModule
-	var load func(token, string) *moduleInfo
-	load = func(n token, name string) *moduleInfo {
+	loaded := map[string]bool{}
+
+	pending := make(map[*moduleInfo][]token)
+	var load func(token, string)
+	load = func(n token, name string) {
 		if loaded[name] {
-			return p.modules.Module("std." + name)
+			return
 		}
 		loaded[name] = true
 		path := "std/" + name + ".qiu"
@@ -81,38 +77,27 @@ func (p *parser) imports() {
 				p.modules.addDependency(m.ID, "std."+dep, moduleNative)
 			}
 		}
-		pending = append(pending, pendingModule{info: m, tokens: toks})
-		modules = append(modules, toks...)
-		return m
+		pending[m] = toks
 	}
-	for p.eat("import") {
-		p.need("std")
-		p.need(".")
-		n := p.name()
-		p.need(";")
-		if seen[n.text] {
-			n.fail("重复导入 std.%s", n.text)
-		}
-		seen[n.text] = true
-		m := load(n, n.text)
-		p.modules.addDependency("main", m.ID, moduleImport)
-	}
-	// Keep the original user tokens first, then embedded modules in load order.
+	multi := p.loadImports(load, pending)
 	if len(pending) == 0 && !p.mainUsesCollections() {
 		return
 	}
-	mainEnd := len(p.ts) - 1
-	eof := p.ts[mainEnd]
-	if len(modules) > 0 {
-		p.ts = append(p.ts[:mainEnd], modules...)
-		p.ts = append(p.ts, eof)
-		start := mainEnd
-		for _, pm := range pending {
-			pm.info.TokenStart = start
-			pm.info.TokenEnd = start + len(pm.tokens)
-			start = pm.info.TokenEnd
+	// Retain each user EOF as a hard boundary so an unfinished declaration
+	// cannot consume the first tokens of the following file.
+	eof := p.ts[len(p.ts)-1]
+	if !multi {
+		p.ts = p.ts[:len(p.ts)-1]
+	}
+	for _, m := range p.modules.order[1:] {
+		m.TokenStart = len(p.ts)
+		p.ts = append(p.ts, pending[m]...)
+		m.TokenEnd = len(p.ts)
+		if m.Kind == moduleUser {
+			m.TokenEnd--
 		}
 	}
+	p.ts = append(p.ts, eof)
 	var collectors []string
 	for _, m := range p.modules.OrderedModules() {
 		if usesCollections(p.ts[m.TokenStart:m.TokenEnd]) {

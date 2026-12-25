@@ -1,0 +1,14 @@
+import local.report.format;
+
+String _label() { return "最高分"; }
+
+String summary(List<int> scores) {
+    if (scores.isEmpty()) { return entry(_label(), "暂无"); }
+    int best = scores[0];
+    int i = 1;
+    while (i < scores.size()) {
+        if (scores[i] > best) { best = scores[i]; }
+        i = i + 1;
+    }
+    return entry(_label(), String(best));
+}

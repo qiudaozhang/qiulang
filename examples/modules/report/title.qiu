@@ -1,0 +1,8 @@
+import std.strings;
+import local.report.format;
+
+String _label() { return "课程"; }
+
+String title(String name) {
+    return entry(_label(), trim(name)) + "，";
+}

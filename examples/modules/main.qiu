@@ -1,0 +1,7 @@
+import local.report.summary;
+import local.report.title;
+
+void main() {
+    List<int> scores = [82, 96, 91];
+    println(title("  秋浪  ") + summary(scores));
+}
