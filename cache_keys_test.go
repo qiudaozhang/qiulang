@@ -342,10 +342,10 @@ void main() { println(42); }`
 		name   string
 		mutate func(*BuildContext)
 	}{
-		{"key format version", func(c *BuildContext) { c.KeyFormatVersion = "qiu-cache-key-format-2" }},
-		{"compiler version", func(c *BuildContext) { c.CompilerVersion = "qiu-compiler-semantics-2" }},
-		{"GOOS", func(c *BuildContext) { c.GOOS = "plan9" }},
-		{"GOARCH", func(c *BuildContext) { c.GOARCH = "riscv64" }},
+		{"key format version", func(c *BuildContext) { c.KeyFormatVersion += "-modified" }},
+		{"compiler version", func(c *BuildContext) { c.CompilerVersion += "-modified" }},
+		{"GOOS", func(c *BuildContext) { c.GOOS += "-modified" }},
+		{"GOARCH", func(c *BuildContext) { c.GOARCH += "-modified" }},
 		{"frontend option", func(c *BuildContext) { c.FrontendOptions["future"] = "v2" }},
 	}
 	for _, tc := range mutations {
@@ -355,7 +355,6 @@ void main() { println(42); }`
 			for k, v := range baseCtx.FrontendOptions {
 				ctx.FrontendOptions[k] = v
 			}
-			ctx.BackendOptions = map[string]string{"release": "true"}
 			tc.mutate(&ctx)
 			snapshot := cacheSnapshotWithContext(t, modules, ctx, resources)
 			if snapshot.CheckKey() == baseline.CheckKey() {
@@ -798,8 +797,8 @@ void main() {
 		assertDeclOwner(t, modules, "P", "main")
 		return modules, snapshot
 	}
-	modules1, snap1 := run("C1.qiu", first)
-	_, snap2 := run("C2.qiu", second)
+	modules1, snap1 := run("C.qiu", first)
+	_, snap2 := run("C.qiu", second)
 	assertModuleIDs(t, modules1, "main", "std.errors")
 	assertCacheModuleKeysEqual(t, "C", snap1, snap2, "std.errors")
 	assertCacheModuleKeysDiffer(t, "C", snap1, snap2, "main")
