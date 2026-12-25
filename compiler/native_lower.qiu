@@ -1,0 +1,1967 @@
+// Native function planning and lowering. Consumes verified IrFunction code and
+// emits the shared AArch64-shaped instruction sequence through the Asm
+// surface, including collections, guards, class helpers and diagnostics.
+
+import local.ir;
+import local.native_state;
+import local.native_asm;
+import local.native_types;
+
+class NativePlannedInstr {
+    IrInstr x;
+    List<int> args;
+    int dst;
+    int guardOff;
+    bool tempGuard;
+    int scratchOff;
+    int literalOff;
+}
+
+class NativeParamPlan {
+    String name;
+    String typ;
+    int slot;
+    int argOff;
+}
+
+class NativePlan {
+    List<NativePlannedInstr> instrs;
+    List<NativeParamPlan> params;
+    int frame;
+    int outBytes;
+    int saveLR;
+    int saveRet;
+    bool funcReturn;
+    List<NativeSlot> slots;
+}
+
+class NativeLowerer {
+    IrProgram p;
+    IrFunction f;
+    NativeTypes t;
+    NativeRuntime rt;
+    Map<String, int> labels;
+    NativePlan plan;
+    int epilogue;
+    Map<String, int> stubLabels;
+    List<NativeFailure> stubOrder;
+    List<NativeDynStub> dynStubs;
+    Map<String, int> dynIndex;
+    List<NativeFlow> flow;
+}
+
+class NativePlanResult {
+    bool ok;
+    String message;
+    NativePlan plan;
+}
+
+class NativeLabelResult {
+    int label;
+    String error;
+}
+
+NativePlan _emptyNativePlan() {
+    List<NativePlannedInstr> instrs = [];
+    List<NativeParamPlan> params = [];
+    List<NativeSlot> slots = [];
+    return NativePlan(instrs, params, 0, 0, 0, 0, false, slots);
+}
+
+NativePlanResult _planFail(String message) {
+    return NativePlanResult(false, message, _emptyNativePlan());
+}
+
+int _alignNative16(int n) {
+    return ((n + 15) / 16) * 16;
+}
+
+int _alignNative8(int n) {
+    return ((n + 7) / 8) * 8;
+}
+
+int _argIdx(NativePlannedInstr pi, int i) {
+    if (i >= pi.args.length) { return -1; }
+    return pi.args[i];
+}
+
+NativeSlot _planSlot(NativePlan plan, int idx) {
+    if (idx < 0 || idx >= plan.slots.length) {
+        return NativeSlot("", slotValue(), 0, 0);
+    }
+    return plan.slots[idx];
+}
+
+String _argTypeOf(NativePlan plan, NativePlannedInstr pi, int i) {
+    if (i >= pi.args.length) { return ""; }
+    return _planSlot(plan, pi.args[i]).typ;
+}
+
+int _lineNumber(IrInstr x) {
+    if (x.line > 0) { return x.line; }
+    return 1;
+}
+
+int findNativeFunc(IrProgram p, String key) {
+    int i = 0;
+    while (i < p.all.length) {
+        if (p.all[i].key == key) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+bool nativeManualGuard(String op) {
+    if (op == "string.param.retain") { return true; }
+    if (op == "string.guard") { return true; }
+    if (op == "class.guard") { return true; }
+    if (op == "shared.guard") { return true; }
+    if (op == "array.alloc.guarded") { return true; }
+    return false;
+}
+
+bool nativeGenericTail(String op) {
+    if (op == "class.field") { return false; }
+    if (op == "shared.new") { return false; }
+    if (op == "shared.alias") { return false; }
+    if (op == "shared.guard") { return false; }
+    if (op == "array.alloc.guarded") { return false; }
+    return true;
+}
+
+bool _nativeTemporary(NativeTypes t, String op, String typ) {
+    if (op == "class.field") { return false; }
+    if (managedType(t, typ) && typ != "String") {
+        if (op == "class.new" || op == "class.copy" || op == "call") { return true; }
+        if (op.byteLength >= 11 && op.byteSlice(0, 11) == "collection.") { return true; }
+        return false;
+    }
+    return typ == "String" && op != "string.literal" &&
+        op != "string.local.retain" && op != "string.return.retain";
+}
+
+int _unqHexValue(String s, int at, int digits) {
+    int v = 0;
+    int i = 0;
+    while (i < digits) {
+        int b = s.byteAt(at + i);
+        int h = 0;
+        if (b >= 48 && b <= 57) { h = b - 48; } else {
+            if (b >= 97 && b <= 102) { h = b - 87; } else {
+                if (b >= 65 && b <= 70) { h = b - 55; }
+            }
+        }
+        v = v * 16 + h;
+        i = i + 1;
+    }
+    return v;
+}
+
+int _unqEmitRune(mut byte[] out, int used, int value) {
+    if (value < 128) {
+        out[used] = value;
+        return used + 1;
+    }
+    if (value < 2048) {
+        out[used] = 192 + value / 64;
+        out[used + 1] = 128 + value % 64;
+        return used + 2;
+    }
+    if (value < 65536) {
+        out[used] = 224 + value / 4096;
+        out[used + 1] = 128 + (value / 64) % 64;
+        out[used + 2] = 128 + value % 64;
+        return used + 3;
+    }
+    out[used] = 240 + value / 262144;
+    out[used + 1] = 128 + (value / 4096) % 64;
+    out[used + 2] = 128 + (value / 64) % 64;
+    out[used + 3] = 128 + value % 64;
+    return used + 4;
+}
+
+String unquoteNativeLiteral(String raw) {
+    int n = raw.byteLength;
+    byte[] out = new byte[n];
+    int used = 0;
+    int i = 1;
+    while (i < n - 1) {
+        int c = raw.byteAt(i);
+        i = i + 1;
+        if (c != 92) {
+            out[used] = c;
+            used = used + 1;
+        } else {
+            int e = raw.byteAt(i);
+            i = i + 1;
+            if (e == 97) { out[used] = 7; used = used + 1; }
+            if (e == 98) { out[used] = 8; used = used + 1; }
+            if (e == 102) { out[used] = 12; used = used + 1; }
+            if (e == 110) { out[used] = 10; used = used + 1; }
+            if (e == 114) { out[used] = 13; used = used + 1; }
+            if (e == 116) { out[used] = 9; used = used + 1; }
+            if (e == 118) { out[used] = 11; used = used + 1; }
+            if (e == 92) { out[used] = 92; used = used + 1; }
+            if (e == 34) { out[used] = 34; used = used + 1; }
+            if (e == 39) { out[used] = 39; used = used + 1; }
+            if (e == 120) {
+                out[used] = _unqHexValue(raw, i, 2);
+                used = used + 1;
+                i = i + 2;
+            }
+            if (e == 117) {
+                int value = _unqHexValue(raw, i, 4);
+                used = _unqEmitRune(out, used, value);
+                i = i + 4;
+            }
+            if (e == 85) {
+                int value = _unqHexValue(raw, i, 8);
+                used = _unqEmitRune(out, used, value);
+                i = i + 8;
+            }
+        }
+    }
+    out.resize(used);
+    return String(out);
+}
+
+int _parseNativeInt(String s) {
+    if (s == "-9223372036854775808") { return -9223372036854775808; }
+    bool neg = false;
+    int i = 0;
+    if (s.byteLength > 0 && s.byteAt(0) == 45) {
+        neg = true;
+        i = 1;
+    }
+    int v = 0;
+    while (i < s.byteLength) {
+        int d = s.byteAt(i) - 48;
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if (neg) { return -v; }
+    return v;
+}
+
+int argBlockSize(NativeTypes t, IrFunction callee) {
+    int n = 0;
+    int i = 0;
+    while (i < callee.paramTypes.length) {
+        String typ = callee.paramTypes[i];
+        if (passIndirect(t, typ)) {
+            n = n + 8;
+        } else {
+            int sz = layout(t, typ);
+            if (sz < 0) { return -1; }
+            n = n + sz;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
+    List<NativePlannedInstr> instrs = [];
+    List<NativeParamPlan> params = [];
+    List<NativeSlot> slots = [];
+    NativePlan plan = NativePlan(instrs, params, 0, 0, 0, 0, false, slots);
+    String fkey = f.key;
+    int maxArgs = 0;
+    int ci = 0;
+    while (ci < f.code.length) {
+        IrInstr x = f.code[ci];
+        if (x.op == "call") {
+            int fi = findNativeFunc(p, x.callee);
+            if (fi < 0) { return _planFail("native 调用目标 " + x.callee + " 缺少声明"); }
+            IrFunction callee = p.all[fi];
+            int n = argBlockSize(t, callee);
+            if (n < 0) { return _planFail("native 未知类型"); }
+            if (n > maxArgs) { maxArgs = n; }
+        }
+        ci = ci + 1;
+    }
+    plan.outBytes = 0;
+    if (maxArgs > 0) { plan.outBytes = _alignNative16(maxArgs); }
+    if (plan.outBytes > 1048560) {
+        return _planFail("native 函数 " + fkey + " 参数区过大");
+    }
+    plan.saveLR = plan.outBytes;
+    plan.saveRet = plan.outBytes + 8;
+    int next = plan.outBytes + 16;
+    Map<String, int> slotMap = {};
+    int argOff = 0;
+    int pi = 0;
+    while (pi < f.paramNames.length) {
+        String typ = f.paramTypes[pi];
+        int startArg = argOff;
+        int kind = slotValue();
+        int sz = layout(t, typ);
+        if (sz < 0) { return _planFail("native 未知类型 " + typ); }
+        int off = 0;
+        bool indirect = passIndirect(t, typ);
+        if (indirect) {
+            kind = slotClassRef();
+            next = _alignNative8(next);
+            if (8 > 1048576 - next) {
+                return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+            }
+            off = next;
+            next = next + 8;
+            argOff = argOff + 8;
+        } else {
+            kind = slotValue();
+            next = _alignNative8(next);
+            if (sz > 1048576 - next) {
+                return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+            }
+            off = next;
+            next = next + sz;
+            argOff = argOff + sz;
+        }
+        plan.slots.add(NativeSlot(typ, kind, off, sz));
+        int idx = plan.slots.length - 1;
+        String name = "v_" + f.paramNames[pi];
+        slotMap[name] = idx;
+        plan.params.add(NativeParamPlan(name, typ, idx, startArg));
+        pi = pi + 1;
+    }
+    int xi = 0;
+    while (xi < f.code.length) {
+        IrInstr x = f.code[xi];
+        List<int> noArgs = [];
+        NativePlannedInstr pni = NativePlannedInstr(x, noArgs, -1, -1, false, 0, 0);
+        List<int> argIdx = [];
+        if (x.op != "const" && x.op != "string.literal") {
+            int ai = 0;
+            while (ai < x.args.length) {
+                String name = x.args[ai];
+                if (!slotMap.containsKey(name)) {
+                    return _planFail("native 未定义槽 " + name + "（函数 " + fkey + "）");
+                }
+                argIdx.add(slotMap[name]);
+                ai = ai + 1;
+            }
+        }
+        pni.args = argIdx;
+        if (nativeManualGuard(x.op)) {
+            next = _alignNative8(next);
+            if (32 > 1048576 - next) {
+                return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+            }
+            pni.guardOff = next;
+            next = next + 32;
+        }
+        if (pni.guardOff < 0 && x.dst.length > 0 && nativeGenericTail(x.op) && _nativeTemporary(t, x.op, x.typ)) {
+            next = _alignNative8(next);
+            if (32 > 1048576 - next) {
+                return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+            }
+            pni.guardOff = next;
+            pni.tempGuard = true;
+            next = next + 32;
+        }
+        if (x.op == "class.replace" && argIdx.length == 2) {
+            String typ = plan.slots[argIdx[0]].typ;
+            int sz = layout(t, typ);
+            if (sz < 0) { return _planFail("native 未知类型 " + typ); }
+            next = _alignNative8(next);
+            if (sz > 1048576 - next) {
+                return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+            }
+            pni.scratchOff = next;
+            next = next + sz;
+        }
+        if (x.op == "collection.replace" && argIdx.length >= 1) {
+            String elem = nativeElementType(plan.slots[argIdx[0]].typ);
+            int sz = layout(t, elem);
+            if (sz < 0) { return _planFail("native 未知类型 " + elem); }
+            next = _alignNative8(next);
+            if (sz > 1048576 - next) {
+                return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+            }
+            pni.scratchOff = next;
+            next = next + sz;
+        }
+        if (x.op == "collection.store" && argIdx.length >= 1) {
+            NativeMapParts mp = nativeMapTypes(plan.slots[argIdx[0]].typ);
+            int ks = layout(t, mp.key);
+            int vs = layout(t, mp.val);
+            if (ks < 0 || vs < 0) { return _planFail("native 未知类型"); }
+            next = _alignNative8(next);
+            if (ks + vs > 1048576 - next) {
+                return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+            }
+            pni.scratchOff = next;
+            next = next + ks + vs;
+        }
+        if (x.op == "array.literal") {
+            int elemSize = 8;
+            if (x.typ == "byte[]") { elemSize = 1; }
+            int sz = argIdx.length * elemSize;
+            if (sz > 0) {
+                next = _alignNative8(next);
+                if (sz > 1048576 - next) {
+                    return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+                }
+                pni.literalOff = next;
+                next = next + sz;
+            }
+        }
+        if (x.dst.length > 0) {
+            int sz = layout(t, x.typ);
+            if (sz < 0) { return _planFail("native 未知类型 " + x.typ); }
+            int kind = slotValue();
+            int off = 0;
+            if (x.op == "class.field") {
+                kind = slotPlace();
+                next = _alignNative8(next);
+                if (8 > 1048576 - next) {
+                    return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+                }
+                off = next;
+                next = next + 8;
+            } else {
+                if (x.op == "shared.new" || x.op == "shared.alias") {
+                    kind = slotSharedBox();
+                    next = _alignNative8(next);
+                    if (8 > 1048576 - next) {
+                        return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+                    }
+                    off = next;
+                    next = next + 8;
+                } else {
+                    kind = slotValue();
+                    next = _alignNative8(next);
+                    if (sz > 1048576 - next) {
+                        return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
+                    }
+                    off = next;
+                    next = next + sz;
+                }
+            }
+            plan.slots.add(NativeSlot(x.typ, kind, off, sz));
+            int didx = plan.slots.length - 1;
+            pni.dst = didx;
+            slotMap[x.dst] = didx;
+        }
+        plan.instrs.add(pni);
+        xi = xi + 1;
+    }
+    plan.frame = _alignNative16(next);
+    return NativePlanResult(true, "", plan);
+}
+
+void _slotAddr(mut Asm a, NativeLowerer l, int slotIdx, int reg) {
+    if (slotIdx < 0) { return; }
+    NativeSlot sl = _planSlot(l.plan, slotIdx);
+    if (sl.kind == slotValue()) {
+        asmAddImmWide(a, reg, regSP(), sl.off);
+    } else {
+        if (sl.kind == slotPlace() || sl.kind == slotClassRef()) {
+            asmLdrImm(a, reg, regSP(), sl.off);
+        } else {
+            if (sl.kind == slotSharedBox()) {
+                asmLdrImm(a, reg, regSP(), sl.off);
+                asmAddImm(a, reg, reg, 8);
+            }
+        }
+    }
+}
+
+void _boxPtr(mut Asm a, NativeLowerer l, int slotIdx, int reg) {
+    NativeSlot sl = _planSlot(l.plan, slotIdx);
+    asmLdrImm(a, reg, regSP(), sl.off);
+}
+
+void _loadScalar(mut Asm a, NativeLowerer l, int slotIdx, int reg) {
+    NativeSlot sl = _planSlot(l.plan, slotIdx);
+    if (sl.kind == slotValue()) {
+        asmLdrImm(a, reg, regSP(), sl.off);
+        return;
+    }
+    int tmp = 16;
+    if (reg == 16) { tmp = 17; }
+    _slotAddr(a, l, slotIdx, tmp);
+    asmLdrImm(a, reg, tmp, 0);
+}
+
+void _storeScalar(mut Asm a, NativeLowerer l, int slotIdx, int reg) {
+    NativeSlot sl = _planSlot(l.plan, slotIdx);
+    asmStrImm(a, reg, regSP(), sl.off);
+}
+
+int _dynStub(mut Asm a, mut NativeLowerer l, int slotIdx, String msg) {
+    String key = String(slotIdx) + "\n" + msg;
+    if (l.dynIndex.containsKey(key)) { return l.dynIndex[key]; }
+    int label = asmNewLabel(a);
+    l.dynIndex[key] = label;
+    l.dynStubs.add(NativeDynStub(slotIdx, msg, label));
+    return label;
+}
+
+int _stub(mut Asm a, mut NativeLowerer l, int line, String msg) {
+    String key = String(line) + "\n" + msg;
+    if (l.stubLabels.containsKey(key)) { return l.stubLabels[key]; }
+    int label = asmNewLabel(a);
+    l.stubLabels[key] = label;
+    l.stubOrder.add(NativeFailure(line, msg));
+    return label;
+}
+
+NativeLabelResult _guardCallback(NativeLowerer l, String typ) {
+    if (typ == "String") {
+        return NativeLabelResult(l.rt.dropString, "");
+    }
+    if (isNativeContainer(typ)) {
+        if (!l.t.dropLabel.containsKey(typ)) {
+            return NativeLabelResult(0, "native 缺少 " + typ + " 清理助手");
+        }
+        return NativeLabelResult(l.t.dropLabel[typ], "");
+    }
+    if (isClass(l.t, typ) && managedType(l.t, typ)) {
+        if (!l.t.dropLabel.containsKey(typ)) {
+            return NativeLabelResult(0, "native 缺少 " + typ + " 清理助手");
+        }
+        return NativeLabelResult(l.t.dropLabel[typ], "");
+    }
+    return NativeLabelResult(0, "native 类型 " + typ + " 不需要清理");
+}
+
+String _keepTo(mut Asm a, NativeLowerer l, int srcIdx, String typ) {
+    if (!isAggregate(l.t, typ)) {
+        _slotAddr(a, l, srcIdx, 1);
+        asmLdrImm(a, 14, 1, 0);
+        asmStrImm(a, 14, 0, 0);
+        return "";
+    }
+    if (typ == "String") {
+        _slotAddr(a, l, srcIdx, 1);
+        asmBl(a, l.rt.keepString);
+        return "";
+    }
+    if (typ == "int[]" || typ == "byte[]") {
+        _slotAddr(a, l, srcIdx, 1);
+        int sz = layout(l.t, typ);
+        if (sz < 0) { return "native 未知类型 " + typ; }
+        asmCopyWords(a, 0, 1, sz);
+        return "";
+    }
+    if (isNativeContainer(typ)) {
+        asmMovReg(a, 12, 0);
+        _slotAddr(a, l, srcIdx, 1);
+        asmLdrImm(a, 11, 1, 0);
+        int skip = asmNewLabel(a);
+        asmCbz(a, 11, skip);
+        asmMovReg(a, 0, 11);
+        asmMovImm(a, 1, 0);
+        asmBl(a, l.rt.retain);
+        asmBind(a, skip);
+        asmStrImm(a, 11, 12, 0);
+        return "";
+    }
+    if (isClass(l.t, typ)) {
+        _slotAddr(a, l, srcIdx, 1);
+        if (!l.t.keepLabel.containsKey(typ)) { return "native 缺少 " + typ + " 清理助手"; }
+        asmBl(a, l.t.keepLabel[typ]);
+        return "";
+    }
+    return "native 无法保留类型 " + typ;
+}
+
+String _dropAt(mut Asm a, NativeLowerer l, int addrReg, String typ) {
+    if (!needsDrop(l.t, typ)) { return ""; }
+    asmMovReg(a, 0, addrReg);
+    if (typ == "String") {
+        asmBl(a, l.rt.dropString);
+        return "";
+    }
+    if (isNativeContainer(typ) || isClass(l.t, typ)) {
+        if (!l.t.dropLabel.containsKey(typ)) { return "native 缺少 " + typ + " 清理助手"; }
+        asmBl(a, l.t.dropLabel[typ]);
+        return "";
+    }
+    return "native 无法释放类型 " + typ;
+}
+
+String _autoTempGuard(mut Asm a, NativeLowerer l, NativePlannedInstr pi) {
+    if (!pi.tempGuard || pi.guardOff < 0 || pi.dst < 0) { return ""; }
+    String typ = _planSlot(l.plan, pi.dst).typ;
+    NativeLabelResult cb = _guardCallback(l, typ);
+    if (cb.error.length > 0) { return cb.error; }
+    asmAddImmWide(a, 0, regSP(), pi.guardOff);
+    _slotAddr(a, l, pi.dst, 1);
+    asmMovImm(a, 2, 0);
+    asmLeaLabel(a, 3, cb.label);
+    asmBl(a, l.rt.pushGuard);
+    return "";
+}
+
+String _validateNativeSignature(IrFunction f) {
+    if (f.key.length == 0) { return "native 函数缺少声明"; }
+    if (f.native) { return "native 后端暂不支持原生函数 " + f.key; }
+    return "";
+}
+
+String lowerNativeFunction(mut Asm a, IrProgram p, IrFunction f, Map<String, int> labels, NativeRuntime rt, NativeTypes t) {
+    String sig = _validateNativeSignature(f);
+    if (sig.length > 0) { return sig; }
+    NativePlanResult pr = planNativeFunction(p, f, t);
+    if (!pr.ok) { return pr.message; }
+    NativePlan plan = pr.plan;
+    int epilogue = asmNewLabel(a);
+    Map<String, int> stubLabels = {};
+    List<NativeFailure> stubOrder = [];
+    List<NativeDynStub> dynStubs = [];
+    Map<String, int> dynIndex = {};
+    List<NativeFlow> flow = [];
+    NativeLowerer l = NativeLowerer(p, f, t, rt, labels, plan, epilogue,
+        stubLabels, stubOrder, dynStubs, dynIndex, flow);
+    nativeAdjustSP(a, plan.frame, true);
+    asmStrImm(a, 30, regSP(), plan.saveLR);
+    asmStrImm(a, 8, regSP(), plan.saveRet);
+    int pi = 0;
+    while (pi < plan.params.length) {
+        NativeParamPlan prm = plan.params[pi];
+        NativeSlot sl = _planSlot(plan, prm.slot);
+        if (passIndirect(t, prm.typ)) {
+            asmLdrImm(a, 16, 0, prm.argOff);
+            asmStrImm(a, 16, regSP(), sl.off);
+        } else {
+            int off = 0;
+            while (off < sl.size) {
+                asmLdrImm(a, 16, 0, prm.argOff + off);
+                asmStrImm(a, 16, regSP(), sl.off + off);
+                off = off + 8;
+            }
+        }
+        pi = pi + 1;
+    }
+    int i = 0;
+    while (i < plan.instrs.length) {
+        String e = _lowerInstr(a, l, i);
+        if (e.length > 0) { return e; }
+        i = i + 1;
+    }
+    if (l.flow.length != 0) {
+        return "native 控制流未闭合（函数 " + f.key + "）";
+    }
+    asmBind(a, epilogue);
+    asmLdrImm(a, 30, regSP(), plan.saveLR);
+    nativeAdjustSP(a, plan.frame, false);
+    asmRet(a);
+    int si = 0;
+    while (si < l.stubOrder.length) {
+        NativeFailure key = l.stubOrder[si];
+        String k = String(key.line) + "\n" + key.msg;
+        asmBind(a, l.stubLabels[k]);
+        asmMovImm(a, 0, key.line);
+        asmLeaString(a, 1, key.msg);
+        asmMovImm(a, 2, key.msg.byteLength);
+        asmB(a, rt.fail);
+        si = si + 1;
+    }
+    int di = 0;
+    while (di < l.dynStubs.length) {
+        NativeDynStub ds = l.dynStubs[di];
+        asmBind(a, ds.label);
+        _loadScalar(a, l, ds.slot, 0);
+        asmLeaString(a, 1, ds.msg);
+        asmMovImm(a, 2, ds.msg.byteLength);
+        asmB(a, rt.fail);
+        di = di + 1;
+    }
+    return "";
+}
+
+String _lowerInstr(mut Asm a, mut NativeLowerer l, int piIdx) {
+    NativePlannedInstr pi = l.plan.instrs[piIdx];
+    IrInstr x = pi.x;
+    NativePlan plan = l.plan;
+    String fkey = l.f.key;
+    String op = x.op;
+    int line = _lineNumber(x);
+    if (op == "const") {
+        if (x.typ == "int") {
+            asmMovImm(a, 0, _parseNativeInt(x.args[0]));
+        } else {
+            if (x.typ == "bool") {
+                if (x.args[0] == "true") {
+                    asmMovImm(a, 0, 1);
+                } else {
+                    if (x.args[0] == "false") {
+                        asmMovImm(a, 0, 0);
+                    } else {
+                        return "native bool 常量无效 " + x.args[0];
+                    }
+                }
+            } else {
+                return "native 后端暂不支持常量类型 " + x.typ + "（函数 " + fkey + "）";
+            }
+        }
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "local" || op == "load") {
+        _loadScalar(a, l, _argIdx(pi, 0), 0);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "store") {
+        _slotAddr(a, l, _argIdx(pi, 0), 15);
+        _loadScalar(a, l, _argIdx(pi, 1), 0);
+        asmStrImm(a, 0, 15, 0);
+        return "";
+    }
+    if (op == "checked.neg") {
+        _loadScalar(a, l, _argIdx(pi, 0), 1);
+        asmNegsReg(a, 0, 1);
+        int fail = _stub(a, l, line, "integer overflow");
+        asmBCond(a, condVS(), fail);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "checked.mul") {
+        _loadScalar(a, l, _argIdx(pi, 0), 1);
+        _loadScalar(a, l, _argIdx(pi, 1), 2);
+        asmMulReg(a, 0, 1, 2);
+        asmSmulh(a, 16, 1, 2);
+        asmAsrImm(a, 17, 0, 63);
+        asmCmpReg(a, 16, 17);
+        int fail = _stub(a, l, line, "integer overflow");
+        asmBCond(a, condNE(), fail);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "checked.add" || op == "checked.sub" || op == "checked.divide" || op == "checked.rem") {
+        _loadScalar(a, l, _argIdx(pi, 0), 1);
+        _loadScalar(a, l, _argIdx(pi, 1), 2);
+        if (op == "checked.add") {
+            asmAddsReg(a, 0, 1, 2);
+            int fail = _stub(a, l, line, "integer overflow");
+            asmBCond(a, condVS(), fail);
+        } else {
+            if (op == "checked.sub") {
+                asmSubsReg(a, 0, 1, 2);
+                int fail = _stub(a, l, line, "integer overflow");
+                asmBCond(a, condVS(), fail);
+            } else {
+                if (op == "checked.divide") {
+                    int ok = asmNewLabel(a);
+                    int dz = _stub(a, l, line, "division by zero");
+                    asmCbz(a, 2, dz);
+                    asmMovImm(a, 16, -9223372036854775808);
+                    asmCmpReg(a, 1, 16);
+                    asmBCond(a, condNE(), ok);
+                    int ov = _stub(a, l, line, "integer overflow");
+                    asmMovImm(a, 17, -1);
+                    asmCmpReg(a, 2, 17);
+                    asmBCond(a, condEQ(), ov);
+                    asmBind(a, ok);
+                    asmSdiv(a, 0, 1, 2);
+                } else {
+                    int done = asmNewLabel(a);
+                    int body = asmNewLabel(a);
+                    int dz = _stub(a, l, line, "division by zero");
+                    asmCbz(a, 2, dz);
+                    asmMovImm(a, 17, -1);
+                    asmCmpReg(a, 2, 17);
+                    asmBCond(a, condNE(), body);
+                    asmMovImm(a, 0, 0);
+                    asmB(a, done);
+                    asmBind(a, body);
+                    asmSdiv(a, 16, 1, 2);
+                    asmMsub(a, 0, 16, 2, 1);
+                    asmBind(a, done);
+                }
+            }
+        }
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "not") {
+        _loadScalar(a, l, _argIdx(pi, 0), 1);
+        asmCmpImm(a, 1, 0);
+        asmCset(a, 0, condEQ());
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=") {
+        String typ = _argTypeOf(plan, pi, 0);
+        if (typ == "String") {
+            if (op != "==" && op != "!=") {
+                return "native 不支持 String 排序比较（函数 " + fkey + "）";
+            }
+            _slotAddr(a, l, _argIdx(pi, 0), 0);
+            _slotAddr(a, l, _argIdx(pi, 1), 1);
+            asmBl(a, l.rt.stringSame);
+            if (op == "!=") {
+                asmCmpImm(a, 0, 0);
+                asmCset(a, 0, condEQ());
+            }
+            _storeScalar(a, l, pi.dst, 0);
+            return "";
+        }
+        if (typ != "int" && typ != "bool") {
+            return "native 后端暂不支持比较类型 " + typ + "（函数 " + fkey + "）";
+        }
+        if ((op == "<" || op == "<=" || op == ">" || op == ">=") && typ != "int") {
+            return "native 后端不支持 bool 排序比较（函数 " + fkey + "）";
+        }
+        _loadScalar(a, l, _argIdx(pi, 0), 1);
+        _loadScalar(a, l, _argIdx(pi, 1), 2);
+        asmCmpReg(a, 1, 2);
+        int cond = condEQ();
+        if (op == "<") { cond = condLT(); }
+        if (op == "<=") { cond = condLE(); }
+        if (op == ">") { cond = condGT(); }
+        if (op == ">=") { cond = condGE(); }
+        if (op == "!=") { cond = condNE(); }
+        asmCset(a, 0, cond);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "call") {
+        int fi = findNativeFunc(l.p, x.callee);
+        if (fi < 0) { return "native 调用目标 " + x.callee + " 缺少声明"; }
+        if (!l.labels.containsKey(x.callee)) {
+            return "native 调用目标 " + x.callee + " 不在可达函数中";
+        }
+        IrFunction callee = l.p.all[fi];
+        int label = l.labels[x.callee];
+        int off = 0;
+        int i = 0;
+        while (i < callee.paramTypes.length) {
+            String typ = callee.paramTypes[i];
+            int ai = _argIdx(pi, i);
+            if (passIndirect(l.t, typ)) {
+                _slotAddr(a, l, ai, 16);
+                asmAddImmWide(a, 17, regSP(), off);
+                asmStrImm(a, 16, 17, 0);
+                off = off + 8;
+            } else {
+                int sz = layout(l.t, typ);
+                if (sz < 0) { return "native 未知类型 " + typ; }
+                _slotAddr(a, l, ai, 16);
+                asmAddImmWide(a, 17, regSP(), off);
+                asmCopyWords(a, 17, 16, sz);
+                off = off + sz;
+            }
+            i = i + 1;
+        }
+        bool isClassRet = isClass(l.t, callee.ret);
+        if (isClassRet) {
+            _slotAddr(a, l, pi.dst, 8);
+        }
+        asmAddImmWide(a, 0, regSP(), 0);
+        if (callee.native) { asmMovImm(a, 1, line); }
+        asmBl(a, label);
+        if (x.typ.length > 0 && x.typ != "void") {
+            if (!isClassRet) {
+                int sz = layout(l.t, x.typ);
+                if (sz < 0) { return "native 未知类型 " + x.typ; }
+                NativeSlot dsl = _planSlot(plan, pi.dst);
+                if (x.typ == "int" || x.typ == "bool") {
+                    asmStrImm(a, 0, regSP(), dsl.off);
+                } else {
+                    if (x.typ == "String" || x.typ == "byte[]") {
+                        asmStrImm(a, 0, regSP(), dsl.off);
+                        asmStrImm(a, 1, regSP(), dsl.off + 8);
+                        asmStrImm(a, 2, regSP(), dsl.off + 16);
+                    } else {
+                        if (x.typ == "int[]") {
+                            asmStrImm(a, 0, regSP(), dsl.off);
+                            asmStrImm(a, 1, regSP(), dsl.off + 8);
+                        } else {
+                            if (isNativeContainer(x.typ)) {
+                                asmStrImm(a, 0, regSP(), dsl.off);
+                            } else {
+                                int k = 0;
+                                while (k < sz) {
+                                    asmStrImm(a, 0, regSP(), dsl.off + k);
+                                    k = k + 8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return _autoTempGuard(a, l, pi);
+    }
+    if (op == "print") {
+        String typ = _argTypeOf(plan, pi, 0);
+        if (typ == "int") {
+            _loadScalar(a, l, _argIdx(pi, 0), 0);
+            asmBl(a, l.rt.printInt);
+        } else {
+            if (typ == "bool") {
+                _loadScalar(a, l, _argIdx(pi, 0), 0);
+                asmBl(a, l.rt.printBool);
+            } else {
+                if (typ == "String") {
+                    _slotAddr(a, l, _argIdx(pi, 0), 0);
+                    asmBl(a, l.rt.printStr);
+                } else {
+                    return "native 后端暂不支持 println(" + typ + ")（函数 " + fkey + "）";
+                }
+            }
+        }
+        return "";
+    }
+    if (op == "return") {
+        if (l.f.ret != "void") {
+            int ai = _argIdx(pi, 0);
+            if (l.f.ret == "int" || l.f.ret == "bool") {
+                _loadScalar(a, l, ai, 0);
+            } else {
+                if (l.f.ret == "String") {
+                    _slotAddr(a, l, ai, 16);
+                    asmLdrImm(a, 0, 16, 0);
+                    asmLdrImm(a, 1, 16, 8);
+                    asmLdrImm(a, 2, 16, 16);
+                } else {
+                    if (l.f.ret == "int[]") {
+                        _slotAddr(a, l, ai, 16);
+                        asmLdrImm(a, 0, 16, 0);
+                        asmLdrImm(a, 1, 16, 8);
+                    } else {
+                        if (l.f.ret == "byte[]") {
+                            _slotAddr(a, l, ai, 16);
+                            asmLdrImm(a, 0, 16, 0);
+                            asmLdrImm(a, 1, 16, 8);
+                            asmLdrImm(a, 2, 16, 16);
+                        } else {
+                            if (isClass(l.t, l.f.ret)) {
+                                asmLdrImm(a, 0, regSP(), plan.saveRet);
+                                _slotAddr(a, l, ai, 1);
+                                int sz = layout(l.t, l.f.ret);
+                                if (sz < 0) { return "native 未知类型 " + l.f.ret; }
+                                asmCopyWords(a, 0, 1, sz);
+                            } else {
+                                if (isNativeContainer(l.f.ret)) {
+                                    _slotAddr(a, l, ai, 16);
+                                    asmLdrImm(a, 0, 16, 0);
+                                } else {
+                                    return "native 后端暂不支持返回类型 " + l.f.ret + "（函数 " + fkey + "）";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        asmB(a, l.epilogue);
+        return "";
+    }
+    if (op == "if" || op == "unless") {
+        int elseLabel = asmNewLabel(a);
+        int endLabel = asmNewLabel(a);
+        _loadScalar(a, l, _argIdx(pi, 0), 0);
+        if (op == "if") {
+            asmCbz(a, 0, elseLabel);
+        } else {
+            asmCbnz(a, 0, elseLabel);
+        }
+        l.flow.add(NativeFlow("if", elseLabel, endLabel, 0, false));
+        return "";
+    }
+    if (op == "else") {
+        if (l.flow.length == 0 || l.flow[l.flow.length - 1].kind != "if") {
+            return "native else 结构无效（函数 " + fkey + "）";
+        }
+        int last = l.flow.length - 1;
+        NativeFlow fr = l.flow[last];
+        asmB(a, fr.endLabel);
+        asmBind(a, fr.elseLabel);
+        fr.kind = "else";
+        fr.hasElse = true;
+        l.flow[last] = fr;
+        return "";
+    }
+    if (op == "end") {
+        if (l.flow.length == 0) {
+            return "native end 结构无效（函数 " + fkey + "）";
+        }
+        int last = l.flow.length - 1;
+        NativeFlow fr = l.flow[last];
+        if (fr.kind == "if") {
+            asmBind(a, fr.elseLabel);
+            asmBind(a, fr.endLabel);
+        } else {
+            if (fr.kind == "else") {
+                asmBind(a, fr.endLabel);
+            } else {
+                if (fr.kind == "loop") {
+                    asmB(a, fr.headLabel);
+                    asmBind(a, fr.endLabel);
+                } else {
+                    return "native 控制流状态无效（函数 " + fkey + "）";
+                }
+            }
+        }
+        l.flow.remove(last);
+        return "";
+    }
+    if (op == "loop") {
+        int head = asmNewLabel(a);
+        int end = asmNewLabel(a);
+        asmBind(a, head);
+        l.flow.add(NativeFlow("loop", 0, end, head, false));
+        return "";
+    }
+    if (op == "while") {
+        if (l.flow.length == 0 || l.flow[l.flow.length - 1].kind != "loop") {
+            return "native while 结构无效（函数 " + fkey + "）";
+        }
+        _loadScalar(a, l, _argIdx(pi, 0), 0);
+        asmCbz(a, 0, l.flow[l.flow.length - 1].endLabel);
+        return "";
+    }
+    if (op == "guard.drop" || op == "temp.drop") {
+        asmBl(a, l.rt.popGuard);
+        return "";
+    }
+    return _lowerAggregate(a, l, piIdx);
+}
+
+String _lowerAggregate(mut Asm a, mut NativeLowerer l, int piIdx) {
+    NativePlannedInstr pi = l.plan.instrs[piIdx];
+    IrInstr x = pi.x;
+    NativePlan plan = l.plan;
+    NativeTypes t = l.t;
+    NativeRuntime rt = l.rt;
+    String fkey = l.f.key;
+    int line = _lineNumber(x);
+    String op = x.op;
+    if (op == "string.literal") {
+        String raw = unquoteNativeLiteral(x.args[0]);
+        asmLeaString(a, 0, raw);
+        NativeSlot dsl = _planSlot(plan, pi.dst);
+        asmStrImm(a, 0, regSP(), dsl.off);
+        asmMovImm(a, 1, raw.byteLength);
+        asmStrImm(a, 1, regSP(), dsl.off + 8);
+        asmStrImm(a, 31, regSP(), dsl.off + 16);
+    } else {
+        if (op == "string.param.retain") {
+            int sidx = _argIdx(pi, 0);
+            _slotAddr(a, l, sidx, 16);
+            asmLdrImm(a, 0, 16, 16);
+            int skip = asmNewLabel(a);
+            asmCbz(a, 0, skip);
+            asmMovImm(a, 1, 0);
+            asmBl(a, rt.retain);
+            asmBind(a, skip);
+            if (pi.guardOff >= 0) {
+                asmAddImmWide(a, 0, regSP(), pi.guardOff);
+                _slotAddr(a, l, sidx, 1);
+                asmMovImm(a, 2, 0);
+                asmLeaLabel(a, 3, rt.dropString);
+                asmBl(a, rt.pushGuard);
+            }
+        } else {
+            if (op == "string.guard" || op == "class.guard") {
+                int sidx = _argIdx(pi, 0);
+                String slTyp = _planSlot(plan, sidx).typ;
+                NativeLabelResult cb = _guardCallback(l, slTyp);
+                if (cb.error.length > 0) { return cb.error; }
+                if (pi.guardOff >= 0) {
+                    asmAddImmWide(a, 0, regSP(), pi.guardOff);
+                    _slotAddr(a, l, sidx, 1);
+                    asmMovImm(a, 2, 0);
+                    asmLeaLabel(a, 3, cb.label);
+                    asmBl(a, rt.pushGuard);
+                }
+            } else {
+                if (op == "shared.new") {
+                    int sidx = _argIdx(pi, 0);
+                    int sz = layout(t, x.typ);
+                    if (sz < 0) { return "native 未知类型 " + x.typ; }
+                    NativeSlot dsl = _planSlot(plan, pi.dst);
+                    asmMovImm(a, 0, 1);
+                    asmMovImm(a, 1, 8 + sz);
+                    asmMovImm(a, 2, line);
+                    asmBl(a, rt.alloc);
+                    asmStrImm(a, 0, regSP(), dsl.off);
+                    asmMovImm(a, 1, 1);
+                    asmStrImm(a, 1, 0, 0);
+                    asmLdrImm(a, 15, regSP(), dsl.off);
+                    asmAddImm(a, 0, 15, 8);
+                    _slotAddr(a, l, sidx, 1);
+                    if (!t.keepLabel.containsKey(x.typ)) { return "native 缺少 " + x.typ + " 清理助手"; }
+                    asmBl(a, t.keepLabel[x.typ]);
+                } else {
+                    if (op == "shared.alias") {
+                        int sidx = _argIdx(pi, 0);
+                        NativeSlot dsl = _planSlot(plan, pi.dst);
+                        _boxPtr(a, l, sidx, 15);
+                        asmMovReg(a, 0, 15);
+                        asmMovImm(a, 1, line);
+                        asmBl(a, rt.retain);
+                        asmStrImm(a, 15, regSP(), dsl.off);
+                    } else {
+                        if (op == "shared.guard") {
+                            int sidx = _argIdx(pi, 0);
+                            String slTyp = _planSlot(plan, sidx).typ;
+                            if (pi.guardOff >= 0) {
+                                asmAddImmWide(a, 0, regSP(), pi.guardOff);
+                                _boxPtr(a, l, sidx, 1);
+                                asmMovReg(a, 2, 1);
+                                if (!t.releaseLabel.containsKey(slTyp)) { return "native 缺少 " + slTyp + " 清理助手"; }
+                                asmLeaLabel(a, 3, t.releaseLabel[slTyp]);
+                                asmBl(a, rt.pushGuard);
+                            }
+                        } else {
+                            if (op == "class.field") {
+                                int sidx = _argIdx(pi, 0);
+                                String slTyp = _planSlot(plan, sidx).typ;
+                                NativeField fld = fieldOf(t, slTyp, x.field);
+                                if (!fld.ok) { return "native 类 " + slTyp + " 缺少字段 " + x.field; }
+                                _slotAddr(a, l, sidx, 0);
+                                if (fld.off > 0) {
+                                    if (fld.off <= 4095) {
+                                        asmAddImm(a, 0, 0, fld.off);
+                                    } else {
+                                        asmMovImm(a, 16, fld.off);
+                                        asmAddReg(a, 0, 0, 16);
+                                    }
+                                }
+                                NativeSlot dsl = _planSlot(plan, pi.dst);
+                                asmStrImm(a, 0, regSP(), dsl.off);
+                            } else {
+                                if (op == "class.new") {
+                                    if (!t.classMap.containsKey(x.typ)) { return "native 缺少类 " + x.typ; }
+                                    IrClass cls = t.classes[t.classMap[x.typ]];
+                                    NativeSlot dsl = _planSlot(plan, pi.dst);
+                                    int off = 0;
+                                    int i = 0;
+                                    while (i < cls.fieldTypes.length) {
+                                        asmAddImmWide(a, 0, regSP(), dsl.off + off);
+                                        String e = _keepTo(a, l, _argIdx(pi, i), cls.fieldTypes[i]);
+                                        if (e.length > 0) { return e; }
+                                        int sz = layout(t, cls.fieldTypes[i]);
+                                        if (sz < 0) { return "native 未知类型 " + cls.fieldTypes[i]; }
+                                        off = off + sz;
+                                        i = i + 1;
+                                    }
+                                } else {
+                                    if (op == "class.local" || op == "class.copy" || op == "class.return") {
+                                        NativeSlot dsl = _planSlot(plan, pi.dst);
+                                        asmAddImmWide(a, 0, regSP(), dsl.off);
+                                        String e = _keepTo(a, l, _argIdx(pi, 0), x.typ);
+                                        if (e.length > 0) { return e; }
+                                    } else {
+                                        if (op == "class.replace") {
+                                            int sidx = _argIdx(pi, 0);
+                                            String typ = _planSlot(plan, sidx).typ;
+                                            asmAddImmWide(a, 0, regSP(), pi.scratchOff);
+                                            String e = _keepTo(a, l, _argIdx(pi, 1), typ);
+                                            if (e.length > 0) { return e; }
+                                            _slotAddr(a, l, sidx, 0);
+                                            e = _dropAt(a, l, 0, typ);
+                                            if (e.length > 0) { return e; }
+                                            _slotAddr(a, l, sidx, 0);
+                                            asmAddImmWide(a, 1, regSP(), pi.scratchOff);
+                                            int sz = layout(t, typ);
+                                            if (sz < 0) { return "native 未知类型 " + typ; }
+                                            asmCopyWords(a, 0, 1, sz);
+                                        } else {
+                                            if (op == "string.bytes.copy" || op == "string.bytes.take") {
+                                                NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                asmAddImmWide(a, 0, regSP(), dsl.off);
+                                                _slotAddr(a, l, _argIdx(pi, 0), 1);
+                                                if (op == "string.bytes.take") {
+                                                    asmMovImm(a, 2, 1);
+                                                } else {
+                                                    asmMovImm(a, 2, 0);
+                                                }
+                                                asmMovImm(a, 3, line);
+                                                asmBl(a, rt.stringBytes);
+                                            } else {
+                                                if (op == "string.retain" || op == "string.local.retain" || op == "string.return.retain") {
+                                                    NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                    asmAddImmWide(a, 0, regSP(), dsl.off);
+                                                    _slotAddr(a, l, _argIdx(pi, 0), 1);
+                                                    asmBl(a, rt.keepString);
+                                                } else {
+                                                    if (op == "string.replace") {
+                                                        _slotAddr(a, l, _argIdx(pi, 0), 0);
+                                                        _slotAddr(a, l, _argIdx(pi, 1), 1);
+                                                        asmBl(a, rt.replaceString);
+                                                    } else {
+                                                        if (op == "string.concat") {
+                                                            NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                            asmAddImmWide(a, 0, regSP(), dsl.off);
+                                                            _slotAddr(a, l, _argIdx(pi, 0), 1);
+                                                            _slotAddr(a, l, _argIdx(pi, 1), 2);
+                                                            asmMovImm(a, 3, line);
+                                                            asmBl(a, rt.concat);
+                                                        } else {
+                                                            if (op == "string.appendInt") {
+                                                                NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                                asmAddImmWide(a, 0, regSP(), dsl.off);
+                                                                _slotAddr(a, l, _argIdx(pi, 0), 1);
+                                                                _loadScalar(a, l, _argIdx(pi, 1), 2);
+                                                                asmMovImm(a, 3, line);
+                                                                asmBl(a, rt.appendInt);
+                                                            } else {
+                                                                if (op == "string.int") {
+                                                                    NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                                    asmAddImmWide(a, 0, regSP(), dsl.off);
+                                                                    _loadScalar(a, l, _argIdx(pi, 0), 1);
+                                                                    asmMovImm(a, 2, line);
+                                                                    asmBl(a, rt.stringInt);
+                                                                } else {
+                                                                    if (op == "string.bool") {
+                                                                        NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                                        asmAddImmWide(a, 0, regSP(), dsl.off);
+                                                                        _loadScalar(a, l, _argIdx(pi, 0), 1);
+                                                                        asmBl(a, rt.stringBool);
+                                                                    } else {
+                                                                        if (op == "string.length") {
+                                                                            _slotAddr(a, l, _argIdx(pi, 0), 0);
+                                                                            asmBl(a, rt.stringLength);
+                                                                            _storeScalar(a, l, pi.dst, 0);
+                                                                        } else {
+                                                                            if (op == "string.byteLength") {
+                                                                                _slotAddr(a, l, _argIdx(pi, 0), 16);
+                                                                                asmLdrImm(a, 0, 16, 8);
+                                                                                _storeScalar(a, l, pi.dst, 0);
+                                                                            } else {
+                                                                                if (op == "string.isEmpty") {
+                                                                                    _slotAddr(a, l, _argIdx(pi, 0), 16);
+                                                                                    asmLdrImm(a, 0, 16, 8);
+                                                                                    asmCmpImm(a, 0, 0);
+                                                                                    asmCset(a, 0, condEQ());
+                                                                                    _storeScalar(a, l, pi.dst, 0);
+                                                                                } else {
+                                                                                    if (op == "string.byteAt") {
+                                                                                        _slotAddr(a, l, _argIdx(pi, 0), 0);
+                                                                                        _loadScalar(a, l, _argIdx(pi, 1), 1);
+                                                                                        asmMovImm(a, 2, line);
+                                                                                        asmBl(a, rt.stringByteAt);
+                                                                                        _storeScalar(a, l, pi.dst, 0);
+                                                                                    } else {
+                                                                                        if (op == "string.contains") {
+                                                                                            _slotAddr(a, l, _argIdx(pi, 0), 0);
+                                                                                            _slotAddr(a, l, _argIdx(pi, 1), 1);
+                                                                                            asmBl(a, rt.stringContains);
+                                                                                            _storeScalar(a, l, pi.dst, 0);
+                                                                                        } else {
+                                                                                            if (op == "string.substring" || op == "string.byteSlice") {
+                                                                                                NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                                                                asmAddImmWide(a, 0, regSP(), dsl.off);
+                                                                                                _slotAddr(a, l, _argIdx(pi, 0), 1);
+                                                                                                _loadScalar(a, l, _argIdx(pi, 1), 2);
+                                                                                                _loadScalar(a, l, _argIdx(pi, 2), 3);
+                                                                                                asmMovImm(a, 4, line);
+                                                                                                if (op == "string.substring") {
+                                                                                                    asmBl(a, rt.stringSub);
+                                                                                                } else {
+                                                                                                    asmBl(a, rt.stringByteSlice);
+                                                                                                }
+                                                                                            } else {
+                                                                                                if (op == "array.alloc.guarded") {
+                                                                                                    NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                                                                    _loadScalar(a, l, _argIdx(pi, 0), 0);
+                                                                                                    asmMovImm(a, 1, line);
+                                                                                                    if (x.typ == "byte[]") {
+                                                                                                        asmBl(a, rt.makeBytes);
+                                                                                                        asmStrImm(a, 0, regSP(), dsl.off);
+                                                                                                        asmStrImm(a, 1, regSP(), dsl.off + 8);
+                                                                                                        asmStrImm(a, 2, regSP(), dsl.off + 16);
+                                                                                                        if (pi.guardOff >= 0) {
+                                                                                                            asmAddImmWide(a, 0, regSP(), pi.guardOff);
+                                                                                                            asmAddImmWide(a, 1, regSP(), dsl.off);
+                                                                                                            asmMovImm(a, 2, 0);
+                                                                                                            asmLeaLabel(a, 3, rt.dropString);
+                                                                                                            asmBl(a, rt.pushGuard);
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        asmBl(a, rt.makeSlice);
+                                                                                                        asmStrImm(a, 0, regSP(), dsl.off);
+                                                                                                        asmStrImm(a, 1, regSP(), dsl.off + 8);
+                                                                                                        if (pi.guardOff >= 0) {
+                                                                                                            asmAddImmWide(a, 0, regSP(), pi.guardOff);
+                                                                                                            asmLdrImm(a, 1, regSP(), dsl.off);
+                                                                                                            asmMovImm(a, 2, 0);
+                                                                                                            asmMovImm(a, 3, 0);
+                                                                                                            asmBl(a, rt.pushGuard);
+                                                                                                        }
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    if (op == "array.literal") {
+                                                                                                        NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                                                                        if (pi.args.length > 0) {
+                                                                                                            asmAddImmWide(a, 15, regSP(), pi.literalOff);
+                                                                                                            int i = 0;
+                                                                                                            while (i < pi.args.length) {
+                                                                                                                _loadScalar(a, l, pi.args[i], 0);
+                                                                                                                if (x.typ == "byte[]") {
+                                                                                                                    asmStrbImm(a, 0, 15, i);
+                                                                                                                } else {
+                                                                                                                    asmStrImm(a, 0, 15, i * 8);
+                                                                                                                }
+                                                                                                                i = i + 1;
+                                                                                                            }
+                                                                                                            asmAddImmWide(a, 0, regSP(), pi.literalOff);
+                                                                                                        } else {
+                                                                                                            asmMovImm(a, 0, 0);
+                                                                                                        }
+                                                                                                        asmStrImm(a, 0, regSP(), dsl.off);
+                                                                                                        asmMovImm(a, 1, pi.args.length);
+                                                                                                        asmStrImm(a, 1, regSP(), dsl.off + 8);
+                                                                                                        if (x.typ == "byte[]") {
+                                                                                                            asmStrImm(a, 31, regSP(), dsl.off + 16);
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        if (op == "array.length") {
+                                                                                                            _slotAddr(a, l, _argIdx(pi, 0), 16);
+                                                                                                            asmLdrImm(a, 0, 16, 8);
+                                                                                                            _storeScalar(a, l, pi.dst, 0);
+                                                                                                        } else {
+                                                                                                            if (op == "checked.index") {
+                                                                                                                _loadScalar(a, l, _argIdx(pi, 1), 1);
+                                                                                                                _slotAddr(a, l, _argIdx(pi, 0), 16);
+                                                                                                                asmLdrImm(a, 2, 16, 8);
+                                                                                                                int bad = _stub(a, l, line, "array index out of bounds");
+                                                                                                                asmCmpImm(a, 1, 0);
+                                                                                                                asmBCond(a, condLT(), bad);
+                                                                                                                asmCmpReg(a, 1, 2);
+                                                                                                                asmBCond(a, condGE(), bad);
+                                                                                                                _storeScalar(a, l, pi.dst, 1);
+                                                                                                            } else {
+                                                                                                                if (op == "checked.byte") {
+                                                                                                                    _loadScalar(a, l, _argIdx(pi, 0), 0);
+                                                                                                                    int bad = _stub(a, l, line, "byte out of range");
+                                                                                                                    asmCmpImm(a, 0, 0);
+                                                                                                                    asmBCond(a, condLT(), bad);
+                                                                                                                    asmCmpImm(a, 0, 255);
+                                                                                                                    asmBCond(a, condGT(), bad);
+                                                                                                                    _storeScalar(a, l, pi.dst, 0);
+                                                                                                                } else {
+                                                                                                                    if (op == "array.load") {
+                                                                                                                        int aidx = _argIdx(pi, 0);
+                                                                                                                        String atyp = _planSlot(plan, aidx).typ;
+                                                                                                                        _slotAddr(a, l, aidx, 15);
+                                                                                                                        asmLdrImm(a, 14, 15, 0);
+                                                                                                                        _loadScalar(a, l, _argIdx(pi, 1), 1);
+                                                                                                                        if (atyp == "byte[]") {
+                                                                                                                            asmAddReg(a, 14, 14, 1);
+                                                                                                                            asmLdrbImm(a, 0, 14, 0);
+                                                                                                                        } else {
+                                                                                                                            asmLslImm(a, 1, 1, 3);
+                                                                                                                            asmAddReg(a, 14, 14, 1);
+                                                                                                                            asmLdrImm(a, 0, 14, 0);
+                                                                                                                        }
+                                                                                                                        _storeScalar(a, l, pi.dst, 0);
+                                                                                                                    } else {
+                                                                                                                        if (op == "array.store") {
+                                                                                                                            int aidx = _argIdx(pi, 0);
+                                                                                                                            String atyp = _planSlot(plan, aidx).typ;
+                                                                                                                            _slotAddr(a, l, aidx, 15);
+                                                                                                                            asmLdrImm(a, 14, 15, 0);
+                                                                                                                            _loadScalar(a, l, _argIdx(pi, 1), 1);
+                                                                                                                            _loadScalar(a, l, _argIdx(pi, 2), 2);
+                                                                                                                            if (atyp == "byte[]") {
+                                                                                                                                asmAddReg(a, 14, 14, 1);
+                                                                                                                                asmStrbImm(a, 2, 14, 0);
+                                                                                                                            } else {
+                                                                                                                                asmLslImm(a, 1, 1, 3);
+                                                                                                                                asmAddReg(a, 14, 14, 1);
+                                                                                                                                asmStrImm(a, 2, 14, 0);
+                                                                                                                            }
+                                                                                                                        } else {
+                                                                                                                            if (op == "array.resize") {
+                                                                                                                                _slotAddr(a, l, _argIdx(pi, 0), 0);
+                                                                                                                                _loadScalar(a, l, _argIdx(pi, 1), 1);
+                                                                                                                                asmMovImm(a, 2, line);
+                                                                                                                                asmBl(a, rt.resizeBytes);
+                                                                                                                            } else {
+                                                                                                                                if (op == "collection.empty") {
+                                                                                                                                    NativeSlot dsl = _planSlot(plan, pi.dst);
+                                                                                                                                    asmStrImm(a, 31, regSP(), dsl.off);
+                                                                                                                                } else {
+                                                                                                                                    String e = _lowerCollection(a, l, piIdx);
+                                                                                                                                    if (e.length > 0) { return e; }
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return _autoTempGuard(a, l, pi);
+}
+
+String _keepRawTo(mut Asm a, NativeLowerer l, String typ, int srcReg) {
+    if (!isAggregate(l.t, typ)) {
+        asmLdrImm(a, 14, srcReg, 0);
+        asmStrImm(a, 14, 0, 0);
+        return "";
+    }
+    if (typ == "String") {
+        if (srcReg != 1) { asmMovReg(a, 1, srcReg); }
+        asmBl(a, l.rt.keepString);
+        return "";
+    }
+    if (typ == "int[]" || typ == "byte[]") {
+        int sz = layout(l.t, typ);
+        if (sz < 0) { return "native 未知类型 " + typ; }
+        asmCopyWords(a, 0, srcReg, sz);
+        return "";
+    }
+    if (isNativeContainer(typ)) {
+        asmMovReg(a, 12, 0);
+        asmLdrImm(a, 11, srcReg, 0);
+        int skip = asmNewLabel(a);
+        asmCbz(a, 11, skip);
+        asmMovReg(a, 0, 11);
+        asmMovImm(a, 1, 0);
+        asmBl(a, l.rt.retain);
+        asmBind(a, skip);
+        asmStrImm(a, 11, 12, 0);
+        return "";
+    }
+    if (isClass(l.t, typ)) {
+        if (srcReg != 1) { asmMovReg(a, 1, srcReg); }
+        if (!l.t.keepLabel.containsKey(typ)) { return "native 缺少 " + typ + " 清理助手"; }
+        asmBl(a, l.t.keepLabel[typ]);
+        return "";
+    }
+    return "native 后端暂不支持类型 " + typ;
+}
+
+void _loadStorageField(mut Asm a, NativeLowerer l, int slotIdx, int reg) {
+    int tmp = 16;
+    if (reg == 16) { tmp = 17; }
+    _slotAddr(a, l, slotIdx, tmp);
+    asmLdrImm(a, reg, tmp, 0);
+}
+
+void _listItemAddr(mut Asm a, int elemSize, int storageReg, int indexReg, int outReg) {
+    asmMovReg(a, outReg, indexReg);
+    asmMovImm(a, 14, elemSize);
+    asmMulReg(a, outReg, outReg, 14);
+    asmAddReg(a, outReg, storageReg, outReg);
+    asmAddImm(a, outReg, outReg, 24);
+}
+
+void _mapEntryAddr(mut Asm a, int entrySize, int storageReg, int indexReg, int outReg) {
+    asmMovReg(a, outReg, indexReg);
+    asmMovImm(a, 14, entrySize);
+    asmMulReg(a, outReg, outReg, 14);
+    asmAddReg(a, outReg, storageReg, outReg);
+    asmAddImm(a, outReg, outReg, 32);
+}
+
+void _checkBounds(mut Asm a, int indexReg, int limitReg, int failLabel, bool allowEqual) {
+    asmCmpImm(a, indexReg, 0);
+    asmBCond(a, condLT(), failLabel);
+    asmCmpReg(a, indexReg, limitReg);
+    if (allowEqual) {
+        asmBCond(a, condGT(), failLabel);
+    } else {
+        asmBCond(a, condGE(), failLabel);
+    }
+}
+
+String _lowerCollection(mut Asm a, mut NativeLowerer l, int piIdx) {
+    NativePlannedInstr pi = l.plan.instrs[piIdx];
+    IrInstr x = pi.x;
+    NativePlan plan = l.plan;
+    NativeTypes t = l.t;
+    NativeRuntime rt = l.rt;
+    String fkey = l.f.key;
+    String op = "";
+    if (x.op.byteLength > 11) {
+        op = x.op.byteSlice(11, x.op.byteLength);
+    }
+    int line = _lineNumber(x);
+    String tableTyp = _argTypeOf(plan, pi, 0);
+    bool isList = tableTyp.byteLength >= 5 && tableTyp.byteSlice(0, 5) == "List<";
+    String elem = nativeElementType(tableTyp);
+    NativeMapParts mp = nativeMapTypes(tableTyp);
+    String keyTyp = mp.key;
+    String valTyp = mp.val;
+    int elemSize = layout(t, elem);
+    int keySize = layout(t, keyTyp);
+    int valSize = layout(t, valTyp);
+    int entrySize = 8 + keySize + valSize;
+    int a0 = _argIdx(pi, 0);
+    int a1 = _argIdx(pi, 1);
+    int a2 = _argIdx(pi, 2);
+    int a3 = _argIdx(pi, 3);
+    if (op == "size" || op == "isEmpty") {
+        int zeroS = asmNewLabel(a);
+        int doneS = asmNewLabel(a);
+        _loadStorageField(a, l, a0, 1);
+        asmCbz(a, 1, zeroS);
+        asmLdrImm(a, 0, 1, 8);
+        asmB(a, doneS);
+        asmBind(a, zeroS);
+        asmMovImm(a, 0, 0);
+        asmBind(a, doneS);
+        if (op == "isEmpty") {
+            asmCmpImm(a, 0, 0);
+            asmCset(a, 0, condEQ());
+        }
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "capacity") {
+        int zero = asmNewLabel(a);
+        int done = asmNewLabel(a);
+        _loadStorageField(a, l, a0, 1);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 0, 1, 16);
+        asmB(a, done);
+        asmBind(a, zero);
+        asmMovImm(a, 0, 0);
+        asmBind(a, done);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "used") {
+        int zero = asmNewLabel(a);
+        int done = asmNewLabel(a);
+        _loadStorageField(a, l, a0, 1);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 0, 1, 24);
+        asmB(a, done);
+        asmBind(a, zero);
+        asmMovImm(a, 0, 0);
+        asmBind(a, done);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "unique") {
+        int zero = asmNewLabel(a);
+        int done = asmNewLabel(a);
+        _loadStorageField(a, l, a0, 1);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 0, 1, 0);
+        asmCmpImm(a, 0, 1);
+        asmCset(a, 0, condEQ());
+        asmB(a, done);
+        asmBind(a, zero);
+        asmMovImm(a, 0, 0);
+        asmBind(a, done);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "get") {
+        if (!isList) { return "native 后端暂不支持指令 " + x.op; }
+        int fail = _stub(a, l, line, "array index out of bounds");
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        int zero = asmNewLabel(a);
+        int after = asmNewLabel(a);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 3, 1, 8);
+        asmB(a, after);
+        asmBind(a, zero);
+        asmMovImm(a, 3, 0);
+        asmBind(a, after);
+        _checkBounds(a, 2, 3, fail, false);
+        _listItemAddr(a, elemSize, 1, 2, 15);
+        NativeSlot dsl = _planSlot(plan, pi.dst);
+        asmAddImmWide(a, 0, regSP(), dsl.off);
+        String e = _keepRawTo(a, l, elem, 15);
+        if (e.length > 0) { return e; }
+        return "";
+    }
+    if (op == "check") {
+        int fail = _dynStub(a, l, a2, "array index out of bounds");
+        _loadScalar(a, l, a1, 2);
+        _loadStorageField(a, l, a0, 1);
+        int zero = asmNewLabel(a);
+        int after = asmNewLabel(a);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 3, 1, 8);
+        asmB(a, after);
+        asmBind(a, zero);
+        asmMovImm(a, 3, 0);
+        asmBind(a, after);
+        _checkBounds(a, 2, 3, fail, false);
+        return "";
+    }
+    if (op == "append") {
+        int fail = _stub(a, l, line, "invalid list append");
+        _loadStorageField(a, l, a0, 1);
+        asmCbz(a, 1, fail);
+        asmLdrImm(a, 2, 1, 0);
+        asmCmpImm(a, 2, 1);
+        asmBCond(a, condNE(), fail);
+        asmLdrImm(a, 2, 1, 8);
+        asmLdrImm(a, 3, 1, 16);
+        asmCmpReg(a, 2, 3);
+        asmBCond(a, condHS(), fail);
+        _listItemAddr(a, elemSize, 1, 2, 15);
+        asmMovReg(a, 0, 15);
+        String e = _keepTo(a, l, a1, elem);
+        if (e.length > 0) { return e; }
+        _loadStorageField(a, l, a0, 1);
+        asmLdrImm(a, 2, 1, 8);
+        asmAddImm(a, 2, 2, 1);
+        asmStrImm(a, 2, 1, 8);
+        return "";
+    }
+    if (op == "replace") {
+        if (!isList) { return "native 后端暂不支持指令 " + x.op; }
+        int boundsFail = _stub(a, l, line, "array index out of bounds");
+        int sharedFail = _stub(a, l, line, "shared list write");
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        int zero = asmNewLabel(a);
+        int after = asmNewLabel(a);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 3, 1, 8);
+        asmB(a, after);
+        asmBind(a, zero);
+        asmMovImm(a, 3, 0);
+        asmBind(a, after);
+        _checkBounds(a, 2, 3, boundsFail, false);
+        asmLdrImm(a, 3, 1, 0);
+        asmCmpImm(a, 3, 1);
+        asmBCond(a, condNE(), sharedFail);
+        asmAddImmWide(a, 0, regSP(), pi.scratchOff);
+        String e = _keepTo(a, l, a2, elem);
+        if (e.length > 0) { return e; }
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        _listItemAddr(a, elemSize, 1, 2, 15);
+        e = _dropAt(a, l, 15, elem);
+        if (e.length > 0) { return e; }
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        _listItemAddr(a, elemSize, 1, 2, 15);
+        asmAddImmWide(a, 16, regSP(), pi.scratchOff);
+        asmCopyWords(a, 15, 16, elemSize);
+        return "";
+    }
+    if (op == "erase") {
+        if (isList) {
+            int boundsFail = _stub(a, l, line, "array index out of bounds");
+            int sharedFail = _stub(a, l, line, "shared list write");
+            _loadStorageField(a, l, a0, 1);
+            _loadScalar(a, l, a1, 2);
+            int zero = asmNewLabel(a);
+            int after = asmNewLabel(a);
+            asmCbz(a, 1, zero);
+            asmLdrImm(a, 3, 1, 8);
+            asmB(a, after);
+            asmBind(a, zero);
+            asmMovImm(a, 3, 0);
+            asmBind(a, after);
+            _checkBounds(a, 2, 3, boundsFail, false);
+            asmLdrImm(a, 3, 1, 0);
+            asmCmpImm(a, 3, 1);
+            asmBCond(a, condNE(), sharedFail);
+            _listItemAddr(a, elemSize, 1, 2, 15);
+            String e = _dropAt(a, l, 15, elem);
+            if (e.length > 0) { return e; }
+            _loadStorageField(a, l, a0, 4);
+            _loadScalar(a, l, a1, 5);
+            asmLdrImm(a, 6, 4, 8);
+            asmSubImm(a, 6, 6, 1);
+            asmStrImm(a, 6, 4, 8);
+            asmMovReg(a, 7, 5);
+            asmMovImm(a, 8, elemSize);
+            int shiftLoop = asmNewLabel(a);
+            int shiftDone = asmNewLabel(a);
+            asmBind(a, shiftLoop);
+            asmCmpReg(a, 7, 6);
+            asmBCond(a, condHS(), shiftDone);
+            asmAddImm(a, 9, 7, 1);
+            asmMulReg(a, 9, 9, 8);
+            asmAddReg(a, 9, 9, 4);
+            asmAddImm(a, 9, 9, 24);
+            asmMulReg(a, 10, 7, 8);
+            asmAddReg(a, 10, 10, 4);
+            asmAddImm(a, 10, 10, 24);
+            int off = 0;
+            while (off < elemSize) {
+                asmLdrImm(a, 11, 9, off);
+                asmStrImm(a, 11, 10, off);
+                off = off + 8;
+            }
+            asmAddImm(a, 7, 7, 1);
+            asmB(a, shiftLoop);
+            asmBind(a, shiftDone);
+        } else {
+            int sharedFail = _stub(a, l, line, "shared map write");
+            int boundsFail = _stub(a, l, line, "array index out of bounds");
+            int emptyFail = _stub(a, l, line, "empty map slot");
+            _loadStorageField(a, l, a0, 1);
+            asmCbz(a, 1, sharedFail);
+            asmLdrImm(a, 2, 1, 0);
+            asmCmpImm(a, 2, 1);
+            asmBCond(a, condNE(), sharedFail);
+            _loadScalar(a, l, a1, 2);
+            asmLdrImm(a, 3, 1, 16);
+            _checkBounds(a, 2, 3, boundsFail, false);
+            _mapEntryAddr(a, entrySize, 1, 2, 15);
+            asmLdrbImm(a, 4, 15, 0);
+            asmCmpImm(a, 4, 1);
+            asmBCond(a, condNE(), emptyFail);
+            asmAddImm(a, 0, 15, 8);
+            String e = _dropAt(a, l, 0, keyTyp);
+            if (e.length > 0) { return e; }
+            _loadStorageField(a, l, a0, 1);
+            _loadScalar(a, l, a1, 2);
+            _mapEntryAddr(a, entrySize, 1, 2, 15);
+            asmAddImm(a, 0, 15, 8 + keySize);
+            e = _dropAt(a, l, 0, valTyp);
+            if (e.length > 0) { return e; }
+            _loadStorageField(a, l, a0, 1);
+            _loadScalar(a, l, a1, 2);
+            _mapEntryAddr(a, entrySize, 1, 2, 15);
+            asmMovImm(a, 4, 2);
+            asmStrbImm(a, 4, 15, 0);
+            _loadStorageField(a, l, a0, 1);
+            asmLdrImm(a, 2, 1, 8);
+            asmSubImm(a, 2, 2, 1);
+            asmStrImm(a, 2, 1, 8);
+        }
+        return "";
+    }
+    if (op == "clear") {
+        _slotAddr(a, l, a0, 0);
+        if (!t.dropLabel.containsKey(tableTyp)) { return "native 缺少 " + tableTyp + " 清理助手"; }
+        asmBl(a, t.dropLabel[tableTyp]);
+        _slotAddr(a, l, a0, 16);
+        asmStrImm(a, 31, 16, 0);
+        return "";
+    }
+    if (op == "allocate") {
+        String tooMsg = "map too large";
+        if (isList) { tooMsg = "list too large"; }
+        int tooLarge = _dynStub(a, l, a2, tooMsg);
+        int header = 24;
+        int itemSize = elemSize;
+        if (!isList) {
+            header = 32;
+            itemSize = entrySize;
+        }
+        _loadScalar(a, l, a1, 1);
+        _slotAddr(a, l, a0, 15);
+        asmLdrImm(a, 4, 15, 0);
+        asmCbnz(a, 4, tooLarge);
+        asmCmpImm(a, 1, 0);
+        asmBCond(a, condLE(), tooLarge);
+        if (!isList) {
+            asmSubImm(a, 4, 1, 1);
+            asmAndReg(a, 4, 1, 4);
+            asmCbnz(a, 4, tooLarge);
+        }
+        int maxCap = (pointerLimit() - header) / itemSize;
+        asmMovImm(a, 3, maxCap);
+        asmCmpReg(a, 1, 3);
+        asmBCond(a, condHI(), tooLarge);
+        asmMovReg(a, 5, 1);
+        asmMovImm(a, 6, itemSize);
+        asmMulReg(a, 5, 5, 6);
+        asmAddImm(a, 5, 5, header);
+        asmMovImm(a, 0, 1);
+        asmMovReg(a, 1, 5);
+        _loadScalar(a, l, a2, 2);
+        asmBl(a, rt.alloc);
+        asmMovReg(a, 14, 0);
+        asmMovImm(a, 1, 1);
+        asmStrImm(a, 1, 14, 0);
+        _loadScalar(a, l, a1, 1);
+        asmStrImm(a, 1, 14, 16);
+        _slotAddr(a, l, a0, 15);
+        asmStrImm(a, 14, 15, 0);
+        return "";
+    }
+    if (op == "state") {
+        int fail = _stub(a, l, line, "array index out of bounds");
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        int zero = asmNewLabel(a);
+        int after = asmNewLabel(a);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 3, 1, 16);
+        asmB(a, after);
+        asmBind(a, zero);
+        asmMovImm(a, 3, 0);
+        asmBind(a, after);
+        _checkBounds(a, 2, 3, fail, false);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmLdrbImm(a, 0, 15, 0);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "bucket") {
+        int empty = _stub(a, l, line, "empty map storage");
+        _loadStorageField(a, l, a0, 1);
+        asmCbz(a, 1, empty);
+        if (keyTyp == "int") {
+            _loadScalar(a, l, a1, 0);
+            asmBl(a, rt.hashInt);
+        } else {
+            if (keyTyp == "bool") {
+                _loadScalar(a, l, a1, 0);
+                asmBl(a, rt.hashBool);
+            } else {
+                if (keyTyp == "String") {
+                    _slotAddr(a, l, a1, 0);
+                    asmBl(a, rt.hashString);
+                } else {
+                    return "native 后端暂不支持指令 " + x.op;
+                }
+            }
+        }
+        _loadStorageField(a, l, a0, 1);
+        asmLdrImm(a, 2, 1, 16);
+        asmSubImm(a, 2, 2, 1);
+        asmAndReg(a, 0, 0, 2);
+        _storeScalar(a, l, pi.dst, 0);
+        return "";
+    }
+    if (op == "key" || op == "value") {
+        if (isList) { return "native 后端暂不支持指令 " + x.op; }
+        int boundsFail = _stub(a, l, line, "array index out of bounds");
+        int emptyFail = _stub(a, l, line, "empty map slot");
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        int zero = asmNewLabel(a);
+        int after = asmNewLabel(a);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 3, 1, 16);
+        asmB(a, after);
+        asmBind(a, zero);
+        asmMovImm(a, 3, 0);
+        asmBind(a, after);
+        _checkBounds(a, 2, 3, boundsFail, false);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmLdrbImm(a, 4, 15, 0);
+        asmCmpImm(a, 4, 1);
+        asmBCond(a, condNE(), emptyFail);
+        int fieldOff = 8;
+        String typ = keyTyp;
+        if (op == "value") {
+            fieldOff = 8 + keySize;
+            typ = valTyp;
+        }
+        asmAddImmWide(a, 15, 15, fieldOff);
+        NativeSlot dsl = _planSlot(plan, pi.dst);
+        asmAddImmWide(a, 0, regSP(), dsl.off);
+        String e = _keepRawTo(a, l, typ, 15);
+        if (e.length > 0) { return e; }
+        return "";
+    }
+    if (op == "require") {
+        int missing = _dynStub(a, l, a2, "missing map key");
+        int boundsFail = _stub(a, l, line, "array index out of bounds");
+        _loadScalar(a, l, a1, 2);
+        asmCmpImm(a, 2, 0);
+        asmBCond(a, condLT(), missing);
+        _loadStorageField(a, l, a0, 1);
+        int zero = asmNewLabel(a);
+        int after = asmNewLabel(a);
+        asmCbz(a, 1, zero);
+        asmLdrImm(a, 3, 1, 16);
+        asmB(a, after);
+        asmBind(a, zero);
+        asmMovImm(a, 3, 0);
+        asmBind(a, after);
+        asmCmpReg(a, 2, 3);
+        asmBCond(a, condHS(), boundsFail);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmLdrbImm(a, 4, 15, 0);
+        asmCmpImm(a, 4, 1);
+        asmBCond(a, condNE(), missing);
+        _storeScalar(a, l, pi.dst, 2);
+        return "";
+    }
+    if (op == "store") {
+        int sharedFail = _stub(a, l, line, "shared map write");
+        int boundsFail = _stub(a, l, line, "array index out of bounds");
+        _loadStorageField(a, l, a0, 1);
+        asmCbz(a, 1, sharedFail);
+        asmLdrImm(a, 2, 1, 0);
+        asmCmpImm(a, 2, 1);
+        asmBCond(a, condNE(), sharedFail);
+        _loadScalar(a, l, a1, 2);
+        asmLdrImm(a, 3, 1, 16);
+        _checkBounds(a, 2, 3, boundsFail, false);
+        int valScratch = pi.scratchOff + keySize;
+        asmAddImmWide(a, 0, regSP(), valScratch);
+        String e = _keepTo(a, l, a3, valTyp);
+        if (e.length > 0) { return e; }
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmLdrbImm(a, 4, 15, 0);
+        int occupied = asmNewLabel(a);
+        int afterStore = asmNewLabel(a);
+        asmCmpImm(a, 4, 1);
+        asmBCond(a, condEQ(), occupied);
+        int state0 = asmNewLabel(a);
+        asmCbnz(a, 4, state0);
+        _loadStorageField(a, l, a0, 1);
+        asmLdrImm(a, 4, 1, 24);
+        asmAddImm(a, 4, 4, 1);
+        asmStrImm(a, 4, 1, 24);
+        asmBind(a, state0);
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmAddImm(a, 0, 15, 8);
+        e = _keepTo(a, l, a2, keyTyp);
+        if (e.length > 0) { return e; }
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmMovImm(a, 4, 1);
+        asmStrbImm(a, 4, 15, 0);
+        _loadStorageField(a, l, a0, 1);
+        asmLdrImm(a, 4, 1, 8);
+        asmAddImm(a, 4, 4, 1);
+        asmStrImm(a, 4, 1, 8);
+        asmB(a, afterStore);
+        asmBind(a, occupied);
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmAddImm(a, 15, 15, 8 + keySize);
+        e = _dropAt(a, l, 15, valTyp);
+        if (e.length > 0) { return e; }
+        asmBind(a, afterStore);
+        _loadStorageField(a, l, a0, 1);
+        _loadScalar(a, l, a1, 2);
+        _mapEntryAddr(a, entrySize, 1, 2, 15);
+        asmAddImm(a, 15, 15, 8 + keySize);
+        asmAddImmWide(a, 16, regSP(), valScratch);
+        asmCopyWords(a, 15, 16, valSize);
+        return "";
+    }
+    return "native 后端暂不支持指令 " + x.op;
+}

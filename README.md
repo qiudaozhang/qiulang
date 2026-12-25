@@ -119,7 +119,7 @@ PASS testParseInt
 
 ## 编译器重写
 
-编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成词法分析器、语法分析器、类型与借用检查器和中间表示。
+编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成词法分析器、语法分析器、类型与借用检查器、中间表示和机器码生成。
 
 [词法分析器](compiler/lexer.qiu) 的 `Token` 保留文件名、行列、字节偏移和原始文本，`LexResult` 同时返回 token 列表或首个错误的位置与消息。`lexBytes` 接受任意字节输入，按源码位置报告非法 UTF-8、NUL、未终止字符串或注释以及非法转义；`lexSource` 接受 UTF-8 `String`。行为与 Go 前端使用的 `text/scanner` 配置一致：Unicode 标识符规则、Go 风格字符串转义、跳过的 `//` 与 `/* */` 注释、合并连续十进制数字、`==`/`!=`/`<=`/`>=`/`&&`/`||` 双字符运算符、首字符 BOM、CRLF、制表符和按码点计数的列。字母与数字分类使用由 Go 1.27.1（Unicode 17.0.0）生成并内嵌的完整区间表。见[秋浪词法测试](compiler/lexer_test.qiu)、[Go 对照测试](lexer_rewrite_test.go) 和[差分输出工具](compiler/lexer_dump.qiu)。
 
@@ -129,7 +129,9 @@ PASS testParseInt
 
 [中间表示](compiler/ir.qiu) 消费 `CheckedProgram` 和每个检查函数体独立的节点类型/目标标注，构造结构化的 `IrProgram`、`IrFunction`、`IrInstr` 和 `IrClass`。构造过程按 Go 前端相同的求值顺序生成临时槽、受检算术、字符串/数组/类/集合/共享对象指令、清理栈和逐字段源码位置；为支持精确位置，[AST](compiler/ast.qiu) 节点额外记录结束 token、括号、条件右括号和 `else` 位置。模块私有名称在变量、参数、字段和函数名上按模块前缀限定。`buildIR` 为全部已检查函数（含不可达函数和具体泛型实例）生成 IR，并在返回前调用 `verifyProgramIR`；`verifyFunctionIR` 镜像 Go 校验器的槽位类型、借用冲突、临时值顺序、清理栈计数、数组下标来源、集合存储运算、字符串字面量与全部控制流规则。`reachableIR` 从入口沿 `call` 指令和显式原生回调表计算可达闭包并报告缺失声明、缺少函数体或回调来源错误；`defaultIrCallbacks` 保留 `@files_withFile -> @files_transfer` 和 `@files_withBytes -> @files_transferBytes`。`dumpIR` 输出与 `ql emit-ir` 逐字节一致的文本，包括原生声明和全部不可达函数。字符串字面量使用 Go 风格解码和规范化转义，Unicode 可打印判定使用由 Go 1.27.1 生成的区间表。见[秋浪中间表示测试](compiler/ir_test.qiu)、[Go 对照测试](ir_rewrite_test.go) 和[差分输出工具](compiler/ir_dump.qiu)（`--reach` 输出可达函数集合）。
 
-Go 前端和正式编译路径目前仍使用 Go 实现的解析器、检查器和 IR 生成器；秋浪实现独立验证，供后续机器码生成阶段使用。
+[机器码生成](compiler/native_codegen.qiu) 消费已验证 `IrProgram` 并按 `main` 可达性裁剪（复用 `reachableIR` 与原生回调表），为 `darwin/arm64`、`linux/arm64` 和 `linux/amd64` 构造与 Go 后端逐字节一致的已解析机器码镜像。[native_state.qiu](compiler/native_state.qiu)、[native_asm.qiu](compiler/native_asm.qiu) 和 [native_x86.qiu](compiler/native_x86.qiu) 实现 AArch64 指令编码、分支/ADR 修正、字符串池与重定位记录，以及把同一 AArch64 形态降级翻译到 x86-64（内存寄存器文件、Linux 系统调用桥和物理入口）；[native_runtime.qiu](compiler/native_runtime.qiu)、[native_runtime_ops.qiu](compiler/native_runtime_ops.qiu) 和 [native_platform.qiu](compiler/native_platform.qiu) 生成系统调用、分配器、清理栈、统计、字符串、数组、哈希、环境变量以及文件/时钟/参数/诊断平台助手；[native_types.qiu](compiler/native_types.qiu) 计算类型布局并生成 keep/retain/drop/release 与集合清理助手；[native_lower.qiu](compiler/native_lower.qiu) 规划栈帧、参数区、临时清理槽与 scratch 区，并降低全部 IR 指令（受检算术、调用、控制流、字符串、数组、类、集合、`shared`、诊断和清理）。`native_dump` 差分工具输出目标、AArch64 字流或 x86-64 代码/只读数据、字符串符号与重定位、分支/字符串修正、函数符号地址和入口。见[秋浪机器码测试](compiler/native_test.qiu)、[Go 差分测试](native_rewrite_test.go) 和[差分输出工具](compiler/native_dump.qiu)。
+
+Go 前端、正式编译路径和 Mach-O/ELF 写出目前仍使用 Go 实现；秋浪机器码生成独立验证，产出与 Go 后端逐字节一致的已解析镜像，供后续链接阶段消费。
 
 ```sh
 ./ql test compiler/lexer_test.qiu
@@ -140,6 +142,8 @@ go test -count=1 -run '^TestParserRewrite' ./...
 go test -count=1 -run '^TestCheckerRewrite' ./...
 ./ql test compiler/ir_test.qiu
 go test -count=1 -run '^TestIRRewrite' ./...
+./ql test compiler/native_test.qiu
+go test -count=1 -run '^TestNativeRewrite' ./...
 ```
 
 ## 查看编译过程
@@ -634,6 +638,8 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 [语法重写测试](parser_rewrite_test.go) 编译并运行[秋浪语法差分工具](compiler/parser_dump.qiu)，解析仓库中全部 `.qiu` 源文件并检查 AST 节点可达性、子节点范围和源码位置；对一组语法错误逐项比较 Go 前端与秋浪解析器的错误位置、消息和诊断行，并覆盖词法错误传播、BOM、泛型调用与比较表达式消歧、集合字面量、数组、`shared`、控制流和运算符优先级。[秋浪语法测试](compiler/parser_test.qiu) 验证 AST 结构、声明与表达式节点、位置和错误结果。
 
 [中间表示重写测试](ir_rewrite_test.go) 编译并运行[秋浪中间表示差分工具](compiler/ir_dump.qiu)，对全部示例、跨模块标准库、本地模块、原生与平台声明、泛型实例、集合、共享对象、字符串转义和不可达函数逐字节比较秋浪 `buildIR`/`dumpIR` 与 Go `emit-ir`，并比较两侧可达集合；同时覆盖十多次重复构建的确定性输出、输入错误的首个诊断位置和消息，以及无效 IR 校验拒绝。[秋浪中间表示测试](compiler/ir_test.qiu) 直接验证 IR 构造与文本、规范化字符串转义、清理与借用规则拒绝、可达性回调及其错误诊断、泛型实例和重复构建稳定性。
+
+[机器码生成重写测试](native_rewrite_test.go) 编译并运行[秋浪机器码差分工具](compiler/native_dump.qiu)，对全部示例、跨模块标准库、本地模块、平台与文件声明、泛型实例、类、字符串/字节数组、集合、`shared`、算术与边界诊断、未使用原生声明裁剪以及 `darwin/arm64`、`linux/arm64`、`linux/amd64` 三个目标，逐字节比较秋浪镜像与 Go `nativeImage`/`amd64Image` 的字流/代码、只读字符串、符号地址、字符串修正和入口，并覆盖 20 次重复生成的确定性、错误诊断和未知原生声明拒绝；[秋浪机器码测试](compiler/native_test.qiu) 直接验证位运算辅助、AArch64/x86-64 编码、分支解析、字符串驻留与 Linux 系统调用桥生成。
 
 [类型与借用重写测试](checker_rewrite_test.go) 编译并运行[秋浪检查差分工具](compiler/checker_dump.qiu)，逐项对照 Go 前端错误位置、消息、关联位置和诊断行，覆盖类型模式、入口、返回路径、循环类型、整数与字符串校验、泛型推断/冲突/实例体、`mut`/只读/`shared`、调用借用冲突与嵌套实参、集合与 `String()` 方法、数组调整大小、集合字面量与下标；对有效源码及示例、全部标准库导入、本地模块、`compiler/lexer_dump.qiu`、`compiler/parser_dump.qiu` 和自检的 `compiler/checker_dump.qiu` 比较已检查函数顺序、具体类型定义顺序、受管类型和原生声明，并覆盖本地模块缺失、循环、私有符号、重复定义、入口归属和模块内错误；[秋浪检查测试](compiler/checker_test.qiu) 验证类型/目标/根/标志标注、泛型实例、借用关联位置、集合回退检查和模块私有性。
 

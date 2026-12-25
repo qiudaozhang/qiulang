@@ -1,0 +1,576 @@
+// Native type layout and keep/drop/retain/release helper emission.
+
+import local.ir;
+import local.native_state;
+import local.native_asm;
+
+class NativeTypes {
+    List<IrClass> classes;
+    Map<String, int> classMap;
+    Map<String, bool> managed;
+    Map<String, int> layouts;
+    Map<String, bool> classSet;
+    Map<String, bool> collSet;
+    Map<String, int> dropLabel;
+    Map<String, int> keepLabel;
+    Map<String, int> retainLabel;
+    Map<String, int> releaseLabel;
+    NativeRuntime rt;
+}
+
+class NativeTypeParts {
+    String base;
+    List<String> args;
+}
+
+class NativeField {
+    int off;
+    String typ;
+    bool ok;
+}
+
+class NativeMapParts {
+    String key;
+    String val;
+}
+
+NativeTypeParts splitNativeType(String s) {
+    List<String> noArgs = [];
+    int open = -1;
+    int i = 0;
+    while (i < s.byteLength) {
+        if (s.byteAt(i) == 60) {
+            open = i;
+            i = s.byteLength;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (open < 0) {
+        return NativeTypeParts(s, noArgs);
+    }
+    List<String> parts = [];
+    int start = open + 1;
+    int depth = 0;
+    int j = start;
+    bool done = false;
+    while (j < s.byteLength && !done) {
+        int ch = s.byteAt(j);
+        if (ch == 60) {
+            depth = depth + 1;
+        } else {
+            if (ch == 62) {
+                if (depth == 0) {
+                    parts.add(s.byteSlice(start, j));
+                    done = true;
+                } else {
+                    depth = depth - 1;
+                }
+            } else {
+                if (ch == 44 && depth == 0) {
+                    parts.add(s.byteSlice(start, j));
+                    start = j + 1;
+                }
+            }
+        }
+        if (!done) { j = j + 1; }
+    }
+    return NativeTypeParts(s.byteSlice(0, open), parts);
+}
+
+bool isNativeContainer(String s) {
+    if (s.byteLength >= 5 && s.byteSlice(0, 5) == "List<") { return true; }
+    if (s.byteLength >= 4 && s.byteSlice(0, 4) == "Map<") { return true; }
+    return false;
+}
+
+String nativeElementType(String typ) {
+    NativeTypeParts p = splitNativeType(typ);
+    if (p.base == "List" && p.args.length == 1) { return p.args[0]; }
+    return "";
+}
+
+NativeMapParts nativeMapTypes(String typ) {
+    NativeTypeParts p = splitNativeType(typ);
+    if (p.base == "Map" && p.args.length == 2) {
+        return NativeMapParts(p.args[0], p.args[1]);
+    }
+    return NativeMapParts("", "");
+}
+
+bool managedType(NativeTypes t, String typ) {
+    if (!t.managed.containsKey(typ)) { return false; }
+    return t.managed[typ];
+}
+
+NativeTypes newNativeTypes(IrProgram p, NativeRuntime rt, List<IrFunction> funcs) {
+    List<IrClass> classes = [];
+    Map<String, int> classMap = {};
+    Map<String, bool> managed = {};
+    Map<String, int> layouts = {};
+    Map<String, bool> classSet = {};
+    Map<String, bool> collSet = {};
+    Map<String, int> dropLabel = {};
+    Map<String, int> keepLabel = {};
+    Map<String, int> retainLabel = {};
+    Map<String, int> releaseLabel = {};
+    managed["String"] = true;
+    int i = 0;
+    while (i < p.managed.length) {
+        managed[p.managed[i]] = true;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < p.classes.length) {
+        IrClass c = p.classes[i];
+        classMap[c.key] = classes.length;
+        classes.add(c);
+        i = i + 1;
+    }
+    NativeTypes t = NativeTypes(classes, classMap, managed, layouts, classSet,
+        collSet, dropLabel, keepLabel, retainLabel, releaseLabel, rt);
+    i = 0;
+    while (i < funcs.length) {
+        IrFunction f = funcs[i];
+        _addType(t, f.ret);
+        int j = 0;
+        while (j < f.paramTypes.length) {
+            _addType(t, f.paramTypes[j]);
+            j = j + 1;
+        }
+        j = 0;
+        while (j < f.code.length) {
+            _addType(t, f.code[j].typ);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return t;
+}
+
+void _addType(mut NativeTypes t, String typ) {
+    if (typ.length == 0 || typ == "void") { return; }
+    NativeTypeParts parts = splitNativeType(typ);
+    if (parts.base == "List" || parts.base == "Map") {
+        if (!managedType(t, typ)) { return; }
+        if (t.collSet.containsKey(typ)) { return; }
+        t.collSet[typ] = true;
+        int i = 0;
+        while (i < parts.args.length) {
+            _addType(t, parts.args[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    if (t.classMap.containsKey(typ)) {
+        if (!t.classSet.containsKey(typ)) {
+            t.classSet[typ] = true;
+            IrClass c = t.classes[t.classMap[typ]];
+            int i = 0;
+            while (i < c.fieldTypes.length) {
+                _addType(t, c.fieldTypes[i]);
+                i = i + 1;
+            }
+        }
+    }
+}
+
+bool isClass(NativeTypes t, String typ) {
+    return t.classMap.containsKey(typ);
+}
+
+int layout(NativeTypes t, String typ) {
+    if (typ.length == 0 || typ == "void") { return 0; }
+    if (typ == "int" || typ == "bool" || typ == "byte" || typ == "@index") {
+        return 8;
+    }
+    if (typ == "String" || typ == "byte[]") { return 24; }
+    if (typ == "int[]") { return 16; }
+    if (isNativeContainer(typ)) { return 8; }
+    if (t.classMap.containsKey(typ)) {
+        IrClass c = t.classes[t.classMap[typ]];
+        int n = 0;
+        int i = 0;
+        while (i < c.fieldTypes.length) {
+            int sz = layout(t, c.fieldTypes[i]);
+            if (sz < 0) { return -1; }
+            n = n + sz;
+            i = i + 1;
+        }
+        return n;
+    }
+    return -1;
+}
+
+NativeField fieldOf(NativeTypes t, String typ, String field) {
+    if (!t.classMap.containsKey(typ)) {
+        return NativeField(0, "", false);
+    }
+    IrClass c = t.classes[t.classMap[typ]];
+    int off = 0;
+    int i = 0;
+    while (i < c.fieldNames.length) {
+        int sz = layout(t, c.fieldTypes[i]);
+        if (sz < 0) { return NativeField(0, "", false); }
+        if (c.fieldNames[i] == field) {
+            return NativeField(off, c.fieldTypes[i], true);
+        }
+        off = off + sz;
+        i = i + 1;
+    }
+    return NativeField(0, "", false);
+}
+
+bool passIndirect(NativeTypes t, String typ) {
+    return isClass(t, typ) || isNativeContainer(typ);
+}
+
+bool isAggregate(NativeTypes t, String typ) {
+    return typ == "String" || typ == "int[]" || typ == "byte[]" ||
+        isClass(t, typ) || isNativeContainer(typ);
+}
+
+bool needsDrop(NativeTypes t, String typ) {
+    if (typ == "String") { return true; }
+    if (isNativeContainer(typ)) { return managedType(t, typ); }
+    return isClass(t, typ) && managedType(t, typ);
+}
+
+void allocLabels(mut NativeTypes t, mut Asm a, String typ) {
+    if (!t.dropLabel.containsKey(typ) && (isClass(t, typ) || isNativeContainer(typ))) {
+        t.dropLabel[typ] = asmNewLabel(a);
+    }
+    if (isClass(t, typ)) {
+        if (!t.keepLabel.containsKey(typ)) { t.keepLabel[typ] = asmNewLabel(a); }
+        if (!t.retainLabel.containsKey(typ)) { t.retainLabel[typ] = asmNewLabel(a); }
+        if (!t.releaseLabel.containsKey(typ)) { t.releaseLabel[typ] = asmNewLabel(a); }
+    }
+}
+
+bool _strLess(String a, String b) {
+    int n = a.byteLength;
+    if (b.byteLength < n) { n = b.byteLength; }
+    int i = 0;
+    while (i < n) {
+        int ca = a.byteAt(i);
+        int cb = b.byteAt(i);
+        if (ca != cb) { return ca < cb; }
+        i = i + 1;
+    }
+    return a.byteLength < b.byteLength;
+}
+
+List<String> _sortedStrings(List<String> input) {
+    List<String> out = [];
+    List<int> used = [];
+    int i = 0;
+    while (i < input.length) {
+        used.add(0);
+        i = i + 1;
+    }
+    while (out.length < input.length) {
+        int best = -1;
+        int j = 0;
+        while (j < input.length) {
+            if (used[j] == 0) {
+                if (best < 0 || _strLess(input[j], input[best])) { best = j; }
+            }
+            j = j + 1;
+        }
+        out.add(input[best]);
+        used[best] = 1;
+    }
+    return out;
+}
+
+void prepare(mut NativeTypes t, mut Asm a) {
+    List<String> classNames = _sortedStrings(t.classSet.keys());
+    int i = 0;
+    while (i < classNames.length) {
+        allocLabels(t, a, classNames[i]);
+        i = i + 1;
+    }
+    List<String> collNames = _sortedStrings(t.collSet.keys());
+    i = 0;
+    while (i < collNames.length) {
+        allocLabels(t, a, collNames[i]);
+        i = i + 1;
+    }
+}
+
+String emitValueDrop(NativeTypes t, mut Asm a, int addr, String typ) {
+    if (!needsDrop(t, typ)) { return ""; }
+    if (typ == "String") {
+        asmMovReg(a, 0, addr);
+        asmBl(a, t.rt.dropString);
+        return "";
+    }
+    if (isNativeContainer(typ) || isClass(t, typ)) {
+        if (!t.dropLabel.containsKey(typ)) { return "native 缺少 " + typ + " 清理助手"; }
+        asmMovReg(a, 0, addr);
+        asmBl(a, t.dropLabel[typ]);
+    }
+    return "";
+}
+
+void emitRetainManaged(NativeTypes t, mut Asm a, int addrReg, String typ) {
+    IrClass c = t.classes[t.classMap[typ]];
+    int off = 0;
+    int i = 0;
+    while (i < c.fieldTypes.length) {
+        String ftyp = c.fieldTypes[i];
+        if (managedType(t, ftyp)) {
+            if (ftyp == "String") {
+                asmAddImmWide(a, 0, addrReg, off);
+                asmLdrImm(a, 0, 0, 16);
+                int skip = asmNewLabel(a);
+                asmCbz(a, 0, skip);
+                asmMovImm(a, 1, 0);
+                asmBl(a, t.rt.retain);
+                asmBind(a, skip);
+            } else {
+                if (isNativeContainer(ftyp)) {
+                    asmAddImmWide(a, 0, addrReg, off);
+                    asmLdrImm(a, 0, 0, 0);
+                    int skip = asmNewLabel(a);
+                    asmCbz(a, 0, skip);
+                    asmMovImm(a, 1, 0);
+                    asmBl(a, t.rt.retain);
+                    asmBind(a, skip);
+                } else {
+                    if (isClass(t, ftyp)) {
+                        asmAddImmWide(a, 0, addrReg, off);
+                        if (!t.retainLabel.containsKey(ftyp)) {
+                            // Valid programs always allocate helper labels in prepare.
+                            asmBl(a, 0);
+                        } else {
+                            asmBl(a, t.retainLabel[ftyp]);
+                        }
+                    }
+                }
+            }
+        }
+        int sz = layout(t, ftyp);
+        if (sz > 0) { off = off + sz; }
+        i = i + 1;
+    }
+}
+
+String emitClass(NativeTypes t, mut Asm a, String name) {
+    int size = layout(t, name);
+    if (size < 0) { return "native 未知类型 " + name; }
+    if (!t.classMap.containsKey(name)) { return "native 缺少类 " + name; }
+    IrClass c = t.classes[t.classMap[name]];
+    // keep_Class(dst, src): copy then retain managed fields in place.
+    asmBind(a, t.keepLabel[name]);
+    asmCopyWords(a, 0, 1, size);
+    asmB(a, t.retainLabel[name]);
+
+    // retain_Class(addr): retain managed fields without copying.
+    asmBind(a, t.retainLabel[name]);
+    bool needsRetain = false;
+    int i = 0;
+    while (i < c.fieldTypes.length) {
+        if (managedType(t, c.fieldTypes[i])) { needsRetain = true; }
+        i = i + 1;
+    }
+    if (needsRetain) {
+        asmSubImm(a, regSP(), regSP(), 16);
+        asmStrImm(a, 30, regSP(), 8);
+        asmStrImm(a, 19, regSP(), 0);
+        asmMovReg(a, 19, 0);
+        emitRetainManaged(t, a, 19, name);
+        asmLdrImm(a, 19, regSP(), 0);
+        asmLdrImm(a, 30, regSP(), 8);
+        asmAddImm(a, regSP(), regSP(), 16);
+    }
+    asmRet(a);
+
+    // drop_Class(addr): drop managed fields.
+    asmBind(a, t.dropLabel[name]);
+    bool mustDrop = false;
+    i = 0;
+    while (i < c.fieldTypes.length) {
+        if (needsDrop(t, c.fieldTypes[i])) { mustDrop = true; }
+        i = i + 1;
+    }
+    if (mustDrop) {
+        asmSubImm(a, regSP(), regSP(), 16);
+        asmStrImm(a, 30, regSP(), 8);
+        asmStrImm(a, 19, regSP(), 0);
+        asmMovReg(a, 19, 0);
+        int off = 0;
+        i = 0;
+        while (i < c.fieldTypes.length) {
+            String ftyp = c.fieldTypes[i];
+            if (needsDrop(t, ftyp)) {
+                asmAddImmWide(a, 0, 19, off);
+                if (ftyp == "String") {
+                    asmBl(a, t.rt.dropString);
+                } else {
+                    if (!t.dropLabel.containsKey(ftyp)) { return "native 缺少 " + ftyp + " 清理助手"; }
+                    asmBl(a, t.dropLabel[ftyp]);
+                }
+            }
+            int sz = layout(t, ftyp);
+            if (sz > 0) { off = off + sz; }
+            i = i + 1;
+        }
+        asmLdrImm(a, 19, regSP(), 0);
+        asmLdrImm(a, 30, regSP(), 8);
+        asmAddImm(a, regSP(), regSP(), 16);
+    }
+    asmRet(a);
+
+    // release_Class(box): drop the item stored after the refcount word.
+    asmBind(a, t.releaseLabel[name]);
+    asmAddImm(a, 0, 0, 8);
+    asmB(a, t.dropLabel[name]);
+    return "";
+}
+
+List<int> _typeRegs1() {
+    List<int> r = [];
+    r.add(19); r.add(16);
+    return r;
+}
+
+List<int> _typeRegs4() {
+    List<int> r = [];
+    r.add(19); r.add(32);
+    r.add(20); r.add(24);
+    r.add(21); r.add(16);
+    r.add(22); r.add(8);
+    return r;
+}
+
+String emitCollectionDrop(NativeTypes t, mut Asm a, String name) {
+    NativeTypeParts parts = splitNativeType(name);
+    String base = parts.base;
+    List<String> args = parts.args;
+    int elemSize = 0;
+    int keySize = 0;
+    int valSize = 0;
+    if (base == "List") {
+        elemSize = layout(t, args[0]);
+        if (elemSize < 0) { return "native 未知类型 " + args[0]; }
+    } else {
+        keySize = layout(t, args[0]);
+        if (keySize < 0) { return "native 未知类型 " + args[0]; }
+        valSize = layout(t, args[1]);
+        if (valSize < 0) { return "native 未知类型 " + args[1]; }
+    }
+    asmBind(a, t.dropLabel[name]);
+    bool noManaged = false;
+    if (base == "List") {
+        noManaged = !needsDrop(t, args[0]);
+    } else {
+        if (base == "Map") {
+            noManaged = !needsDrop(t, args[0]) && !needsDrop(t, args[1]);
+        }
+    }
+    if (noManaged) {
+        asmSaveFrame(a, 32, _typeRegs1(), 24);
+        int done = asmNewLabel(a);
+        asmLdrImm(a, 19, 0, 0);
+        asmCbz(a, 19, done);
+        asmLdrImm(a, 1, 19, 0);
+        asmSubImm(a, 1, 1, 1);
+        asmStrImm(a, 1, 19, 0);
+        asmCbnz(a, 1, done);
+        asmMovReg(a, 0, 19);
+        asmBl(a, t.rt.dealloc);
+        asmBind(a, done);
+        asmRestoreFrame(a, 32, _typeRegs1(), 24);
+        asmRet(a);
+        return "";
+    }
+    asmSaveFrame(a, 48, _typeRegs4(), 40);
+    int done = asmNewLabel(a);
+    asmLdrImm(a, 19, 0, 0);
+    asmCbz(a, 19, done);
+    asmLdrImm(a, 1, 19, 0);
+    asmSubImm(a, 1, 1, 1);
+    asmStrImm(a, 1, 19, 0);
+    asmCbnz(a, 1, done);
+    if (base == "List") {
+        asmLdrImm(a, 20, 19, 8);
+        asmMovImm(a, 21, 0);
+        int loop = asmNewLabel(a);
+        int loopDone = asmNewLabel(a);
+        asmBind(a, loop);
+        asmCmpReg(a, 21, 20);
+        asmBCond(a, condHS(), loopDone);
+        asmMovReg(a, 0, 21);
+        if (elemSize == 1) {
+            asmAddImm(a, 0, 19, 24);
+            asmAddReg(a, 0, 0, 21);
+        } else {
+            asmMovImm(a, 2, elemSize);
+            asmMulReg(a, 0, 0, 2);
+            asmAddImm(a, 0, 0, 24);
+            asmAddReg(a, 0, 0, 19);
+        }
+        String e = emitValueDrop(t, a, 0, args[0]);
+        if (e.length > 0) { return e; }
+        asmAddImm(a, 21, 21, 1);
+        asmB(a, loop);
+        asmBind(a, loopDone);
+    } else {
+        asmLdrImm(a, 20, 19, 16);
+        asmMovImm(a, 21, 0);
+        int entrySize = 8 + keySize + valSize;
+        int loop = asmNewLabel(a);
+        int loopDone = asmNewLabel(a);
+        int skip = asmNewLabel(a);
+        asmBind(a, loop);
+        asmCmpReg(a, 21, 20);
+        asmBCond(a, condHS(), loopDone);
+        asmMovReg(a, 22, 21);
+        asmMovImm(a, 2, entrySize);
+        asmMulReg(a, 22, 22, 2);
+        asmAddImm(a, 22, 22, 32);
+        asmAddReg(a, 22, 22, 19);
+        asmLdrbImm(a, 0, 22, 0);
+        asmCmpImm(a, 0, 1);
+        asmBCond(a, condNE(), skip);
+        if (needsDrop(t, args[0])) {
+            asmAddImm(a, 0, 22, 8);
+            String e = emitValueDrop(t, a, 0, args[0]);
+            if (e.length > 0) { return e; }
+        }
+        if (needsDrop(t, args[1])) {
+            asmAddImm(a, 0, 22, 8 + keySize);
+            String e = emitValueDrop(t, a, 0, args[1]);
+            if (e.length > 0) { return e; }
+        }
+        asmBind(a, skip);
+        asmAddImm(a, 21, 21, 1);
+        asmB(a, loop);
+        asmBind(a, loopDone);
+    }
+    asmMovReg(a, 0, 19);
+    asmBl(a, t.rt.dealloc);
+    asmBind(a, done);
+    asmRestoreFrame(a, 48, _typeRegs4(), 40);
+    asmRet(a);
+    return "";
+}
+
+String emitNativeTypes(NativeTypes t, mut Asm a) {
+    List<String> classNames = _sortedStrings(t.classSet.keys());
+    int i = 0;
+    while (i < classNames.length) {
+        String e = emitClass(t, a, classNames[i]);
+        if (e.length > 0) { return e; }
+        i = i + 1;
+    }
+    List<String> collNames = _sortedStrings(t.collSet.keys());
+    i = 0;
+    while (i < collNames.length) {
+        String e = emitCollectionDrop(t, a, collNames[i]);
+        if (e.length > 0) { return e; }
+        i = i + 1;
+    }
+    return "";
+}

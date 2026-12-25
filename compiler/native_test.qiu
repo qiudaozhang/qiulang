@@ -1,0 +1,107 @@
+import std.test;
+import local.native_state;
+import local.native_asm;
+import local.native_x86;
+
+void testBitHelpers() {
+    expectInt(band(12, 10), 8, "band");
+    expectInt(bor(12, 10), 14, "bor");
+    expectInt(bxor(12, 10), 6, "bxor");
+    expectInt(shl(3, 5), 96, "shl");
+    expectInt(shr(96, 5), 3, "shr");
+    expectInt(low16(-1), 65535, "low16 -1");
+    expectInt(low16(-5), 65531, "low16 -5");
+    expectInt(lowBits(-1, 8), 255, "lowBits -1");
+    expectInt(lowBits(-4, 2), 0, "lowBits -4");
+    expectInt(lowBits(-4, 21), 2097148, "lowBits -4 21");
+    expectInt(lowBits(7, 26), 7, "lowBits 7");
+}
+
+void testArmAssembly() {
+    Asm a = newArmAsm(false);
+    asmMovImm(a, 0, 5);
+    expectInt(a.words.length, 1, "movImm small length");
+    expectInt(a.words[0], 3531604128, "movImm small word");
+    asmMovImm(a, 1, -1);
+    expectInt(a.words.length, 5, "movImm all ones length");
+    expectInt(a.words[1], 3533701089, "movz -1 low");
+    expectInt(a.words[4], 4076863457, "movk -1 high");
+
+    Asm b = newArmAsm(false);
+    int target = asmNewLabel(b);
+    asmCbz(b, 0, target);
+    asmRet(b);
+    asmBind(b, target);
+    expectString(asmResolve(b), "", "arm resolve cbz");
+    expectInt(b.words[0], 3019898944, "patched cbz");
+    expectInt(b.words[1], 3596551104, "arm ret");
+
+    Asm c = newArmAsm(false);
+    asmLeaString(c, 0, "ab");
+    asmLeaString(c, 1, "ab");
+    asmLeaString(c, 2, "c");
+    expectInt(c.stringNames.length, 2, "interned string count");
+    expectString(c.stringNames[0], "l_str_0", "first string symbol");
+    expectString(c.stringNames[1], "l_str_1", "second string symbol");
+    expectInt(c.stringOffsets[0], 0, "first string offset");
+    expectInt(c.stringOffsets[1], 3, "second string offset");
+    expectInt(c.cstring.length, 5, "cstring length");
+    expectInt(c.relocAdrp.length, 3, "reloc count");
+    expectString(c.relocSymbol[1], "l_str_0", "shared string reloc");
+
+    Asm d = newArmAsm(false);
+    int missing = asmNewLabel(d);
+    asmB(d, missing);
+    expect(asmResolve(d) != "", "unbound label rejected");
+}
+
+void testX86Assembly() {
+    Asm x = newX86Asm();
+    asmMovImm(x, 0, 5);
+    asmRet(x);
+    expectString(asmResolve(x), "", "x86 resolve");
+    expectInt(x.code[0], 72, "x86 rex prefix");
+    expectInt(x.code[1], 184, "x86 mov rax opcode");
+    expectInt(x.code[2], 5, "x86 mov imm low");
+    expectInt(x.code[9], 0, "x86 mov imm high");
+    expectInt(x.code[10], 72, "x86 store rex");
+    expectInt(x.code[11], 137, "x86 store opcode");
+    expectInt(x.code[17], 195, "x86 ret");
+
+    Asm y = newX86Asm();
+    int target = asmNewLabel(y);
+    asmBl(y, target);
+    asmRet(y);
+    asmBind(y, target);
+    expectString(asmResolve(y), "", "x86 branch resolve");
+    expectInt(y.code[0], 232, "x86 call opcode");
+    expectInt(y.code[1], 1, "x86 call displacement");
+    expectInt(y.code[5], 195, "x86 call target boundary");
+    expectInt(y.code[2], 0, "x86 call displacement high");
+
+    Asm z = newX86Asm();
+    asmLeaString(z, 0, "ab");
+    asmLeaString(z, 1, "ab");
+    asmLeaString(z, 2, "c");
+    expectInt(z.rodata.length, 5, "x86 rodata length");
+    expectInt(z.strFixAt.length, 3, "x86 string fixups");
+    expectInt(z.strFixOff[0], 0, "x86 first string offset");
+    expectInt(z.strFixOff[1], 0, "x86 shared string offset");
+    expectInt(z.strFixOff[2], 3, "x86 second string offset");
+
+    Asm w = newX86Asm();
+    int missing = asmNewLabel(w);
+    asmBl(w, missing);
+    expect(asmResolve(w) != "", "x86 unbound label rejected");
+}
+
+void testLinuxSyscallEmission() {
+    Asm a = newArmAsm(true);
+    asmSyscall(a, darwinWrite());
+    expect(a.words.length > 4, "linux arm write syscall sequence");
+    Asm x = newX86Asm();
+    asmSyscall(x, darwinWrite());
+    expect(x.code.length > 10, "x86 syscall call sequence");
+    expectString(asmResolve(x), "", "x86 syscall resolve");
+    expect(x.code.length > 500, "x86 bridge emitted");
+}

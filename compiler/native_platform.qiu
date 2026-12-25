@@ -1,0 +1,516 @@
+// Native platform helper functions and declarations. Mirrors
+// native_platform.go: syscall wrappers, file adapters, time, argument access,
+// diagnostics reporting and the declaration dispatch table.
+
+import local.native_state;
+import local.native_asm;
+import local.ir;
+
+List<int> _regs1(int r0, int o0) {
+    List<int> rs = newInts();
+    rs.add(r0);
+    rs.add(o0);
+    return rs;
+}
+
+List<int> _regs2(int r0, int o0, int r1, int o1) {
+    List<int> rs = newInts();
+    rs.add(r0);
+    rs.add(o0);
+    rs.add(r1);
+    rs.add(o1);
+    return rs;
+}
+
+List<int> _regs3(int r0, int o0, int r1, int o1, int r2, int o2) {
+    List<int> rs = newInts();
+    rs.add(r0);
+    rs.add(o0);
+    rs.add(r1);
+    rs.add(o1);
+    rs.add(r2);
+    rs.add(o2);
+    return rs;
+}
+
+List<int> _regs4(int r0, int o0, int r1, int o1, int r2, int o2, int r3, int o3) {
+    List<int> rs = newInts();
+    rs.add(r0);
+    rs.add(o0);
+    rs.add(r1);
+    rs.add(o1);
+    rs.add(r2);
+    rs.add(o2);
+    rs.add(r3);
+    rs.add(o3);
+    return rs;
+}
+
+List<int> _regs5(int r0, int o0, int r1, int o1, int r2, int o2, int r3, int o3, int r4, int o4) {
+    List<int> rs = newInts();
+    rs.add(r0);
+    rs.add(o0);
+    rs.add(r1);
+    rs.add(o1);
+    rs.add(r2);
+    rs.add(o2);
+    rs.add(r3);
+    rs.add(o3);
+    rs.add(r4);
+    rs.add(o4);
+    return rs;
+}
+
+int _alignNative16(int n) {
+    return ((n + 15) / 16) * 16;
+}
+
+void emitNativePlatformHelpers(mut Asm a, NativeRuntime rt) {
+    // read(x0=fd, x1=buffer, x2=len) -> bytes or -1
+    asmBind(a, rt.sysRead);
+    asmMovImm(a, 15, 0);
+    asmCmpImm(a, 15, 1);
+    asmSyscall(a, darwinRead());
+    int okRead = asmNewLabel(a);
+    asmBCond(a, condLO(), okRead);
+    asmMovImm(a, 0, -1);
+    asmBind(a, okRead);
+    asmRet(a);
+
+    // open(x0=path, x1=flags, x2=mode) -> fd or -1
+    asmBind(a, rt.sysOpen);
+    asmMovImm(a, 15, 0);
+    asmCmpImm(a, 15, 1);
+    asmSyscall(a, darwinOpen());
+    int okOpen = asmNewLabel(a);
+    asmBCond(a, condLO(), okOpen);
+    asmMovImm(a, 0, -1);
+    asmBind(a, okOpen);
+    asmRet(a);
+
+    // close(x0=fd) -> 0 or -1
+    asmBind(a, rt.sysClose);
+    asmMovImm(a, 15, 0);
+    asmCmpImm(a, 15, 1);
+    asmSyscall(a, darwinClose());
+    int okClose = asmNewLabel(a);
+    asmBCond(a, condLO(), okClose);
+    asmMovImm(a, 0, -1);
+    asmBind(a, okClose);
+    asmRet(a);
+
+    // gettimeofday(x0=timeval pointer) -> 0 or -1. libsyscall clears x2 as
+    // well; leaving an earlier write count there makes the syscall EFAULT.
+    asmBind(a, rt.sysGettimeofday);
+    asmMovImm(a, 1, 0);
+    asmMovImm(a, 2, 0);
+    asmMovImm(a, 15, 0);
+    asmCmpImm(a, 15, 1);
+    asmSyscall(a, darwinGettimeofday());
+    int okTime = asmNewLabel(a);
+    asmBCond(a, condLO(), okTime);
+    asmMovImm(a, 0, -1);
+    asmBind(a, okTime);
+    asmRet(a);
+
+    // closeFile(x0=scope pointer): close the fd and record the status.
+    asmBind(a, rt.closeFile);
+    int frame = 32;
+    List<int> regs = _regs1(19, 16);
+    asmSaveFrame(a, frame, regs, 24);
+    asmMovReg(a, 19, 0);
+    asmLdrImm(a, 0, 19, 0);
+    asmBl(a, rt.sysClose);
+    int keep = asmNewLabel(a);
+    asmLdrImm(a, 1, 28, stateFault());
+    asmCmpImm(a, 1, faultClose());
+    asmBCond(a, condNE(), keep);
+    asmMovImm(a, 0, -1);
+    asmBind(a, keep);
+    asmStrImm(a, 0, 19, 8);
+    asmRestoreFrame(a, frame, regs, 24);
+    asmRet(a);
+
+    // envEq(x0=value, x1=literal, x2=len) -> bool; requires a NUL terminator.
+    asmBind(a, rt.envEq);
+    int loop = asmNewLabel(a);
+    int end = asmNewLabel(a);
+    int no = asmNewLabel(a);
+    asmMovImm(a, 3, 0);
+    asmBind(a, loop);
+    asmCmpReg(a, 3, 2);
+    asmBCond(a, condHS(), end);
+    asmAddReg(a, 4, 0, 3);
+    asmLdrbImm(a, 5, 4, 0);
+    asmAddReg(a, 6, 1, 3);
+    asmLdrbImm(a, 7, 6, 0);
+    asmCmpReg(a, 5, 7);
+    asmBCond(a, condNE(), no);
+    asmAddImm(a, 3, 3, 1);
+    asmB(a, loop);
+    asmBind(a, end);
+    asmAddReg(a, 4, 0, 2);
+    asmLdrbImm(a, 5, 4, 0);
+    asmCbnz(a, 5, no);
+    asmMovImm(a, 0, 1);
+    asmRet(a);
+    asmBind(a, no);
+    asmMovImm(a, 0, 0);
+    asmRet(a);
+}
+
+void _emitNativeNow(mut Asm a, NativeRuntime rt) {
+    int frame = 32;
+    List<int> regs = _regs1(19, 16);
+    asmSaveFrame(a, frame, regs, 24);
+    asmMovReg(a, 19, 8);
+    asmAddImm(a, 0, regSP(), 0);
+    asmBl(a, rt.sysGettimeofday);
+    int fail = asmNewLabel(a);
+    int done = asmNewLabel(a);
+    asmCbnz(a, 0, fail);
+    asmMovImm(a, 1, 1);
+    asmStrImm(a, 1, 19, 0);
+    asmLdrImm(a, 1, regSP(), 0);
+    asmStrImm(a, 1, 19, 8);
+    asmLeaString(a, 2, "");
+    asmStrImm(a, 2, 19, 16);
+    asmStrImm(a, 31, 19, 24);
+    asmStrImm(a, 31, 19, 32);
+    asmB(a, done);
+    asmBind(a, fail);
+    asmStrImm(a, 31, 19, 0);
+    asmStrImm(a, 31, 19, 8);
+    asmLeaString(a, 2, "clock unavailable");
+    asmStrImm(a, 2, 19, 16);
+    asmMovImm(a, 3, 17);
+    asmStrImm(a, 3, 19, 24);
+    asmStrImm(a, 31, 19, 32);
+    asmBind(a, done);
+    asmRestoreFrame(a, frame, regs, 24);
+    asmRet(a);
+}
+
+void _emitNativeRead(mut Asm a, NativeRuntime rt) {
+    int frame = 48;
+    List<int> regs = _regs4(19, 0, 20, 8, 21, 16, 22, 24);
+    asmSaveFrame(a, frame, regs, 32);
+    asmMovReg(a, 19, 0);
+    asmMovReg(a, 20, 1);
+    asmLdrImm(a, 21, 19, 0); // scope pointer
+    asmLdrImm(a, 2, 19, 16);
+    asmLdrImm(a, 3, 19, 32);
+    int errLabel = asmNewLabel(a);
+    int done = asmNewLabel(a);
+    asmCmpImm(a, 3, 0);
+    asmBCond(a, condLT(), errLabel);
+    asmCmpReg(a, 3, 2);
+    asmBCond(a, condGE(), errLabel);
+    asmSubReg(a, 22, 2, 3); // count
+    asmLdrImm(a, 4, 28, stateFault());
+    int notRead = asmNewLabel(a);
+    asmCmpImm(a, 4, faultRead());
+    asmBCond(a, condNE(), notRead);
+    asmLdrImm(a, 5, 21, 16);
+    asmAddImm(a, 6, 5, 1);
+    asmStrImm(a, 6, 21, 16);
+    asmCbnz(a, 5, errLabel);
+    asmBind(a, notRead);
+    int notShort = asmNewLabel(a);
+    asmCmpImm(a, 4, faultShort());
+    asmBCond(a, condNE(), notShort);
+    asmMovImm(a, 5, 3);
+    asmCmpReg(a, 22, 5);
+    asmBCond(a, condLE(), notShort);
+    asmMovReg(a, 22, 5);
+    asmBind(a, notShort);
+    int notFatal = asmNewLabel(a);
+    asmCmpImm(a, 4, faultFatal());
+    asmBCond(a, condNE(), notFatal);
+    asmLdrImm(a, 5, 21, 16);
+    asmAddImm(a, 6, 5, 1);
+    asmStrImm(a, 6, 21, 16);
+    asmCbz(a, 5, notFatal);
+    asmJumpFail(a, rt, 20, "injected read failure");
+    asmBind(a, notFatal);
+    asmLdrImm(a, 1, 19, 8);
+    asmAddReg(a, 1, 1, 3);
+    asmLdrImm(a, 0, 21, 0);
+    asmMovReg(a, 2, 22);
+    asmBl(a, rt.sysRead);
+    asmB(a, done);
+    asmBind(a, errLabel);
+    asmMovImm(a, 0, -1);
+    asmBind(a, done);
+    asmRestoreFrame(a, frame, regs, 32);
+    asmRet(a);
+}
+
+void _emitNativeWrite(mut Asm a, NativeRuntime rt) {
+    int frame = 48;
+    List<int> regs = _regs4(19, 0, 20, 8, 21, 16, 22, 24);
+    asmSaveFrame(a, frame, regs, 32);
+    asmMovReg(a, 19, 0);
+    asmMovReg(a, 20, 1);
+    asmLdrImm(a, 21, 19, 0); // scope pointer
+    asmLdrImm(a, 2, 19, 16);
+    asmLdrImm(a, 3, 19, 32);
+    int errLabel = asmNewLabel(a);
+    int done = asmNewLabel(a);
+    asmCmpImm(a, 3, 0);
+    asmBCond(a, condLT(), errLabel);
+    asmCmpReg(a, 3, 2);
+    asmBCond(a, condGE(), errLabel);
+    asmSubReg(a, 22, 2, 3); // count
+    asmLdrImm(a, 4, 28, stateFault());
+    int notWrite = asmNewLabel(a);
+    asmCmpImm(a, 4, faultWrite());
+    asmBCond(a, condNE(), notWrite);
+    asmLdrImm(a, 5, 21, 16);
+    asmAddImm(a, 6, 5, 1);
+    asmStrImm(a, 6, 21, 16);
+    asmCbnz(a, 5, errLabel);
+    asmBind(a, notWrite);
+    int notZero = asmNewLabel(a);
+    asmCmpImm(a, 4, faultZero());
+    asmBCond(a, condNE(), notZero);
+    asmMovImm(a, 0, 0);
+    asmB(a, done);
+    asmBind(a, notZero);
+    int noLimit = asmNewLabel(a);
+    asmCbz(a, 4, noLimit);
+    asmMovImm(a, 5, 3);
+    asmCmpReg(a, 22, 5);
+    asmBCond(a, condLE(), noLimit);
+    asmMovReg(a, 22, 5);
+    asmBind(a, noLimit);
+    asmLdrImm(a, 1, 19, 8);
+    asmAddReg(a, 1, 1, 3);
+    asmLdrImm(a, 0, 21, 0);
+    asmMovReg(a, 2, 22);
+    asmBl(a, rt.sysWrite);
+    asmB(a, done);
+    asmBind(a, errLabel);
+    asmMovImm(a, 0, -1);
+    asmBind(a, done);
+    asmRestoreFrame(a, frame, regs, 32);
+    asmRet(a);
+}
+
+void _emitNativeWithFile(mut Asm a, NativeRuntime rt, int transfer, int payloadSize) {
+    // Scope at 0, guard at 24, callback arguments at 56. The first two
+    // callback arguments are handle and mode, followed by the original
+    // buffer descriptors and result pointer.
+    int saved = _alignNative16(72 + payloadSize);
+    int frame = saved + 48;
+    List<int> regs = _regs5(19, saved, 20, saved + 8, 21, saved + 16, 22, saved + 24, 23, saved + 32);
+    asmSaveFrame(a, frame, regs, saved + 40);
+    asmMovReg(a, 19, 0); // arg block pointer
+    asmMovReg(a, 22, 1); // call line
+    asmLdrImm(a, 20, 19, 24);
+    int badMode = asmNewLabel(a);
+    int done = asmNewLabel(a);
+    asmCmpImm(a, 20, 2);
+    asmBCond(a, condHI(), badMode);
+    // Allocate and fill the NUL-terminated path buffer.
+    asmLdrImm(a, 21, 19, 8);
+    asmAddImm(a, 0, 21, 1);
+    asmMovImm(a, 1, 1);
+    asmMovReg(a, 2, 22);
+    asmBl(a, rt.alloc);
+    asmMovReg(a, 23, 0);
+    asmLdrImm(a, 4, 19, 0);
+    asmLdrImm(a, 5, 19, 8);
+    asmMovImm(a, 6, 0);
+    int copyLoop = asmNewLabel(a);
+    int copyDone = asmNewLabel(a);
+    asmBind(a, copyLoop);
+    asmCmpReg(a, 6, 5);
+    asmBCond(a, condHS(), copyDone);
+    asmAddReg(a, 7, 4, 6);
+    asmLdrbImm(a, 8, 7, 0);
+    asmAddReg(a, 9, 23, 6);
+    asmStrbImm(a, 8, 9, 0);
+    asmAddImm(a, 6, 6, 1);
+    asmB(a, copyLoop);
+    asmBind(a, copyDone);
+    asmAddReg(a, 7, 23, 5);
+    asmMovImm(a, 8, 0);
+    asmStrbImm(a, 8, 7, 0);
+    // fopen modes: rb, wb (truncate/create), ab (append/create).
+    asmMovImm(a, 1, 0);
+    int haveFlags = asmNewLabel(a);
+    asmCbz(a, 20, haveFlags);
+    asmMovImm(a, 1, 1537); // 0x601
+    asmCmpImm(a, 20, 1);
+    asmBCond(a, condEQ(), haveFlags);
+    asmMovImm(a, 1, 521); // 0x209
+    asmBind(a, haveFlags);
+    asmMovReg(a, 0, 23);
+    asmMovImm(a, 2, 438); // 0666
+    asmBl(a, rt.sysOpen);
+    asmMovReg(a, 21, 0);
+    asmMovReg(a, 0, 23);
+    asmBl(a, rt.dealloc);
+    asmCmpImm(a, 21, 0);
+    asmBCond(a, condLT(), badMode);
+    // scope: fd, status, calls
+    asmStrImm(a, 21, regSP(), 0);
+    asmStrImm(a, 31, regSP(), 8);
+    asmStrImm(a, 31, regSP(), 16);
+    // Close the stream during failure unwinding and after a normal callback.
+    asmAddImmWide(a, 0, regSP(), 24);
+    asmAddImm(a, 1, regSP(), 0);
+    asmMovImm(a, 2, 0);
+    asmLeaLabel(a, 3, rt.closeFile);
+    asmBl(a, rt.pushGuard);
+    asmAddImm(a, 0, regSP(), 0);
+    asmStrImm(a, 0, regSP(), 56);
+    asmStrImm(a, 20, regSP(), 64);
+    int off = 0;
+    while (off < payloadSize) {
+        asmLdrImm(a, 0, 19, 32 + off);
+        asmStrImm(a, 0, regSP(), 72 + off);
+        off = off + 8;
+    }
+    asmAddImm(a, 0, regSP(), 56);
+    asmBl(a, transfer);
+    asmBl(a, rt.popGuard);
+    asmLdrImm(a, 0, regSP(), 8);
+    asmCmpImm(a, 0, 0);
+    int okStatus = asmNewLabel(a);
+    asmBCond(a, condEQ(), okStatus);
+    asmMovImm(a, 0, -2);
+    asmB(a, done);
+    asmBind(a, okStatus);
+    asmMovImm(a, 0, 0);
+    asmB(a, done);
+    asmBind(a, badMode);
+    asmMovImm(a, 0, -1);
+    asmBind(a, done);
+    asmRestoreFrame(a, frame, regs, saved + 40);
+    asmRet(a);
+}
+
+String emitNativeDeclarations(mut Asm a, NativeRuntime rt, List<IrFunction> decls, mut Map<String, int> labels) {
+    int i = 0;
+    while (i < decls.length) {
+        IrFunction d = decls[i];
+        String name = d.key;
+        int label = asmNewLabel(a);
+        labels[name] = label;
+        asmBind(a, label);
+        if (name == "@diagnostics_report") {
+            _emitNativeReport(a, rt);
+        } else {
+            if (name == "argCount") {
+                asmLdrImm(a, 0, 28, stateArgc());
+                asmRet(a);
+            } else {
+                if (name == "arg") {
+                    _emitNativeArg(a, rt);
+                } else {
+                    if (name == "now") {
+                        _emitNativeNow(a, rt);
+                    } else {
+                        if (name == "@files_withFile" || name == "@files_withBytes") {
+                            String callback = "@files_transfer";
+                            int payload = 24 + 8; // String and result pointer
+                            if (name == "@files_withBytes") {
+                                callback = "@files_transferBytes";
+                                payload = 2 * 24 + 8; // two byte slices and result pointer
+                            }
+                            if (!labels.containsKey(callback)) {
+                                return "native 回调目标 " + callback + " 不在可达函数中";
+                            }
+                            int transfer = labels[callback];
+                            _emitNativeWithFile(a, rt, transfer, payload);
+                        } else {
+                            if (name == "@files_read") {
+                                _emitNativeRead(a, rt);
+                            } else {
+                                if (name == "@files_write" || name == "@files_writeBytes") {
+                                    _emitNativeWrite(a, rt);
+                                } else {
+                                    return "native 后端暂不支持原生函数 " + name;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// arg(index) returns a borrowed UTF-8 string. argv remains valid for the
+// process lifetime, so a null owner has the same semantics as a literal.
+void _emitNativeArg(mut Asm a, NativeRuntime rt) {
+    int validIndex = asmNewLabel(a);
+    asmLdrImm(a, 3, 0, 0);
+    asmLdrImm(a, 4, 28, stateArgc());
+    asmCmpReg(a, 3, 4);
+    asmBCond(a, condLO(), validIndex); // unsigned comparison also rejects negative indices
+    asmJumpFail(a, rt, 1, "argument index out of bounds");
+    asmBind(a, validIndex);
+    int frame = 32;
+    List<int> regs = _regs3(19, 0, 20, 8, 21, 16);
+    asmSaveFrame(a, frame, regs, 24);
+    asmMovReg(a, 19, 1);
+    asmLdrImm(a, 4, 28, stateArgv());
+    asmLslImm(a, 3, 3, 3);
+    asmAddReg(a, 4, 4, 3);
+    asmLdrImm(a, 20, 4, 0);
+    asmMovImm(a, 21, 0);
+    int loop = asmNewLabel(a);
+    int end = asmNewLabel(a);
+    int valid = asmNewLabel(a);
+    asmBind(a, loop);
+    asmAddReg(a, 4, 20, 21);
+    asmLdrbImm(a, 5, 4, 0);
+    asmCbz(a, 5, end);
+    asmAddImm(a, 21, 21, 1);
+    asmB(a, loop);
+    asmBind(a, end);
+    asmMovReg(a, 0, 20);
+    asmMovReg(a, 1, 21);
+    asmBl(a, rt.validUTF8);
+    asmCbnz(a, 0, valid);
+    asmJumpFail(a, rt, 19, "invalid UTF-8");
+    asmBind(a, valid);
+    asmMovReg(a, 0, 20);
+    asmMovReg(a, 1, 21);
+    asmMovImm(a, 2, 0);
+    asmRestoreFrame(a, frame, regs, 24);
+    asmRet(a);
+}
+
+// Diagnostics are recoverable: keep running so callers can report more than
+// one error and use normal scope cleanup. The entry returns the sticky status.
+void _emitNativeReport(mut Asm a, NativeRuntime rt) {
+    int frame = 32;
+    List<int> regs = _regs2(19, 0, 20, 8);
+    asmSaveFrame(a, frame, regs, 24);
+    asmMovImm(a, 3, 1);
+    asmStrImm(a, 3, 28, stateExitCode());
+    asmLdrImm(a, 19, 0, 0);
+    asmLdrImm(a, 20, 0, 8);
+    int loop = asmNewLabel(a);
+    int done = asmNewLabel(a);
+    asmBind(a, loop);
+    asmCbz(a, 20, done);
+    asmMovImm(a, 0, 2);
+    asmMovReg(a, 1, 19);
+    asmMovReg(a, 2, 20);
+    asmBl(a, rt.sysWrite);
+    asmCmpImm(a, 0, 0);
+    asmBCond(a, condLE(), done);
+    asmAddReg(a, 19, 19, 0);
+    asmSubReg(a, 20, 20, 0);
+    asmB(a, loop);
+    asmBind(a, done);
+    asmRestoreFrame(a, frame, regs, 24);
+    asmRet(a);
+}

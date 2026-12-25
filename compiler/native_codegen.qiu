@@ -1,0 +1,225 @@
+// Native image construction for every supported machine-code target. It
+// performs reachability pruning, type/runtime helper emission, declaration
+// dispatch, function lowering, entry/exit stubs and branch resolution.
+
+import local.ir;
+import local.native_state;
+import local.native_asm;
+import local.native_runtime;
+import local.native_platform;
+import local.native_types;
+import local.native_lower;
+
+class NativeReach {
+    String error;
+    List<IrFunction> funcs;
+    List<IrFunction> nativeDecls;
+}
+
+bool nativePlatformSupported(String name) {
+    if (name == "@diagnostics_report") { return true; }
+    if (name == "argCount" || name == "arg" || name == "now") { return true; }
+    if (name == "@files_withFile" || name == "@files_withBytes") { return true; }
+    if (name == "@files_writeBytes" || name == "@files_read" || name == "@files_write") { return true; }
+    return false;
+}
+
+bool _keyLess(String a, String b) {
+    int n = a.byteLength;
+    if (b.byteLength < n) { n = b.byteLength; }
+    int i = 0;
+    while (i < n) {
+        int ca = a.byteAt(i);
+        int cb = b.byteAt(i);
+        if (ca != cb) { return ca < cb; }
+        i = i + 1;
+    }
+    return a.byteLength < b.byteLength;
+}
+
+List<IrFunction> _sortFuncs(List<IrFunction> input) {
+    List<IrFunction> out = [];
+    List<int> used = [];
+    int i = 0;
+    while (i < input.length) {
+        used.add(0);
+        i = i + 1;
+    }
+    while (out.length < input.length) {
+        int best = -1;
+        int j = 0;
+        while (j < input.length) {
+            if (used[j] == 0) {
+                if (best < 0 || _keyLess(input[j].key, input[best].key)) { best = j; }
+            }
+            j = j + 1;
+        }
+        out.add(input[best]);
+        used[best] = 1;
+    }
+    return out;
+}
+
+NativeReach reachNativeProgram(IrProgram p) {
+    List<IrFunction> noFuncs = [];
+    List<IrFunction> noDecls = [];
+    IrReachResult rr = reachableIR(p, "main", defaultIrCallbacks());
+    if (!rr.ok) {
+        return NativeReach(rr.message, noFuncs, noDecls);
+    }
+    List<IrFunction> nativeDecls = [];
+    int i = 0;
+    while (i < rr.order.length) {
+        String name = rr.order[i];
+        int fi = findNativeFunc(p, name);
+        if (fi < 0) {
+            return NativeReach("native 可达函数 " + name + " 缺少声明", noFuncs, noDecls);
+        }
+        IrFunction d = p.all[fi];
+        if (d.native) {
+            if (!nativePlatformSupported(name)) {
+                return NativeReach("native 后端暂不支持原生函数 " + name, noFuncs, noDecls);
+            }
+            nativeDecls.add(d);
+        } else {
+            if (!d.hasBody) {
+                return NativeReach("native 可达函数 " + name + " 缺少 IR 函数体", noFuncs, noDecls);
+            }
+        }
+        i = i + 1;
+    }
+    List<IrFunction> funcs = [];
+    i = 0;
+    while (i < p.functions.length) {
+        IrFunction f = p.functions[i];
+        if (rr.reachable.containsKey(f.key)) {
+            funcs.add(f);
+        }
+        i = i + 1;
+    }
+    return NativeReach("", funcs, _sortFuncs(nativeDecls));
+}
+
+NativeResult _armImage(IrProgram p, String target, bool linux, NativeReach reach) {
+    Asm a = newArmAsm(linux);
+    NativeRuntime rt = emitNativeRuntime(a);
+    NativeTypes types = newNativeTypes(p, rt, reach.funcs);
+    prepare(types, a);
+    Map<String, int> labels = {};
+    int i = 0;
+    while (i < reach.funcs.length) {
+        IrFunction f = reach.funcs[i];
+        labels[f.key] = asmNewLabel(a);
+        i = i + 1;
+    }
+    String e = emitNativeTypes(types, a);
+    if (e.length > 0) { return nativeFail(e); }
+    e = emitNativeDeclarations(a, rt, reach.nativeDecls, labels);
+    if (e.length > 0) { return nativeFail(e); }
+    i = 0;
+    while (i < reach.funcs.length) {
+        IrFunction f = reach.funcs[i];
+        asmBind(a, labels[f.key]);
+        e = lowerNativeFunction(a, p, f, labels, rt, types);
+        if (e.length > 0) { return nativeFail(e); }
+        i = i + 1;
+    }
+    int mainLabel = asmNewLabel(a);
+    asmBind(a, mainLabel);
+    if (linux) {
+        asmLdrImm(a, 0, regSP(), 0);
+        asmAddImm(a, 1, regSP(), 8);
+        asmLslImm(a, 2, 0, 3);
+        asmAddReg(a, 2, 1, 2);
+        asmAddImm(a, 2, 2, 8);
+    } else {
+        a.words.add(704644064);
+    }
+    emitNativeEntry(a, rt, labels["main"]);
+    if (linux) {
+        asmB(a, rt.sysExit);
+    } else {
+        asmRet(a);
+    }
+    e = asmResolve(a);
+    if (e.length > 0) { return nativeFail(e); }
+    List<String> funcKeys = [];
+    List<int> funcAddrs = [];
+    i = 0;
+    while (i < reach.funcs.length) {
+        IrFunction f = reach.funcs[i];
+        funcKeys.add(f.key);
+        int lab = labels[f.key];
+        funcAddrs.add(a.labels[lab]);
+        i = i + 1;
+    }
+    int entry = a.labels[mainLabel];
+    List<int> noInts = newInts();
+    List<String> noStrings = newStrings();
+    NativeImage img = NativeImage(target, true, a.words, noInts, noInts,
+        a.cstring, a.stringNames, a.stringOffsets, a.relocAdrp, a.relocAdd,
+        a.relocSymbol, noInts, noInts, funcKeys, funcAddrs, entry);
+    return NativeResult(true, "", img);
+}
+
+NativeResult _x86Image(IrProgram p, NativeReach reach) {
+    Asm e = newX86Asm();
+    NativeRuntime rt = emitNativeRuntime(e);
+    NativeTypes types = newNativeTypes(p, rt, reach.funcs);
+    prepare(types, e);
+    Map<String, int> labels = {};
+    int i = 0;
+    while (i < reach.funcs.length) {
+        IrFunction f = reach.funcs[i];
+        labels[f.key] = asmNewLabel(e);
+        i = i + 1;
+    }
+    String err = emitNativeTypes(types, e);
+    if (err.length > 0) { return nativeFail(err); }
+    err = emitNativeDeclarations(e, rt, reach.nativeDecls, labels);
+    if (err.length > 0) { return nativeFail(err); }
+    i = 0;
+    while (i < reach.funcs.length) {
+        IrFunction f = reach.funcs[i];
+        asmBind(e, labels[f.key]);
+        err = lowerNativeFunction(e, p, f, labels, rt, types);
+        if (err.length > 0) { return nativeFail(err); }
+        i = i + 1;
+    }
+    if (!labels.containsKey("main")) {
+        return nativeFail("linux/amd64 原生镜像缺少入口函数 main");
+    }
+    int mainLabel = labels["main"];
+    int entryVirtual = asmNewLabel(e);
+    asmBind(e, entryVirtual);
+    emitNativeEntry(e, rt, mainLabel);
+    asmRet(e);
+    int startLabel = asmNewLabel(e);
+    asmBind(e, startLabel);
+    x86EmitLinuxStart(e, entryVirtual);
+    err = asmResolve(e);
+    if (err.length > 0) { return nativeFail(err); }
+    int entry = e.labels[startLabel];
+    List<int> noInts = newInts();
+    List<String> noStrings = newStrings();
+    List<String> noKeys = newStrings();
+    List<int> noAddrs = newInts();
+    NativeImage img = NativeImage("linux/amd64", false, noInts, e.code, e.rodata,
+        noInts, noStrings, noInts, noInts, noInts, noStrings,
+        e.strFixAt, e.strFixOff, noKeys, noAddrs, entry);
+    return NativeResult(true, "", img);
+}
+
+NativeResult nativeImageForTarget(IrProgram p, String target) {
+    if (target != "darwin/arm64" && target != "linux/arm64" && target != "linux/amd64") {
+        return nativeFail("不支持的原生目标 \"" + target + "\"");
+    }
+    NativeReach reach = reachNativeProgram(p);
+    if (reach.error.length > 0) { return nativeFail(reach.error); }
+    if (target == "linux/amd64") {
+        return _x86Image(p, reach);
+    }
+    bool linux = false;
+    if (target == "linux/arm64") { linux = true; }
+    return _armImage(p, target, linux, reach);
+}

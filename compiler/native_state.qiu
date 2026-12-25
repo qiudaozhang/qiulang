@@ -1,0 +1,365 @@
+// Shared state and constants for the Qiu implementation of native machine
+// code generation. A single Asm class carries either the AArch64 word stream
+// or the x86-64 translator state, mirroring the Go nativeAsm surface.
+
+int kindArm() { return 0; }
+int kindX86() { return 1; }
+
+int regXZR() { return 31; }
+int regSP() { return 31; }
+
+int condEQ() { return 0; }
+int condNE() { return 1; }
+int condHS() { return 2; }
+int condLO() { return 3; }
+int condVS() { return 6; }
+int condVC() { return 7; }
+int condHI() { return 8; }
+int condLS() { return 9; }
+int condGE() { return 10; }
+int condLT() { return 11; }
+int condGT() { return 12; }
+int condLE() { return 13; }
+
+int fixBranch() { return 0; }
+int fixBranchLink() { return 1; }
+int fixCond() { return 2; }
+int fixCBZ() { return 3; }
+int fixCBNZ() { return 4; }
+int fixADR() { return 5; }
+
+int darwinExit() { return 1; }
+int darwinRead() { return 3; }
+int darwinWrite() { return 4; }
+int darwinOpen() { return 5; }
+int darwinClose() { return 6; }
+int darwinGettimeofday() { return 116; }
+int darwinMmap() { return 197; }
+int darwinMunmap() { return 73; }
+
+int RAX() { return 0; }
+int RCX() { return 1; }
+int RDX() { return 2; }
+int RBX() { return 3; }
+int RSP() { return 4; }
+int RBP() { return 5; }
+int RSI() { return 6; }
+int RDI() { return 7; }
+int R8() { return 8; }
+int R9() { return 9; }
+int R10() { return 10; }
+int R11() { return 11; }
+int R12() { return 12; }
+int R13() { return 13; }
+int R14() { return 14; }
+int R15() { return 15; }
+
+int ccOverflow() { return 0; }
+int ccNotOverflow() { return 1; }
+int ccBelow() { return 2; }
+int ccAboveEq() { return 3; }
+int ccEqual() { return 4; }
+int ccNotEqual() { return 5; }
+int ccBelowEq() { return 6; }
+int ccAbove() { return 7; }
+int ccSign() { return 8; }
+int ccNotSign() { return 9; }
+int ccLess() { return 12; }
+int ccGreaterEq() { return 13; }
+int ccLessEq() { return 14; }
+int ccGreater() { return 15; }
+
+int stateGuardTop() { return 0; }
+int stateLive() { return 8; }
+int stateAllocs() { return 16; }
+int stateRetains() { return 24; }
+int statePeak() { return 32; }
+int stateLimit() { return 40; }
+int stateStats() { return 48; }
+int stateFault() { return 56; }
+int stateArgc() { return 64; }
+int stateArgv() { return 72; }
+int stateExitCode() { return 80; }
+int stateSize() { return 96; }
+int pointerLimit() { return 140737488355328; }
+
+int faultNone() { return 0; }
+int faultRead() { return 1; }
+int faultShort() { return 2; }
+int faultFatal() { return 3; }
+int faultWrite() { return 4; }
+int faultZero() { return 5; }
+int faultClose() { return 6; }
+
+int slotValue() { return 0; }
+int slotPlace() { return 1; }
+int slotClassRef() { return 2; }
+int slotSharedBox() { return 3; }
+
+// Bit operations on non-negative machine words. Qiu exposes only signed
+// decimal arithmetic, so these decompose values through division by two.
+int band(int a, int b) {
+    int out = 0;
+    int place = 1;
+    while (a > 0 && b > 0) {
+        int ra = a % 2;
+        int rb = b % 2;
+        if (ra == 1 && rb == 1) { out = out + place; }
+        a = a / 2;
+        b = b / 2;
+        place = place * 2;
+    }
+    return out;
+}
+
+int bor(int a, int b) {
+    int out = 0;
+    int place = 1;
+    while (a > 0 || b > 0) {
+        int ra = a % 2;
+        int rb = b % 2;
+        if (ra + rb >= 1) { out = out + place; }
+        a = a / 2;
+        b = b / 2;
+        place = place * 2;
+    }
+    return out;
+}
+
+int bxor(int a, int b) {
+    int out = 0;
+    int place = 1;
+    while (a > 0 || b > 0) {
+        int ra = a % 2;
+        int rb = b % 2;
+        if (ra + rb == 1) { out = out + place; }
+        a = a / 2;
+        b = b / 2;
+        place = place * 2;
+    }
+    return out;
+}
+
+int shl(int a, int n) {
+    int i = 0;
+    while (i < n) {
+        a = a * 2;
+        i = i + 1;
+    }
+    return a;
+}
+
+int shr(int a, int n) {
+    int d = 1;
+    int i = 0;
+    while (i < n) {
+        d = d * 2;
+        i = i + 1;
+    }
+    return a / d;
+}
+
+// Low sixteen bits of a signed two's-complement value, and the remaining
+// signed value after removing that chunk.
+int low16(int v) {
+    int m = v % 65536;
+    if (m < 0) { m = m + 65536; }
+    return m;
+}
+
+int next16(int v, int chunk) {
+    return (v - chunk) / 65536;
+}
+
+class Asm {
+    int kind;
+    bool linux;
+
+    List<int> words;
+    List<int> code;
+    List<int> rodata;
+    Map<int, int> labels;
+    int nextLabel;
+
+    // AArch64 branch fixups and string relocations.
+    List<int> fixWord;
+    List<int> fixTarget;
+    List<int> fixKind;
+    List<int> relocAdrp;
+    List<int> relocAdd;
+    List<String> relocSymbol;
+
+    // x86-64 branch and string fixups.
+    List<int> x86FixAt;
+    List<int> x86FixTarget;
+    List<int> strFixAt;
+    List<int> strFixOff;
+
+    // String interning state shared by both encoders.
+    Map<String, int> stringIDs;
+    List<String> stringNames;
+    List<int> stringOffsets;
+    List<int> cstring;
+
+    int bridgeLabel;
+    bool bridgeEmitted;
+}
+
+class NativeRuntime {
+    int sysWrite;
+    int sysExit;
+    int formatUint;
+    int printInt;
+    int printBool;
+    int printStr;
+    int fail;
+    int alloc;
+    int dealloc;
+    int retain;
+    int pushGuard;
+    int popGuard;
+    int initRuntime;
+    int finishRuntime;
+    int printStats;
+    int writeStat;
+    int sysRead;
+    int sysOpen;
+    int sysClose;
+    int sysGettimeofday;
+    int closeFile;
+    int envEq;
+    int dropString;
+    int keepString;
+    int replaceString;
+    int makeSlice;
+    int makeBytes;
+    int resizeBytes;
+    int stringAlloc;
+    int concat;
+    int appendInt;
+    int stringInt;
+    int stringBool;
+    int stringLength;
+    int stringByteAt;
+    int stringContains;
+    int stringSame;
+    int stringSub;
+    int stringByteSlice;
+    int stringBytes;
+    int validUTF8;
+    int hashInt;
+    int hashBool;
+    int hashString;
+}
+
+NativeRuntime newNativeRuntime() {
+    return NativeRuntime(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+class NativeSlot {
+    String typ;
+    int kind;
+    int off;
+    int size;
+}
+
+
+
+
+class NativeFailure {
+    int line;
+    String msg;
+}
+
+class NativeDynStub {
+    int slot;
+    String msg;
+    int label;
+}
+
+class NativeFlow {
+    String kind;
+    int elseLabel;
+    int endLabel;
+    int headLabel;
+    bool hasElse;
+}
+
+
+
+class NativeImage {
+    String target;
+    bool arm;
+    List<int> words;
+    List<int> code;
+    List<int> rodata;
+    List<int> cstring;
+    List<String> stringNames;
+    List<int> stringOffsets;
+    List<int> relocAdrp;
+    List<int> relocAdd;
+    List<String> relocSymbol;
+    List<int> strFixAt;
+    List<int> strFixOff;
+    List<String> funcKeys;
+    List<int> funcAddrs;
+    int entry;
+}
+
+class NativeResult {
+    bool ok;
+    String message;
+    NativeImage image;
+}
+
+NativeResult nativeFail(String message) {
+    List<int> noInts = [];
+    List<String> noStrings = [];
+    return NativeResult(false, message,
+        NativeImage("", false, noInts, noInts, noInts, noInts,
+            noStrings, noInts, noInts, noInts, noStrings, noInts, noInts,
+            noStrings, noInts, 0));
+}
+
+int lowBits(int v, int bits) {
+    int d = 1;
+    int i = 0;
+    while (i < bits) {
+        d = d * 2;
+        i = i + 1;
+    }
+    int m = v % d;
+    if (m < 0) { m = m + d; }
+    return m;
+}
+
+List<int> newInts() {
+    List<int> xs = [];
+    return xs;
+}
+
+List<String> newStrings() {
+    List<String> xs = [];
+    return xs;
+}
+
+int nextLabel(mut Asm a) {
+    int id = a.nextLabel;
+    a.nextLabel = id + 1;
+    return id;
+}
+
+void bindLabel(mut Asm a, int label) {
+    if (a.kind == kindArm()) {
+        a.labels[label] = a.words.length;
+    } else {
+        a.labels[label] = a.code.length;
+    }
+}
+
+int labelPos(Asm a, int label) {
+    if (a.labels.containsKey(label)) { return a.labels[label]; }
+    return -1;
+}

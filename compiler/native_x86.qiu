@@ -1,0 +1,862 @@
+// x86-64 instruction encoder and the AArch64-shaped virtual ISA translator.
+// It mirrors native_x86_64.go and native_x86_64_emu.go: virtual registers
+// live in a memory register file at RBX, RSP is the virtual stack pointer,
+// and syscalls are routed through a translated bridge appended at resolve.
+
+import local.native_state;
+
+void _x86Emit8(mut Asm a, int b) {
+    a.code.add(b % 256);
+}
+
+void _x86Emit16(mut Asm a, int v) {
+    _x86Emit8(a, v % 256);
+    _x86Emit8(a, shr(v % 65536, 8));
+}
+
+void _x86Emit32(mut Asm a, int v) {
+    int rest = v;
+    int i = 0;
+    while (i < 4) {
+        int b = rest % 256;
+        if (b < 0) { b = b + 256; }
+        a.code.add(b);
+        rest = (rest - b) / 256;
+        i = i + 1;
+    }
+}
+
+void _x86Emit64(mut Asm a, int v) {
+    int rest = v;
+    int i = 0;
+    while (i < 8) {
+        int b = rest % 256;
+        if (b < 0) { b = b + 256; }
+        a.code.add(b);
+        rest = (rest - b) / 256;
+        i = i + 1;
+    }
+}
+
+void _amdRex(mut Asm a, bool w, int r, int x, int b, bool force) {
+    int v = 64;
+    if (w) { v = v + 8; }
+    if (band(r, 8) != 0) { v = v + 4; }
+    if (band(x, 8) != 0) { v = v + 2; }
+    if (band(b, 8) != 0) { v = v + 1; }
+    if (v != 64 || force) { _x86Emit8(a, v); }
+}
+
+void _amdModrmMem(mut Asm a, int reg, int base, int disp) {
+    int rm = base % 8;
+    if (rm == 4) {
+        _x86Emit8(a, bor(bor(128, (reg % 8) * 8), 4));
+        _x86Emit8(a, 36);
+    } else {
+        _x86Emit8(a, bor(bor(128, (reg % 8) * 8), rm));
+    }
+    _x86Emit32(a, disp);
+}
+
+void _amdModrmReg(mut Asm a, int reg, int rm) {
+    _x86Emit8(a, bor(bor(192, (reg % 8) * 8), rm % 8));
+}
+
+void _amdRR(mut Asm a, bool w, int opcode, int reg, int rm) {
+    _amdRex(a, w, reg, 0, rm, false);
+    _x86Emit8(a, opcode);
+    _amdModrmReg(a, reg, rm);
+}
+
+void _amdRM(mut Asm a, bool w, int opcode, int reg, int base, int disp) {
+    _amdRex(a, w, reg, 0, base, false);
+    _x86Emit8(a, opcode);
+    _amdModrmMem(a, reg, base, disp);
+}
+
+void _amdImmOpReg(mut Asm a, bool w, int ext, int reg, int imm) {
+    _amdRex(a, w, 0, 0, reg, false);
+    _x86Emit8(a, 129);
+    _x86Emit8(a, bor(bor(192, ext * 8), reg % 8));
+    _x86Emit32(a, imm);
+}
+
+void _amdMovRegImm(mut Asm a, int dst, int value) {
+    _amdRex(a, true, 0, 0, dst, false);
+    _x86Emit8(a, 184 + dst % 8);
+    _x86Emit64(a, value);
+}
+
+void _amdMovReg(mut Asm a, int dst, int src) {
+    _amdRR(a, true, 139, dst, src);
+}
+
+void _amdLoad64(mut Asm a, int dst, int base, int disp) {
+    _amdRM(a, true, 139, dst, base, disp);
+}
+
+void _amdStore64(mut Asm a, int src, int base, int disp) {
+    _amdRM(a, true, 137, src, base, disp);
+}
+
+void _amdLoad8(mut Asm a, int dst, int base, int disp) {
+    _amdRex(a, false, dst, 0, base, false);
+    _x86Emit8(a, 15);
+    _x86Emit8(a, 182);
+    _amdModrmMem(a, dst, base, disp);
+}
+
+void _amdStore8(mut Asm a, int src, int base, int disp) {
+    bool force = src >= 4 && src < 8;
+    _amdRex(a, false, src, 0, base, force);
+    _x86Emit8(a, 136);
+    _amdModrmMem(a, src, base, disp);
+}
+
+void _amdStore8Imm(mut Asm a, int base, int disp, int imm) {
+    _amdRex(a, false, 0, 0, base, false);
+    _x86Emit8(a, 198);
+    _amdModrmMem(a, 0, base, disp);
+    _x86Emit8(a, imm);
+}
+
+void _amdLeaReg(mut Asm a, int dst, int base, int disp) {
+    _amdRex(a, true, dst, 0, base, false);
+    _x86Emit8(a, 141);
+    _amdModrmMem(a, dst, base, disp);
+}
+
+void _amdLeaRegIndex(mut Asm a, int dst, int base, int index, int disp) {
+    _amdRex(a, true, dst, index, base, false);
+    _x86Emit8(a, 141);
+    _x86Emit8(a, bor(bor(128, (dst % 8) * 8), 4));
+    _x86Emit8(a, bor((index % 8) * 8, base % 8));
+    _x86Emit32(a, disp);
+}
+
+void _amdLeaRip(mut Asm a, int dst, int label) {
+    _amdRex(a, true, dst, 0, 0, false);
+    _x86Emit8(a, 141);
+    _x86Emit8(a, bor((dst % 8) * 8, 5));
+    int at = a.code.length;
+    _x86Emit32(a, 0);
+    a.x86FixAt.add(at);
+    a.x86FixTarget.add(label);
+}
+
+int _amdInternString(mut Asm a, String s) {
+    if (a.stringIDs.containsKey(s)) {
+        return a.stringIDs[s];
+    }
+    int off = a.rodata.length;
+    int i = 0;
+    while (i < s.byteLength) {
+        a.rodata.add(s.byteAt(i));
+        i = i + 1;
+    }
+    a.rodata.add(0);
+    a.stringIDs[s] = off;
+    return off;
+}
+
+int _amdLeaString(mut Asm a, int dst, String s) {
+    int off = _amdInternString(a, s);
+    _amdRex(a, true, dst, 0, 0, false);
+    _x86Emit8(a, 141);
+    _x86Emit8(a, bor((dst % 8) * 8, 5));
+    int at = a.code.length;
+    _x86Emit32(a, 0);
+    a.strFixAt.add(at);
+    a.strFixOff.add(off);
+    return off;
+}
+
+void _amdAddImm(mut Asm a, int dst, int imm) {
+    _amdImmOpReg(a, true, 0, dst, imm);
+}
+
+void _amdSubImm(mut Asm a, int dst, int imm) {
+    _amdImmOpReg(a, true, 5, dst, imm);
+}
+
+void _amdCmpImm(mut Asm a, int dst, int imm) {
+    _amdImmOpReg(a, true, 7, dst, imm);
+}
+
+void _amdAndImm(mut Asm a, int dst, int imm) {
+    _amdImmOpReg(a, true, 4, dst, imm);
+}
+
+void _amdXorImm(mut Asm a, int dst, int imm) {
+    _amdImmOpReg(a, true, 6, dst, imm);
+}
+
+void _amdAddReg(mut Asm a, int dst, int src) {
+    _amdRR(a, true, 1, src, dst);
+}
+
+void _amdSubReg(mut Asm a, int dst, int src) {
+    _amdRR(a, true, 41, src, dst);
+}
+
+void _amdXorReg(mut Asm a, int dst, int src) {
+    _amdRR(a, true, 49, src, dst);
+}
+
+void _amdAndReg(mut Asm a, int dst, int src) {
+    _amdRR(a, true, 33, src, dst);
+}
+
+void _amdOrReg(mut Asm a, int dst, int src) {
+    _amdRR(a, true, 9, src, dst);
+}
+
+void _amdTestReg(mut Asm a, int lhs, int rhs) {
+    _amdRR(a, true, 133, rhs, lhs);
+}
+
+void _amdCmpReg(mut Asm a, int lhs, int rhs) {
+    _amdRR(a, true, 57, rhs, lhs);
+}
+
+void _amdNegReg(mut Asm a, int dst) {
+    _amdRex(a, true, 0, 0, dst, false);
+    _x86Emit8(a, 247);
+    _amdModrmReg(a, 3, dst);
+}
+
+void _amdImulReg(mut Asm a, int dst, int src) {
+    _amdRex(a, true, dst, 0, src, false);
+    _x86Emit8(a, 15);
+    _x86Emit8(a, 175);
+    _amdModrmReg(a, dst, src);
+}
+
+void _amdDivReg(mut Asm a, int src) {
+    _amdRex(a, true, 0, 0, src, false);
+    _x86Emit8(a, 247);
+    _amdModrmReg(a, 6, src);
+}
+
+void _amdIdivReg(mut Asm a, int src) {
+    _amdRex(a, true, 0, 0, src, false);
+    _x86Emit8(a, 247);
+    _amdModrmReg(a, 7, src);
+}
+
+void _amdCqo(mut Asm a) {
+    _x86Emit8(a, 72);
+    _x86Emit8(a, 153);
+}
+
+void _amdImulOneReg(mut Asm a, int src) {
+    _amdRex(a, true, 0, 0, src, false);
+    _x86Emit8(a, 247);
+    _amdModrmReg(a, 5, src);
+}
+
+void _amdNotReg(mut Asm a, int src) {
+    _amdRex(a, true, 0, 0, src, false);
+    _x86Emit8(a, 247);
+    _amdModrmReg(a, 2, src);
+}
+
+void _amdShiftImm(mut Asm a, int src, int ext, int count) {
+    _amdRex(a, true, 0, 0, src, false);
+    _x86Emit8(a, 193);
+    _amdModrmReg(a, ext, src);
+    _x86Emit8(a, count % 64);
+}
+
+void _amdStc(mut Asm a) { _x86Emit8(a, 249); }
+void _amdClc(mut Asm a) { _x86Emit8(a, 248); }
+
+void _amdSubRSP(mut Asm a, int n) {
+    if (n > 0) { _amdSubImm(a, 4, n); }
+}
+
+void _amdAddRSP(mut Asm a, int n) {
+    if (n > 0) { _amdAddImm(a, 4, n); }
+}
+
+void _amdJmp(mut Asm a, int label) {
+    _x86Emit8(a, 233);
+    int at = a.code.length;
+    _x86Emit32(a, 0);
+    a.x86FixAt.add(at);
+    a.x86FixTarget.add(label);
+}
+
+void _amdCall(mut Asm a, int label) {
+    _x86Emit8(a, 232);
+    int at = a.code.length;
+    _x86Emit32(a, 0);
+    a.x86FixAt.add(at);
+    a.x86FixTarget.add(label);
+}
+
+void _amdCallReg(mut Asm a, int rn) {
+    _amdRex(a, false, 0, 0, rn, false);
+    _x86Emit8(a, 255);
+    _amdModrmReg(a, 2, rn);
+}
+
+void _amdJcc(mut Asm a, int cond, int label) {
+    _x86Emit8(a, 15);
+    _x86Emit8(a, 128 + cond);
+    int at = a.code.length;
+    _x86Emit32(a, 0);
+    a.x86FixAt.add(at);
+    a.x86FixTarget.add(label);
+}
+
+void _amdSetcc(mut Asm a, int cond) {
+    _x86Emit8(a, 15);
+    _x86Emit8(a, 144 + cond);
+    _x86Emit8(a, 192);
+    _x86Emit8(a, 15);
+    _x86Emit8(a, 182);
+    _x86Emit8(a, 192);
+}
+
+void _amdPushRBP(mut Asm a) { _x86Emit8(a, 85); }
+void _amdPopRBP(mut Asm a) { _x86Emit8(a, 93); }
+void x86Ret(mut Asm a) { _x86Emit8(a, 195); }
+void _amdSyscallInstr(mut Asm a) { _x86Emit8(a, 15); _x86Emit8(a, 5); }
+void _amdUd2(mut Asm a) { _x86Emit8(a, 15); _x86Emit8(a, 11); }
+
+String _x86ResolveAmd(mut Asm a) {
+    int i = 0;
+    while (i < a.x86FixAt.length) {
+        int at = a.x86FixAt[i];
+        int targetLabel = a.x86FixTarget[i];
+        if (!a.labels.containsKey(targetLabel)) {
+            return "amd64 分支引用了未绑定标签 " + String(targetLabel);
+        }
+        int target = a.labels[targetLabel];
+        int delta = target - (at + 4);
+        if (delta < -2147483648 || delta >= 2147483648) {
+            return "amd64 分支超出范围";
+        }
+        int v = lowBits(delta, 32);
+        a.code[at] = v % 256;
+        a.code[at + 1] = shr(v % 65536, 8);
+        a.code[at + 2] = shr(v % 16777216, 16);
+        a.code[at + 3] = shr(v, 24);
+        i = i + 1;
+    }
+    return "";
+}
+
+int _x86Cond(int cond) {
+    if (cond == condEQ()) { return ccEqual(); }
+    if (cond == condNE()) { return ccNotEqual(); }
+    if (cond == condHS()) { return ccAboveEq(); }
+    if (cond == condLO()) { return ccBelow(); }
+    if (cond == condVS()) { return ccOverflow(); }
+    if (cond == condVC()) { return ccNotOverflow(); }
+    if (cond == condHI()) { return ccAbove(); }
+    if (cond == condLS()) { return ccBelowEq(); }
+    if (cond == condGE()) { return ccGreaterEq(); }
+    if (cond == condLT()) { return ccLess(); }
+    if (cond == condGT()) { return ccGreater(); }
+    if (cond == condLE()) { return ccLessEq(); }
+    return 0;
+}
+
+void _x86LoadV(mut Asm a, int r, int dst) {
+    if (r == 31) {
+        _amdMovRegImm(a, dst, 0);
+        return;
+    }
+    _amdLoad64(a, dst, 3, r * 8);
+}
+
+void _x86StoreV(mut Asm a, int r, int src) {
+    if (r == 31) { return; }
+    _amdStore64(a, src, 3, r * 8);
+}
+
+void x86B(mut Asm a, int label) {
+    _amdJmp(a, label);
+}
+
+void x86Bl(mut Asm a, int label) {
+    _amdCall(a, label);
+}
+
+void x86BCond(mut Asm a, int cond, int label) {
+    _amdJcc(a, _x86Cond(cond), label);
+}
+
+void x86Cbz(mut Asm a, int rt, int label) {
+    _x86LoadV(a, rt, RAX());
+    _amdTestReg(a, RAX(), RAX());
+    _amdJcc(a, ccEqual(), label);
+}
+
+void x86Cbnz(mut Asm a, int rt, int label) {
+    _x86LoadV(a, rt, RAX());
+    _amdTestReg(a, RAX(), RAX());
+    _amdJcc(a, ccNotEqual(), label);
+}
+
+void x86MovImm(mut Asm a, int rd, int value) {
+    if (rd == 31) { return; }
+    _amdMovRegImm(a, RAX(), value);
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86MovReg(mut Asm a, int rd, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rm, RAX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void _x86AddSubImm(mut Asm a, int rd, int rn, int disp) {
+    if (rd == 31 && rn == 31) {
+        _amdLeaReg(a, RSP(), RSP(), disp);
+        return;
+    }
+    if (rn == 31) {
+        _amdLeaReg(a, RAX(), RSP(), disp);
+        _x86StoreV(a, rd, RAX());
+        return;
+    }
+    _x86LoadV(a, rn, RAX());
+    _amdLeaReg(a, RAX(), RAX(), disp);
+    if (rd == 31) {
+        _amdMovReg(a, RSP(), RAX());
+    } else {
+        _x86StoreV(a, rd, RAX());
+    }
+}
+
+void x86AddImm(mut Asm a, int rd, int rn, int imm) {
+    _x86AddSubImm(a, rd, rn, imm);
+}
+
+void x86SubImm(mut Asm a, int rd, int rn, int imm) {
+    _x86AddSubImm(a, rd, rn, -imm);
+}
+
+void x86AddImmWide(mut Asm a, int rd, int rn, int imm) {
+    x86AddImm(a, rd, rn, imm);
+}
+
+void x86AddReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdLeaRegIndex(a, RAX(), RAX(), RCX(), 0);
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86AddsReg(mut Asm a, int rd, int rn, int rm) {
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdAddReg(a, RAX(), RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86SubReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdNotReg(a, RCX());
+    _amdLeaRegIndex(a, RAX(), RAX(), RCX(), 1);
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86SubsReg(mut Asm a, int rd, int rn, int rm) {
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdSubReg(a, RAX(), RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86NegReg(mut Asm a, int rd, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rm, RAX());
+    _amdNotReg(a, RAX());
+    _amdMovRegImm(a, RCX(), 1);
+    _amdLeaRegIndex(a, RAX(), RCX(), RAX(), 0);
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86NegsReg(mut Asm a, int rd, int rm) {
+    _x86LoadV(a, rm, RAX());
+    _amdNegReg(a, RAX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86MulReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdImulReg(a, RAX(), RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86Smulh(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdImulOneReg(a, RCX());
+    _x86StoreV(a, rd, RDX());
+}
+
+void x86Sdiv(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdCqo(a);
+    _amdIdivReg(a, RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86Udiv(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdXorReg(a, RDX(), RDX());
+    _amdDivReg(a, RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86Msub(mut Asm a, int rd, int rn, int rm, int ra) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdImulReg(a, RAX(), RCX());
+    _x86LoadV(a, ra, RDX());
+    _amdSubReg(a, RDX(), RAX());
+    _x86StoreV(a, rd, RDX());
+}
+
+void x86AsrImm(mut Asm a, int rd, int rn, int shift) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    if (shift != 0) { _amdShiftImm(a, RAX(), 7, shift); }
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86LslImm(mut Asm a, int rd, int rn, int shift) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    if (shift != 0) { _amdShiftImm(a, RAX(), 4, shift); }
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86LsrImm(mut Asm a, int rd, int rn, int shift) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    if (shift != 0) { _amdShiftImm(a, RAX(), 5, shift); }
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86AndReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdAndReg(a, RAX(), RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86OrrReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdOrReg(a, RAX(), RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86EorReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdXorReg(a, RAX(), RCX());
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86CmpReg(mut Asm a, int rn, int rm) {
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdCmpReg(a, RAX(), RCX());
+}
+
+void x86CmpImm(mut Asm a, int rn, int imm) {
+    _x86LoadV(a, rn, RAX());
+    if (imm <= 2147483647) {
+        _amdCmpImm(a, RAX(), imm);
+        return;
+    }
+    _amdMovRegImm(a, RCX(), imm);
+    _amdCmpReg(a, RAX(), RCX());
+}
+
+void x86Cset(mut Asm a, int rd, int cond) {
+    if (rd == 31) { return; }
+    _amdSetcc(a, _x86Cond(cond));
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86LdrImm(mut Asm a, int rt, int rn, int offset) {
+    if (rn == 31) {
+        _amdLoad64(a, RAX(), RSP(), offset);
+    } else {
+        _x86LoadV(a, rn, RCX());
+        _amdLoad64(a, RAX(), RCX(), offset);
+    }
+    if (rt != 31) { _x86StoreV(a, rt, RAX()); }
+}
+
+void x86StrImm(mut Asm a, int rt, int rn, int offset) {
+    if (rt == 31) {
+        _amdMovRegImm(a, RAX(), 0);
+    } else {
+        _x86LoadV(a, rt, RAX());
+    }
+    if (rn == 31) {
+        _amdStore64(a, RAX(), RSP(), offset);
+    } else {
+        _x86LoadV(a, rn, RCX());
+        _amdStore64(a, RAX(), RCX(), offset);
+    }
+}
+
+void x86LdrbImm(mut Asm a, int rt, int rn, int offset) {
+    if (rn == 31) {
+        _amdLoad8(a, RAX(), RSP(), offset);
+    } else {
+        _x86LoadV(a, rn, RCX());
+        _amdLoad8(a, RAX(), RCX(), offset);
+    }
+    if (rt != 31) { _x86StoreV(a, rt, RAX()); }
+}
+
+void x86StrbImm(mut Asm a, int rt, int rn, int offset) {
+    if (rt == 31) {
+        _amdMovRegImm(a, RAX(), 0);
+    } else {
+        _x86LoadV(a, rt, RAX());
+    }
+    if (rn == 31) {
+        _amdStore8(a, RAX(), RSP(), offset);
+    } else {
+        _x86LoadV(a, rn, RCX());
+        _amdStore8(a, RAX(), RCX(), offset);
+    }
+}
+
+void x86LeaLabel(mut Asm a, int rd, int label) {
+    if (rd == 31) { return; }
+    _amdLeaRip(a, RAX(), label);
+    _x86StoreV(a, rd, RAX());
+}
+
+String x86LeaString(mut Asm a, int rd, String s) {
+    if (rd == 31) { return ""; }
+    _amdLeaString(a, RAX(), s);
+    _x86StoreV(a, rd, RAX());
+    return "";
+}
+
+void x86Blr(mut Asm a, int rn) {
+    _x86LoadV(a, rn, RAX());
+    _amdCallReg(a, RAX());
+}
+
+void x86Syscall(mut Asm a, int number) {
+    x86MovImm(a, 16, number);
+    int b = a.bridgeLabel;
+    _amdCall(a, b);
+}
+
+void _x86EmitDarwinToLinuxFlags(mut Asm a, int src, int dst, int tmp) {
+    _amdMovReg(a, dst, src);
+    _amdAndImm(a, dst, 3);
+    int i = 0;
+    while (i < 4) {
+        int from = 0;
+        int to = 0;
+        if (i == 0) { from = 8; to = 1024; }
+        if (i == 1) { from = 512; to = 64; }
+        if (i == 2) { from = 1024; to = 512; }
+        if (i == 3) { from = 4096; to = 32; }
+        int skip = nextLabel(a);
+        _amdMovReg(a, tmp, src);
+        _amdAndImm(a, tmp, from);
+        _amdJcc(a, ccEqual(), skip);
+        _amdMovRegImm(a, tmp, to);
+        _amdOrReg(a, dst, tmp);
+        bindLabel(a, skip);
+        i = i + 1;
+    }
+}
+
+void _x86EmitSyscallBridge(mut Asm a) {
+    int bl = a.bridgeLabel;
+    bindLabel(a, bl);
+    int writeL = nextLabel(a);
+    int readL = nextLabel(a);
+    int exitL = nextLabel(a);
+    int openL = nextLabel(a);
+    int closeL = nextLabel(a);
+    int mmapL = nextLabel(a);
+    int munmapL = nextLabel(a);
+    int gettimeofdayL = nextLabel(a);
+    int defL = nextLabel(a);
+    int afterL = nextLabel(a);
+    int failL = nextLabel(a);
+    int successL = nextLabel(a);
+
+    _x86LoadV(a, 16, R11());
+    int nums = 8;
+    int i = 0;
+    while (i < nums) {
+        int num = 0;
+        int lbl = 0;
+        if (i == 0) { num = darwinWrite(); lbl = writeL; }
+        if (i == 1) { num = darwinRead(); lbl = readL; }
+        if (i == 2) { num = darwinExit(); lbl = exitL; }
+        if (i == 3) { num = darwinOpen(); lbl = openL; }
+        if (i == 4) { num = darwinClose(); lbl = closeL; }
+        if (i == 5) { num = darwinMmap(); lbl = mmapL; }
+        if (i == 6) { num = darwinMunmap(); lbl = munmapL; }
+        if (i == 7) { num = darwinGettimeofday(); lbl = gettimeofdayL; }
+        _amdCmpImm(a, R11(), num);
+        _amdJcc(a, ccEqual(), lbl);
+        i = i + 1;
+    }
+    _amdJmp(a, defL);
+
+    // write(fd, buf, len)
+    bindLabel(a, writeL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _x86LoadV(a, 2, RDX());
+    _amdMovRegImm(a, RAX(), 1);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // read(fd, buf, len)
+    bindLabel(a, readL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _x86LoadV(a, 2, RDX());
+    _amdMovRegImm(a, RAX(), 0);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // exit(status) -> exit_group
+    bindLabel(a, exitL);
+    _x86LoadV(a, 0, RDI());
+    _amdMovRegImm(a, RAX(), 231);
+    _amdSyscallInstr(a);
+    _amdUd2(a);
+
+    // open(path, flags, mode)
+    bindLabel(a, openL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, R10());
+    _x86EmitDarwinToLinuxFlags(a, R10(), RSI(), RCX());
+    _x86LoadV(a, 2, RDX());
+    _amdMovRegImm(a, RAX(), 2);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // close(fd)
+    bindLabel(a, closeL);
+    _x86LoadV(a, 0, RDI());
+    _amdMovRegImm(a, RAX(), 3);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // mmap(addr, len, prot, flags, fd, offset)
+    bindLabel(a, mmapL);
+    _amdMovRegImm(a, RDI(), 0);
+    _x86LoadV(a, 1, RSI());
+    _x86LoadV(a, 2, RDX());
+    _x86LoadV(a, 3, R10());
+    _x86EmitDarwinToLinuxFlags(a, R10(), RAX(), RCX());
+    _amdMovReg(a, R10(), RAX());
+    _x86LoadV(a, 4, R8());
+    _x86LoadV(a, 5, R9());
+    _amdMovRegImm(a, RAX(), 9);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // munmap(addr, len)
+    bindLabel(a, munmapL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 11);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // gettimeofday(tv, tz)
+    bindLabel(a, gettimeofdayL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 96);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    bindLabel(a, defL);
+    _amdJmp(a, failL);
+
+    bindLabel(a, afterL);
+    _amdTestReg(a, RAX(), RAX());
+    _amdJcc(a, ccSign(), failL);
+    _amdJmp(a, successL);
+
+    bindLabel(a, failL);
+    _amdMovRegImm(a, RAX(), -1);
+    _x86StoreV(a, 0, RAX());
+    _amdClc(a);
+    x86Ret(a);
+
+    bindLabel(a, successL);
+    _x86StoreV(a, 0, RAX());
+    _amdStc(a);
+    x86Ret(a);
+}
+
+String x86Resolve(mut Asm a) {
+    if (!a.bridgeEmitted) {
+        a.bridgeEmitted = true;
+        _x86EmitSyscallBridge(a);
+    }
+    return _x86ResolveAmd(a);
+}
+
+// x86EmitLinuxStart builds the physical Linux entry that initializes the
+// virtual register file, invokes the translated entry stub and exits via
+// exit_group with the virtual x0 status.
+void x86EmitLinuxStart(mut Asm a, int entryVirtual) {
+    _amdLoad64(a, RAX(), RSP(), 0);
+    _amdAddReg(a, RAX(), RAX());
+    _amdAddReg(a, RAX(), RAX());
+    _amdAddReg(a, RAX(), RAX());
+    _amdLeaRegIndex(a, RAX(), RSP(), RAX(), 16);
+    _amdMovReg(a, R8(), RAX());
+    _amdSubRSP(a, 256);
+    _amdMovReg(a, RBX(), RSP());
+    _amdMovRegImm(a, RAX(), 0);
+    int off = 0;
+    while (off < 256) {
+        _amdStore64(a, RAX(), RBX(), off);
+        off = off + 8;
+    }
+    _amdLoad64(a, RAX(), RSP(), 256);
+    _amdStore64(a, RAX(), RBX(), 0);
+    _amdLeaReg(a, RAX(), RSP(), 264);
+    _amdStore64(a, RAX(), RBX(), 8);
+    _amdStore64(a, R8(), RBX(), 16);
+    _amdCall(a, entryVirtual);
+    _amdLoad64(a, RDI(), RBX(), 0);
+    _amdMovRegImm(a, RAX(), 231);
+    _amdSyscallInstr(a);
+    _amdUd2(a);
+}

@@ -1,0 +1,454 @@
+// Shared native runtime emission: syscall helpers, allocator, cleanup stack,
+// statistics, diagnostics and entry/exit sequences.
+
+import local.native_state;
+import local.native_asm;
+import local.native_platform;
+import local.native_runtime_ops;
+
+List<int> _rtRegs4() {
+    List<int> r = [];
+    r.add(19); r.add(32);
+    r.add(20); r.add(24);
+    r.add(21); r.add(16);
+    r.add(22); r.add(8);
+    return r;
+}
+
+List<int> _rtRegsStats() {
+    List<int> r = [];
+    r.add(19); r.add(64);
+    r.add(20); r.add(56);
+    r.add(21); r.add(48);
+    return r;
+}
+
+NativeRuntime emitNativeRuntime(mut Asm a) {
+    NativeRuntime rt = newNativeRuntime();
+    rt.sysWrite = asmNewLabel(a);
+    rt.sysExit = asmNewLabel(a);
+    rt.formatUint = asmNewLabel(a);
+    rt.printInt = asmNewLabel(a);
+    rt.printBool = asmNewLabel(a);
+    rt.printStr = asmNewLabel(a);
+    rt.fail = asmNewLabel(a);
+    rt.alloc = asmNewLabel(a);
+    rt.dealloc = asmNewLabel(a);
+    rt.retain = asmNewLabel(a);
+    rt.pushGuard = asmNewLabel(a);
+    rt.popGuard = asmNewLabel(a);
+    rt.initRuntime = asmNewLabel(a);
+    rt.finishRuntime = asmNewLabel(a);
+    rt.printStats = asmNewLabel(a);
+    rt.writeStat = asmNewLabel(a);
+    rt.sysRead = asmNewLabel(a);
+    rt.sysOpen = asmNewLabel(a);
+    rt.sysClose = asmNewLabel(a);
+    rt.sysGettimeofday = asmNewLabel(a);
+    rt.closeFile = asmNewLabel(a);
+    rt.envEq = asmNewLabel(a);
+    rt.dropString = asmNewLabel(a);
+    rt.keepString = asmNewLabel(a);
+    rt.replaceString = asmNewLabel(a);
+    rt.makeSlice = asmNewLabel(a);
+    rt.makeBytes = asmNewLabel(a);
+    rt.resizeBytes = asmNewLabel(a);
+    rt.stringAlloc = asmNewLabel(a);
+    rt.concat = asmNewLabel(a);
+    rt.appendInt = asmNewLabel(a);
+    rt.stringInt = asmNewLabel(a);
+    rt.stringBool = asmNewLabel(a);
+    rt.stringLength = asmNewLabel(a);
+    rt.stringByteAt = asmNewLabel(a);
+    rt.stringContains = asmNewLabel(a);
+    rt.stringSame = asmNewLabel(a);
+    rt.stringSub = asmNewLabel(a);
+    rt.stringByteSlice = asmNewLabel(a);
+    rt.stringBytes = asmNewLabel(a);
+    rt.validUTF8 = asmNewLabel(a);
+    rt.hashInt = asmNewLabel(a);
+    rt.hashBool = asmNewLabel(a);
+    rt.hashString = asmNewLabel(a);
+
+    _emitNativeSyscallHelpers(a, rt);
+    emitNativePlatformHelpers(a, rt);
+    _emitNativeAllocator(a, rt);
+    _emitNativeGuardHelpers(a, rt);
+    _emitNativeStatsHelpers(a, rt);
+    _emitNativeFail(a, rt);
+    emitNativeStringHelpers(a, rt);
+    emitNativeArrayHelpers(a, rt);
+    emitNativeHashHelpers(a, rt);
+    emitNativeEnvHelpers(a, rt);
+    return rt;
+}
+
+void _emitNativeSyscallHelpers(mut Asm a, NativeRuntime rt) {
+    // x0=fd, x1=buffer, x2=len -> bytes written or -1
+    asmBind(a, rt.sysWrite);
+    asmMovImm(a, 15, 0);
+    asmCmpImm(a, 15, 1);
+    asmSyscall(a, darwinWrite());
+    int okWrite = asmNewLabel(a);
+    asmBCond(a, condLO(), okWrite);
+    asmMovImm(a, 0, -1);
+    asmBind(a, okWrite);
+    asmRet(a);
+
+    // x0=exit status
+    asmBind(a, rt.sysExit);
+    asmSyscall(a, darwinExit());
+    asmRet(a);
+
+    // x0=unsigned value, x1=end of buffer -> x0=start, x1=length
+    asmBind(a, rt.formatUint);
+    int loop = asmNewLabel(a);
+    asmMovReg(a, 2, 1);
+    asmMovImm(a, 3, 10);
+    asmBind(a, loop);
+    asmUdiv(a, 4, 0, 3);
+    asmMsub(a, 5, 4, 3, 0);
+    asmAddImm(a, 5, 5, 48);
+    asmSubImm(a, 2, 2, 1);
+    asmStrbImm(a, 5, 2, 0);
+    asmMovReg(a, 0, 4);
+    asmCbnz(a, 0, loop);
+    asmMovReg(a, 0, 2);
+    asmSubReg(a, 1, 1, 2);
+    asmRet(a);
+
+    // x0=signed int: decimal followed by newline on stdout.
+    asmBind(a, rt.printInt);
+    int positive = asmNewLabel(a);
+    int noSign = asmNewLabel(a);
+    asmSubImm(a, regSP(), regSP(), 64);
+    asmStrImm(a, 30, regSP(), 56);
+    asmMovImm(a, 9, 0);
+    asmMovReg(a, 10, 0);
+    asmCmpImm(a, 0, 0);
+    asmBCond(a, condGE(), positive);
+    asmMovImm(a, 9, 1);
+    asmNegReg(a, 10, 0);
+    asmBind(a, positive);
+    asmMovReg(a, 0, 10);
+    asmAddImm(a, 1, regSP(), 48);
+    asmBl(a, rt.formatUint);
+    asmCbz(a, 9, noSign);
+    asmSubImm(a, 0, 0, 1);
+    asmMovImm(a, 5, 45);
+    asmStrbImm(a, 5, 0, 0);
+    asmAddImm(a, 1, 1, 1);
+    asmBind(a, noSign);
+    asmMovReg(a, 2, 1);
+    asmMovReg(a, 1, 0);
+    asmMovImm(a, 0, 1);
+    asmBl(a, rt.sysWrite);
+    asmMovImm(a, 5, 10);
+    asmStrbImm(a, 5, regSP(), 48);
+    asmMovImm(a, 0, 1);
+    asmAddImm(a, 1, regSP(), 48);
+    asmMovImm(a, 2, 1);
+    asmBl(a, rt.sysWrite);
+    asmLdrImm(a, 30, regSP(), 56);
+    asmAddImm(a, regSP(), regSP(), 64);
+    asmRet(a);
+
+    // x0=bool: "true\n" or "false\n" on stdout.
+    asmBind(a, rt.printBool);
+    int falseLabel = asmNewLabel(a);
+    int writeLabel = asmNewLabel(a);
+    asmCbz(a, 0, falseLabel);
+    asmLeaString(a, 1, "true\n");
+    asmMovImm(a, 2, 5);
+    asmB(a, writeLabel);
+    asmBind(a, falseLabel);
+    asmLeaString(a, 1, "false\n");
+    asmMovImm(a, 2, 6);
+    asmBind(a, writeLabel);
+    asmMovImm(a, 0, 1);
+    asmB(a, rt.sysWrite);
+
+    // x0=pointer to a 24-byte String value: bytes and newline on stdout.
+    asmBind(a, rt.printStr);
+    asmSubImm(a, regSP(), regSP(), 32);
+    asmStrImm(a, 30, regSP(), 24);
+    asmStrImm(a, 0, regSP(), 16);
+    asmLdrImm(a, 1, 0, 0);
+    asmLdrImm(a, 2, 0, 8);
+    asmMovImm(a, 0, 1);
+    asmBl(a, rt.sysWrite);
+    asmLeaString(a, 1, "\n");
+    asmMovImm(a, 2, 1);
+    asmMovImm(a, 0, 1);
+    asmBl(a, rt.sysWrite);
+    asmLdrImm(a, 30, regSP(), 24);
+    asmAddImm(a, regSP(), regSP(), 32);
+    asmRet(a);
+}
+
+void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
+    // alloc(x0=count, x1=size, x2=line) -> x0=zeroed pointer
+    asmBind(a, rt.alloc);
+    asmSaveFrame(a, 48, _rtRegs4(), 40);
+    asmMovReg(a, 19, 0);
+    asmMovReg(a, 20, 1);
+    asmMovReg(a, 21, 2);
+    int tooLarge = asmNewLabel(a);
+    int outOfMemory = asmNewLabel(a);
+    int limitOK = asmNewLabel(a);
+    int skipInject = asmNewLabel(a);
+    asmMovImm(a, 3, pointerLimit());
+    asmCbz(a, 20, tooLarge);
+    asmCmpReg(a, 20, 3);
+    asmBCond(a, condHI(), tooLarge);
+    asmUdiv(a, 4, 3, 20);
+    asmCmpReg(a, 19, 4);
+    asmBCond(a, condHI(), tooLarge);
+    asmMulReg(a, 5, 19, 20);
+    asmLdrImm(a, 6, 28, stateLimit());
+    asmCmpImm(a, 6, 0);
+    asmBCond(a, condLT(), skipInject);
+    asmLdrImm(a, 7, 28, stateAllocs());
+    asmCmpReg(a, 7, 6);
+    asmBCond(a, condHS(), outOfMemory);
+    asmBind(a, skipInject);
+    asmAddImm(a, 1, 5, 16);
+    asmAddImmWide(a, 1, 1, 16383);
+    asmLsrImm(a, 1, 1, 14);
+    asmLslImm(a, 1, 1, 14);
+    asmMovReg(a, 22, 1);
+    asmAddImm(a, 0, regSP(), 0);
+    asmMovImm(a, 2, 3);
+    asmMovImm(a, 3, 4098);
+    asmMovImm(a, 4, -1);
+    asmMovImm(a, 5, 0);
+    asmSyscall(a, darwinMmap());
+    asmBCond(a, condHS(), outOfMemory);
+    asmStrImm(a, 22, 0, 0);
+    asmAddImm(a, 0, 0, 16);
+    asmMovReg(a, 22, 0);
+    asmLdrImm(a, 6, 28, stateLive());
+    asmAddImm(a, 6, 6, 1);
+    asmStrImm(a, 6, 28, stateLive());
+    asmLdrImm(a, 7, 28, stateAllocs());
+    asmAddImm(a, 7, 7, 1);
+    asmStrImm(a, 7, 28, stateAllocs());
+    asmLdrImm(a, 8, 28, statePeak());
+    asmCmpReg(a, 6, 8);
+    asmBCond(a, condLS(), limitOK);
+    asmStrImm(a, 6, 28, statePeak());
+    asmBind(a, limitOK);
+    asmMovReg(a, 0, 22);
+    asmRestoreFrame(a, 48, _rtRegs4(), 40);
+    asmRet(a);
+    asmBind(a, tooLarge);
+    asmJumpFail(a, rt, 21, "allocation too large");
+    asmBind(a, outOfMemory);
+    asmJumpFail(a, rt, 21, "out of memory");
+
+    // dealloc(x0=pointer)
+    asmBind(a, rt.dealloc);
+    int done = asmNewLabel(a);
+    asmCbz(a, 0, done);
+    asmSubImm(a, 3, 0, 16);
+    asmLdrImm(a, 1, 3, 0);
+    asmLdrImm(a, 2, 28, stateLive());
+    asmSubImm(a, 2, 2, 1);
+    asmStrImm(a, 2, 28, stateLive());
+    asmMovReg(a, 0, 3);
+    asmSyscall(a, darwinMunmap());
+    asmBind(a, done);
+    asmRet(a);
+}
+
+void _emitNativeGuardHelpers(mut Asm a, NativeRuntime rt) {
+    // retain(x0=refs pointer, x1=line)
+    asmBind(a, rt.retain);
+    asmLdrImm(a, 2, 0, 0);
+    asmMovImm(a, 3, -1);
+    asmCmpReg(a, 2, 3);
+    int ok = asmNewLabel(a);
+    asmBCond(a, condNE(), ok);
+    asmJumpFail(a, rt, 1, "reference count overflow");
+    asmBind(a, ok);
+    asmAddImm(a, 2, 2, 1);
+    asmStrImm(a, 2, 0, 0);
+    asmLdrImm(a, 3, 28, stateRetains());
+    asmAddImm(a, 3, 3, 1);
+    asmStrImm(a, 3, 28, stateRetains());
+    asmRet(a);
+
+    // pushGuard(x0=record, x1=ptr, x2=refs, x3=drop callback or 0)
+    asmBind(a, rt.pushGuard);
+    asmLdrImm(a, 4, 28, stateGuardTop());
+    asmStrImm(a, 4, 0, 0);
+    asmStrImm(a, 1, 0, 8);
+    asmStrImm(a, 2, 0, 16);
+    asmStrImm(a, 3, 0, 24);
+    asmStrImm(a, 0, 28, stateGuardTop());
+    asmRet(a);
+
+    // popGuard(): pop the most recent cleanup record.
+    asmBind(a, rt.popGuard);
+    asmSaveFrame(a, 48, _rtRegs4(), 40);
+    int bad = asmNewLabel(a);
+    int done = asmNewLabel(a);
+    int noRefs = asmNewLabel(a);
+    int freePtr = asmNewLabel(a);
+    asmLdrImm(a, 19, 28, stateGuardTop());
+    asmCbz(a, 19, bad);
+    asmLdrImm(a, 0, 19, 0);
+    asmStrImm(a, 0, 28, stateGuardTop());
+    asmLdrImm(a, 20, 19, 8);
+    asmLdrImm(a, 21, 19, 16);
+    asmCbz(a, 21, noRefs);
+    asmLdrImm(a, 1, 21, 0);
+    asmSubImm(a, 1, 1, 1);
+    asmStrImm(a, 1, 21, 0);
+    asmCbnz(a, 1, done);
+    asmBind(a, noRefs);
+    asmLdrImm(a, 22, 19, 24);
+    asmCbz(a, 22, freePtr);
+    asmMovReg(a, 0, 20);
+    asmBlr(a, 22);
+    asmCbz(a, 21, done);
+    asmB(a, freePtr);
+    asmBind(a, freePtr);
+    asmMovReg(a, 0, 20);
+    asmBl(a, rt.dealloc);
+    asmB(a, done);
+    asmBind(a, bad);
+    asmMovImm(a, 0, 1);
+    asmBl(a, rt.sysExit);
+    asmBind(a, done);
+    asmRestoreFrame(a, 48, _rtRegs4(), 40);
+    asmRet(a);
+}
+
+void _runtimeStatLabel(mut Asm a, NativeRuntime rt, String text, int stateOff) {
+    asmLeaString(a, 0, text);
+    asmMovImm(a, 1, text.byteLength);
+    asmLdrImm(a, 2, 28, stateOff);
+    asmBl(a, rt.writeStat);
+}
+
+void _emitNativeStatsHelpers(mut Asm a, NativeRuntime rt) {
+    // writeStat(x0=label pointer, x1=label length, x2=value): stderr fragment.
+    asmBind(a, rt.writeStat);
+    asmSaveFrame(a, 96, _rtRegsStats(), 88);
+    asmMovReg(a, 19, 0);
+    asmMovReg(a, 20, 1);
+    asmMovReg(a, 21, 2);
+    asmMovImm(a, 0, 2);
+    asmMovReg(a, 1, 19);
+    asmMovReg(a, 2, 20);
+    asmBl(a, rt.sysWrite);
+    asmMovReg(a, 0, 21);
+    asmAddImm(a, 1, regSP(), 32);
+    asmBl(a, rt.formatUint);
+    asmMovReg(a, 2, 1);
+    asmMovReg(a, 1, 0);
+    asmMovImm(a, 0, 2);
+    asmBl(a, rt.sysWrite);
+    asmRestoreFrame(a, 96, _rtRegsStats(), 88);
+    asmRet(a);
+
+    // printStats(): allocations/retains/live/peak on stderr when enabled.
+    asmBind(a, rt.printStats);
+    asmSaveFrame(a, 16, newInts(), 8);
+    _runtimeStatLabel(a, rt, "allocations=", stateAllocs());
+    _runtimeStatLabel(a, rt, " retains=", stateRetains());
+    _runtimeStatLabel(a, rt, " live=", stateLive());
+    _runtimeStatLabel(a, rt, " peak=", statePeak());
+    asmLeaString(a, 1, "\n");
+    asmMovImm(a, 2, 1);
+    asmMovImm(a, 0, 2);
+    asmBl(a, rt.sysWrite);
+    asmRestoreFrame(a, 16, newInts(), 8);
+    asmRet(a);
+}
+
+void _runtimeFailWrite(mut Asm a, NativeRuntime rt, int ptrReg, int lenReg) {
+    asmMovImm(a, 0, 2);
+    if (ptrReg != 1) { asmMovReg(a, 1, ptrReg); }
+    if (lenReg != 2) { asmMovReg(a, 2, lenReg); }
+    asmBl(a, rt.sysWrite);
+}
+
+void _emitNativeFail(mut Asm a, NativeRuntime rt) {
+    // fail(x0=line, x1=message pointer, x2=message length): unwind, report, exit 1.
+    asmBind(a, rt.fail);
+    asmSubImm(a, regSP(), regSP(), 80);
+    asmStrImm(a, 0, regSP(), 0);
+    asmStrImm(a, 1, regSP(), 8);
+    asmStrImm(a, 2, regSP(), 16);
+    int unwind = asmNewLabel(a);
+    int unwound = asmNewLabel(a);
+    asmBind(a, unwind);
+    asmLdrImm(a, 0, 28, stateGuardTop());
+    asmCbz(a, 0, unwound);
+    asmBl(a, rt.popGuard);
+    asmB(a, unwind);
+    asmBind(a, unwound);
+    int noStats = asmNewLabel(a);
+    asmLdrImm(a, 0, 28, stateStats());
+    asmCbz(a, 0, noStats);
+    asmBl(a, rt.printStats);
+    asmBind(a, noStats);
+    asmLeaString(a, 1, "line ");
+    asmMovImm(a, 2, 5);
+    _runtimeFailWrite(a, rt, 1, 2);
+    asmLdrImm(a, 0, regSP(), 0);
+    asmAddImm(a, 1, regSP(), 48);
+    asmBl(a, rt.formatUint);
+    asmMovReg(a, 2, 1);
+    asmMovReg(a, 1, 0);
+    asmMovImm(a, 0, 2);
+    asmBl(a, rt.sysWrite);
+    asmLeaString(a, 1, ": ");
+    asmMovImm(a, 2, 2);
+    asmMovImm(a, 0, 2);
+    asmBl(a, rt.sysWrite);
+    asmLdrImm(a, 1, regSP(), 8);
+    asmLdrImm(a, 2, regSP(), 16);
+    asmMovImm(a, 0, 2);
+    asmBl(a, rt.sysWrite);
+    asmLeaString(a, 1, "\n");
+    asmMovImm(a, 2, 1);
+    asmMovImm(a, 0, 2);
+    asmBl(a, rt.sysWrite);
+    asmMovImm(a, 0, 1);
+    asmBl(a, rt.sysExit);
+}
+
+// emitNativeEntry receives argc, argv and envp in x0..x2 on every backend.
+void emitNativeEntry(mut Asm a, NativeRuntime rt, int mainLabel) {
+    int frame = stateSize() + 16;
+    asmSubImm(a, regSP(), regSP(), frame);
+    asmStrImm(a, 28, regSP(), stateSize());
+    asmStrImm(a, 30, regSP(), stateSize() + 8);
+    asmAddImm(a, 28, regSP(), 0);
+    int off = 0;
+    while (off < stateArgc()) {
+        asmStrImm(a, regXZR(), 28, off);
+        off = off + 8;
+    }
+    int empty = asmNewLabel(a);
+    asmCbz(a, 0, empty);
+    asmSubImm(a, 0, 0, 1);
+    asmAddImm(a, 1, 1, 8);
+    asmBind(a, empty);
+    asmStrImm(a, 0, 28, stateArgc());
+    asmStrImm(a, 1, 28, stateArgv());
+    asmStrImm(a, regXZR(), 28, stateExitCode());
+    asmMovImm(a, 0, -1);
+    asmStrImm(a, 0, 28, stateLimit());
+    asmMovReg(a, 0, 2);
+    asmBl(a, rt.initRuntime);
+    asmBl(a, mainLabel);
+    asmBl(a, rt.finishRuntime);
+    asmLdrImm(a, 0, 28, stateExitCode());
+    asmLdrImm(a, 28, regSP(), stateSize());
+    asmLdrImm(a, 30, regSP(), stateSize() + 8);
+    asmAddImm(a, regSP(), regSP(), frame);
+}

@@ -1,0 +1,840 @@
+// AArch64 instruction encoding and the target-neutral Asm dispatch surface.
+// The x86-64 translator lives in native_x86.qiu and implements the kind==1
+// branch of each operation.
+
+import local.native_state;
+import local.native_x86;
+
+
+void _armEmit(mut Asm a, int word) {
+    a.words.add(word);
+}
+
+int _armFixup(mut Asm a, int at, int target, int kind) {
+    a.fixWord.add(at);
+    a.fixTarget.add(target);
+    a.fixKind.add(kind);
+    return at;
+}
+
+int _armBAt(mut Asm a, int label) {
+    int at = a.words.length;
+    a.words.add(335544320);
+    _armFixup(a, at, label, fixBranch());
+    return at;
+}
+
+void _armBl(mut Asm a, int label) {
+    int at = a.words.length;
+    a.words.add(2483027968);
+    _armFixup(a, at, label, fixBranchLink());
+}
+
+void _armBCond(mut Asm a, int cond, int label) {
+    int at = a.words.length;
+    a.words.add(bor(1409286144, cond));
+    _armFixup(a, at, label, fixCond());
+}
+
+void _armCbz(mut Asm a, int rt, int label) {
+    int at = a.words.length;
+    a.words.add(bor(3019898880, rt));
+    _armFixup(a, at, label, fixCBZ());
+}
+
+void _armCbnz(mut Asm a, int rt, int label) {
+    int at = a.words.length;
+    a.words.add(bor(3036676096, rt));
+    _armFixup(a, at, label, fixCBNZ());
+}
+
+void _armMovz(mut Asm a, int rd, int imm, int shift) {
+    int hw = shift / 16;
+    int word = bor(3531603968, bor(shl(hw, 21), bor(shl(imm, 5), rd)));
+    a.words.add(word);
+}
+
+void _armMovk(mut Asm a, int rd, int imm, int shift) {
+    int hw = shift / 16;
+    int word = bor(4068474880, bor(shl(hw, 21), bor(shl(imm, 5), rd)));
+    a.words.add(word);
+}
+
+void _armMovImm(mut Asm a, int rd, int value) {
+    int v = value;
+    int chunk = low16(v);
+    _armMovz(a, rd, chunk, 0);
+    int shift = 16;
+    v = next16(v, chunk);
+    while (shift < 64) {
+        chunk = low16(v);
+        if (chunk != 0) { _armMovk(a, rd, chunk, shift); }
+        v = next16(v, chunk);
+        shift = shift + 16;
+    }
+}
+
+void _armAddImm(mut Asm a, int rd, int rn, int imm) {
+    int word = bor(2432696320, bor(shl(imm, 10), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armAddImmWide(mut Asm a, int rd, int rn, int imm) {
+    int rest = imm;
+    int base = rn;
+    while (rest >= 4096) {
+        int hi = rest / 4096;
+        if (hi > 4095) { hi = 4095; }
+        int word = bor(2436890624, bor(shl(hi, 10), bor(shl(base, 5), rd)));
+        a.words.add(word);
+        base = rd;
+        rest = rest - hi * 4096;
+    }
+    if (rest != 0 || rd != base) { _armAddImm(a, rd, base, rest); }
+}
+
+void _armAddsImm(mut Asm a, int rd, int rn, int imm) {
+    int word = bor(2969567232, bor(shl(imm, 10), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armSubImm(mut Asm a, int rd, int rn, int imm) {
+    int word = bor(3506438144, bor(shl(imm, 10), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armSubsImm(mut Asm a, int rd, int rn, int imm) {
+    int word = bor(4043309056, bor(shl(imm, 10), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armAddReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2332033024, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armAddsReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2868903936, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armSubReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(3405774848, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armSubsReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(3942645760, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armNegReg(mut Asm a, int rd, int rm) {
+    int word = bor(3405775840, bor(shl(rm, 16), rd));
+    a.words.add(word);
+}
+
+void _armNegsReg(mut Asm a, int rd, int rm) {
+    int word = bor(3942646752, bor(shl(rm, 16), rd));
+    a.words.add(word);
+}
+
+void _armMulReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2600500224, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armSmulh(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2604694528, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armSdiv(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2596277248, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armUdiv(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2596276224, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armMsub(mut Asm a, int rd, int rn, int rm, int ra) {
+    int word = bor(2600501248, bor(shl(rm, 16), bor(shl(ra, 10), bor(shl(rn, 5), rd))));
+    a.words.add(word);
+}
+
+void _armAsrImm(mut Asm a, int rd, int rn, int shift) {
+    int s = shift % 64;
+    int word = bor(2470445056, bor(shl(s, 16), bor(shl(63, 10), bor(shl(rn, 5), rd))));
+    a.words.add(word);
+}
+
+void _armMovReg(mut Asm a, int rd, int rm) {
+    int word = bor(2852127712, bor(shl(rm, 16), rd));
+    a.words.add(word);
+}
+
+void _armCmpReg(mut Asm a, int rn, int rm) {
+    int word = bor(3942645791, bor(shl(rm, 16), shl(rn, 5)));
+    a.words.add(word);
+}
+
+void _armCmpImm(mut Asm a, int rn, int imm) {
+    int word = bor(4043309087, bor(shl(imm, 10), shl(rn, 5)));
+    a.words.add(word);
+}
+
+void _armCset(mut Asm a, int rd, int cond) {
+    int inv = bxor(cond, 1);
+    int word = bor(2594113504, bor(shl(inv, 12), rd));
+    a.words.add(word);
+}
+
+void _armLdrImm(mut Asm a, int rt, int rn, int offset) {
+    int base = rn;
+    int disp = 0;
+    if (offset % 8 == 0 && offset / 8 <= 4095) {
+        disp = offset / 8;
+    } else {
+        _armAddImmWide(a, 13, base, offset);
+        base = 13;
+    }
+    int word = bor(4181721088, bor(shl(disp, 10), bor(shl(base, 5), rt)));
+    a.words.add(word);
+}
+
+void _armStrImm(mut Asm a, int rt, int rn, int offset) {
+    int base = rn;
+    int disp = 0;
+    if (offset % 8 == 0 && offset / 8 <= 4095) {
+        disp = offset / 8;
+    } else {
+        _armAddImmWide(a, 13, base, offset);
+        base = 13;
+    }
+    int word = bor(4177526784, bor(shl(disp, 10), bor(shl(base, 5), rt)));
+    a.words.add(word);
+}
+
+void _armStrbImm(mut Asm a, int rt, int rn, int offset) {
+    int base = rn;
+    int disp = 0;
+    if (offset <= 4095) {
+        disp = offset;
+    } else {
+        _armAddImmWide(a, 13, base, offset);
+        base = 13;
+    }
+    int word = bor(956301312, bor(shl(disp, 10), bor(shl(base, 5), rt)));
+    a.words.add(word);
+}
+
+void _armLdrbImm(mut Asm a, int rt, int rn, int offset) {
+    int base = rn;
+    int disp = 0;
+    if (offset <= 4095) {
+        disp = offset;
+    } else {
+        _armAddImmWide(a, 13, base, offset);
+        base = 13;
+    }
+    int word = bor(960495616, bor(shl(disp, 10), bor(shl(base, 5), rt)));
+    a.words.add(word);
+}
+
+void _armLslImm(mut Asm a, int rd, int rn, int shift) {
+    if (shift == 0) {
+        _armMovReg(a, rd, rn);
+        return;
+    }
+    int s = shift % 64;
+    int inv = (64 - s) % 64;
+    int word = bor(3544186880, bor(shl(inv, 16), bor(shl(63 - s, 10), bor(shl(rn, 5), rd))));
+    a.words.add(word);
+}
+
+void _armLsrImm(mut Asm a, int rd, int rn, int shift) {
+    int s = shift % 64;
+    int word = bor(3544186880, bor(shl(s, 16), bor(shl(63, 10), bor(shl(rn, 5), rd))));
+    a.words.add(word);
+}
+
+void _armOrrReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2852126720, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armAndReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2315255808, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armEorReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(3388997632, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armCsel(mut Asm a, int rd, int rn, int rm, int cond) {
+    int word = bor(2592079872, bor(shl(rm, 16), bor(shl(cond, 12), bor(shl(rn, 5), rd))));
+    a.words.add(word);
+}
+
+void _armBr(mut Asm a, int rn) {
+    int word = bor(3592355840, shl(rn, 5));
+    a.words.add(word);
+}
+
+void _armBlr(mut Asm a, int rn) {
+    int word = bor(3594452992, shl(rn, 5));
+    a.words.add(word);
+}
+
+void _armLeaLabel(mut Asm a, int rd, int label) {
+    int at = a.words.length;
+    a.words.add(bor(268435456, rd));
+    _armFixup(a, at, label, fixADR());
+}
+
+void _armRet(mut Asm a) {
+    a.words.add(3596551104);
+}
+
+String _armInternString(mut Asm a, String s) {
+    if (a.stringIDs.containsKey(s)) {
+        int id = a.stringIDs[s];
+        return a.stringNames[id];
+    }
+    int id = a.stringNames.length;
+    String name = "l_str_" + String(id);
+    a.stringIDs[s] = id;
+    a.stringNames.add(name);
+    a.stringOffsets.add(a.cstring.length);
+    int i = 0;
+    while (i < s.byteLength) {
+        a.cstring.add(s.byteAt(i));
+        i = i + 1;
+    }
+    a.cstring.add(0);
+    return name;
+}
+
+String _armLeaString(mut Asm a, int rd, String s) {
+    String symbol = _armInternString(a, s);
+    int adrp = a.words.length;
+    a.words.add(bor(2415919104, rd));
+    int add = a.words.length;
+    a.words.add(bor(2432696320, bor(shl(rd, 5), rd)));
+    a.relocAdrp.add(adrp);
+    a.relocAdd.add(add);
+    a.relocSymbol.add(symbol);
+    return symbol;
+}
+
+void _armLinuxSyscall(mut Asm a, int call) {
+    int number = 0;
+    if (call == darwinRead()) { number = 63; }
+    if (call == darwinWrite()) { number = 64; }
+    if (call == darwinExit()) { number = 94; }
+    if (call == darwinClose()) { number = 57; }
+    if (call == darwinGettimeofday()) { number = 169; }
+    if (call == darwinMunmap()) { number = 215; }
+    if (call == darwinMmap()) {
+        number = 222;
+        _armMovImm(a, 0, 0);
+        _armMovImm(a, 3, 34);
+    }
+    if (call == darwinOpen()) {
+        number = 56;
+        _armMovReg(a, 3, 2);
+        _armMovImm(a, 2, 0);
+        int ready = nextLabel(a);
+        _armCbz(a, 1, ready);
+        _armCmpImm(a, 1, 1537);
+        _armMovImm(a, 2, 577);
+        _armBCond(a, condEQ(), ready);
+        _armMovImm(a, 2, 1089);
+        bindLabel(a, ready);
+        _armMovReg(a, 1, 0);
+        _armMovImm(a, 0, -100);
+    }
+    _armMovReg(a, 16, 8);
+    _armMovImm(a, 8, number);
+    a.words.add(3556769793);
+    _armMovReg(a, 8, 16);
+    _armAddsImm(a, 31, 0, 4095);
+}
+
+void _armSyscall(mut Asm a, int number) {
+    if (a.linux) {
+        _armLinuxSyscall(a, number);
+        return;
+    }
+    _armMovImm(a, 16, number);
+    a.words.add(3556773889);
+}
+
+String _armResolve(mut Asm a) {
+    int i = 0;
+    while (i < a.fixWord.length) {
+        int at = a.fixWord[i];
+        int targetLabel = a.fixTarget[i];
+        int kind = a.fixKind[i];
+        if (!a.labels.containsKey(targetLabel)) {
+            return "native 分支引用了未绑定标签 " + String(targetLabel);
+        }
+        int target = a.labels[targetLabel];
+        int delta = target - at;
+        if (kind == fixBranch() || kind == fixBranchLink()) {
+            if (delta < -33554432 || delta >= 33554432) {
+                return "native 分支超出范围";
+            }
+            a.words[at] = bor(a.words[at], lowBits(delta, 26));
+        } else {
+            if (kind == fixCond() || kind == fixCBZ() || kind == fixCBNZ()) {
+                if (delta < -262144 || delta >= 262144) {
+                    return "native 条件分支超出范围";
+                }
+                a.words[at] = bor(a.words[at], shl(lowBits(delta, 19), 5));
+            } else {
+                if (kind == fixADR()) {
+                    int bytes = delta * 4;
+                    if (bytes < -1048576 || bytes >= 1048576) {
+                        return "native adr 超出范围";
+                    }
+                    int word = bor(a.words[at], shl(lowBits(bytes, 2), 29));
+                    word = bor(word, shl(shr(lowBits(bytes, 21), 2), 5));
+                    a.words[at] = word;
+                } else {
+                    return "native 未知分支类型 " + String(kind);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+void nativeAdjustSP(mut Asm a, int bytes, bool subtract) {
+    int rest = bytes;
+    while (rest > 0) {
+        int part = rest;
+        if (part > 4080) { part = 4080; }
+        if (subtract) {
+            asmSubImm(a, 31, 31, part);
+        } else {
+            asmAddImm(a, 31, 31, part);
+        }
+        rest = rest - part;
+    }
+}
+
+Asm newArmAsm(bool linux) {
+    Map<int, int> labels = {};
+    Map<String, int> sids = {};
+    List<int> w = newInts();
+    List<int> code = newInts();
+    List<int> rod = newInts();
+    List<int> fw = newInts();
+    List<int> ft = newInts();
+    List<int> fk = newInts();
+    List<int> ra = newInts();
+    List<int> radd = newInts();
+    List<String> rsym = newStrings();
+    List<int> xfa = newInts();
+    List<int> xft = newInts();
+    List<int> sfa = newInts();
+    List<int> sfo = newInts();
+    List<String> sn = newStrings();
+    List<int> so = newInts();
+    List<int> cs = newInts();
+    return Asm(kindArm(), linux, w, code, rod, labels, 0, fw, ft, fk,
+        ra, radd, rsym, xfa, xft, sfa, sfo, sids, sn, so, cs, 0, false);
+}
+
+Asm newX86Asm() {
+    Map<int, int> labels = {};
+    Map<String, int> sids = {};
+    List<int> w = newInts();
+    List<int> code = newInts();
+    List<int> rod = newInts();
+    List<int> fw = newInts();
+    List<int> ft = newInts();
+    List<int> fk = newInts();
+    List<int> ra = newInts();
+    List<int> radd = newInts();
+    List<String> rsym = newStrings();
+    List<int> xfa = newInts();
+    List<int> xft = newInts();
+    List<int> sfa = newInts();
+    List<int> sfo = newInts();
+    List<String> sn = newStrings();
+    List<int> so = newInts();
+    List<int> cs = newInts();
+    Asm a = Asm(kindX86(), true, w, code, rod, labels, 0, fw, ft, fk,
+        ra, radd, rsym, xfa, xft, sfa, sfo, sids, sn, so, cs, 0, false);
+    int bridge = nextLabel(a);
+    a.bridgeLabel = bridge;
+    return a;
+}
+
+int asmNewLabel(mut Asm a) {
+    return nextLabel(a);
+}
+
+void asmBind(mut Asm a, int label) {
+    bindLabel(a, label);
+}
+
+void asmB(mut Asm a, int label) {
+    if (a.kind == kindArm()) {
+        _armBAt(a, label);
+    } else {
+        x86B(a, label);
+    }
+}
+
+void asmBl(mut Asm a, int label) {
+    if (a.kind == kindArm()) {
+        _armBl(a, label);
+    } else {
+        x86Bl(a, label);
+    }
+}
+
+void asmBCond(mut Asm a, int cond, int label) {
+    if (a.kind == kindArm()) {
+        _armBCond(a, cond, label);
+    } else {
+        x86BCond(a, cond, label);
+    }
+}
+
+void asmCbz(mut Asm a, int rt, int label) {
+    if (a.kind == kindArm()) {
+        _armCbz(a, rt, label);
+    } else {
+        x86Cbz(a, rt, label);
+    }
+}
+
+void asmCbnz(mut Asm a, int rt, int label) {
+    if (a.kind == kindArm()) {
+        _armCbnz(a, rt, label);
+    } else {
+        x86Cbnz(a, rt, label);
+    }
+}
+
+void asmMovImm(mut Asm a, int rd, int value) {
+    if (a.kind == kindArm()) {
+        _armMovImm(a, rd, value);
+    } else {
+        x86MovImm(a, rd, value);
+    }
+}
+
+void asmAddImm(mut Asm a, int rd, int rn, int imm) {
+    if (a.kind == kindArm()) {
+        _armAddImm(a, rd, rn, imm);
+    } else {
+        x86AddImm(a, rd, rn, imm);
+    }
+}
+
+void asmAddImmWide(mut Asm a, int rd, int rn, int imm) {
+    if (a.kind == kindArm()) {
+        _armAddImmWide(a, rd, rn, imm);
+    } else {
+        x86AddImmWide(a, rd, rn, imm);
+    }
+}
+
+void asmSubImm(mut Asm a, int rd, int rn, int imm) {
+    if (a.kind == kindArm()) {
+        _armSubImm(a, rd, rn, imm);
+    } else {
+        x86SubImm(a, rd, rn, imm);
+    }
+}
+
+void asmAddReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armAddReg(a, rd, rn, rm);
+    } else {
+        x86AddReg(a, rd, rn, rm);
+    }
+}
+
+void asmAddsReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armAddsReg(a, rd, rn, rm);
+    } else {
+        x86AddsReg(a, rd, rn, rm);
+    }
+}
+
+void asmSubReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armSubReg(a, rd, rn, rm);
+    } else {
+        x86SubReg(a, rd, rn, rm);
+    }
+}
+
+void asmSubsReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armSubsReg(a, rd, rn, rm);
+    } else {
+        x86SubsReg(a, rd, rn, rm);
+    }
+}
+
+void asmNegReg(mut Asm a, int rd, int rm) {
+    if (a.kind == kindArm()) {
+        _armNegReg(a, rd, rm);
+    } else {
+        x86NegReg(a, rd, rm);
+    }
+}
+
+void asmNegsReg(mut Asm a, int rd, int rm) {
+    if (a.kind == kindArm()) {
+        _armNegsReg(a, rd, rm);
+    } else {
+        x86NegsReg(a, rd, rm);
+    }
+}
+
+void asmMulReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armMulReg(a, rd, rn, rm);
+    } else {
+        x86MulReg(a, rd, rn, rm);
+    }
+}
+
+void asmSmulh(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armSmulh(a, rd, rn, rm);
+    } else {
+        x86Smulh(a, rd, rn, rm);
+    }
+}
+
+void asmSdiv(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armSdiv(a, rd, rn, rm);
+    } else {
+        x86Sdiv(a, rd, rn, rm);
+    }
+}
+
+void asmUdiv(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armUdiv(a, rd, rn, rm);
+    } else {
+        x86Udiv(a, rd, rn, rm);
+    }
+}
+
+void asmMsub(mut Asm a, int rd, int rn, int rm, int ra) {
+    if (a.kind == kindArm()) {
+        _armMsub(a, rd, rn, rm, ra);
+    } else {
+        x86Msub(a, rd, rn, rm, ra);
+    }
+}
+
+void asmAsrImm(mut Asm a, int rd, int rn, int shift) {
+    if (a.kind == kindArm()) {
+        _armAsrImm(a, rd, rn, shift);
+    } else {
+        x86AsrImm(a, rd, rn, shift);
+    }
+}
+
+void asmLslImm(mut Asm a, int rd, int rn, int shift) {
+    if (a.kind == kindArm()) {
+        _armLslImm(a, rd, rn, shift);
+    } else {
+        x86LslImm(a, rd, rn, shift);
+    }
+}
+
+void asmLsrImm(mut Asm a, int rd, int rn, int shift) {
+    if (a.kind == kindArm()) {
+        _armLsrImm(a, rd, rn, shift);
+    } else {
+        x86LsrImm(a, rd, rn, shift);
+    }
+}
+
+void asmMovReg(mut Asm a, int rd, int rm) {
+    if (a.kind == kindArm()) {
+        _armMovReg(a, rd, rm);
+    } else {
+        x86MovReg(a, rd, rm);
+    }
+}
+
+void asmCmpReg(mut Asm a, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armCmpReg(a, rn, rm);
+    } else {
+        x86CmpReg(a, rn, rm);
+    }
+}
+
+void asmCmpImm(mut Asm a, int rn, int imm) {
+    if (a.kind == kindArm()) {
+        _armCmpImm(a, rn, imm);
+    } else {
+        x86CmpImm(a, rn, imm);
+    }
+}
+
+void asmCset(mut Asm a, int rd, int cond) {
+    if (a.kind == kindArm()) {
+        _armCset(a, rd, cond);
+    } else {
+        x86Cset(a, rd, cond);
+    }
+}
+
+void asmLdrImm(mut Asm a, int rt, int rn, int offset) {
+    if (a.kind == kindArm()) {
+        _armLdrImm(a, rt, rn, offset);
+    } else {
+        x86LdrImm(a, rt, rn, offset);
+    }
+}
+
+void asmStrImm(mut Asm a, int rt, int rn, int offset) {
+    if (a.kind == kindArm()) {
+        _armStrImm(a, rt, rn, offset);
+    } else {
+        x86StrImm(a, rt, rn, offset);
+    }
+}
+
+void asmStrbImm(mut Asm a, int rt, int rn, int offset) {
+    if (a.kind == kindArm()) {
+        _armStrbImm(a, rt, rn, offset);
+    } else {
+        x86StrbImm(a, rt, rn, offset);
+    }
+}
+
+void asmLdrbImm(mut Asm a, int rt, int rn, int offset) {
+    if (a.kind == kindArm()) {
+        _armLdrbImm(a, rt, rn, offset);
+    } else {
+        x86LdrbImm(a, rt, rn, offset);
+    }
+}
+
+void asmAndReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armAndReg(a, rd, rn, rm);
+    } else {
+        x86AndReg(a, rd, rn, rm);
+    }
+}
+
+void asmOrrReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armOrrReg(a, rd, rn, rm);
+    } else {
+        x86OrrReg(a, rd, rn, rm);
+    }
+}
+
+void asmEorReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armEorReg(a, rd, rn, rm);
+    } else {
+        x86EorReg(a, rd, rn, rm);
+    }
+}
+
+void asmLeaLabel(mut Asm a, int rd, int label) {
+    if (a.kind == kindArm()) {
+        _armLeaLabel(a, rd, label);
+    } else {
+        x86LeaLabel(a, rd, label);
+    }
+}
+
+String asmLeaString(mut Asm a, int rd, String s) {
+    if (a.kind == kindArm()) {
+        return _armLeaString(a, rd, s);
+    }
+    return x86LeaString(a, rd, s);
+}
+
+void asmCopyWords(mut Asm a, int dst, int src, int size) {
+    int off = 0;
+    while (off < size) {
+        asmLdrImm(a, 14, src, off);
+        asmStrImm(a, 14, dst, off);
+        off = off + 8;
+    }
+}
+
+void asmSyscall(mut Asm a, int number) {
+    if (a.kind == kindArm()) {
+        _armSyscall(a, number);
+    } else {
+        x86Syscall(a, number);
+    }
+}
+
+void asmBlr(mut Asm a, int rn) {
+    if (a.kind == kindArm()) {
+        _armBlr(a, rn);
+    } else {
+        x86Blr(a, rn);
+    }
+}
+
+void asmRet(mut Asm a) {
+    if (a.kind == kindArm()) {
+        _armRet(a);
+    } else {
+        x86Ret(a);
+    }
+}
+
+String asmResolve(mut Asm a) {
+    if (a.kind == kindArm()) {
+        return _armResolve(a);
+    }
+    return x86Resolve(a);
+}
+
+void asmJumpFail(mut Asm a, NativeRuntime rt, int lineReg, String msg) {
+    if (lineReg != 0) { asmMovReg(a, 0, lineReg); }
+    asmLeaString(a, 1, msg);
+    asmMovImm(a, 2, msg.byteLength);
+    asmB(a, rt.fail);
+}
+
+void asmSaveFrame(mut Asm a, int frame, List<int> regs, int lrOff) {
+    nativeAdjustSP(a, frame, true);
+    if (lrOff >= 0) { asmStrImm(a, 30, 31, lrOff); }
+    int i = 0;
+    while (i + 1 < regs.length) {
+        asmStrImm(a, regs[i], 31, regs[i + 1]);
+        i = i + 2;
+    }
+}
+
+void asmRestoreFrame(mut Asm a, int frame, List<int> regs, int lrOff) {
+    if (lrOff >= 0) { asmLdrImm(a, 30, 31, lrOff); }
+    int i = 0;
+    while (i + 1 < regs.length) {
+        asmLdrImm(a, regs[i], 31, regs[i + 1]);
+        i = i + 2;
+    }
+    nativeAdjustSP(a, frame, false);
+}
