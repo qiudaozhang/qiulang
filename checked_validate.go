@@ -6,6 +6,65 @@ import (
 	"strings"
 )
 
+func checkedSourceDeclCategory(tokens []token, m *moduleInfo, idx int) (declCategory, error) {
+	if m == nil || idx < m.TokenStart || idx >= m.TokenEnd {
+		return "", fmt.Errorf("声明 token 不在模块范围内")
+	}
+	if idx > m.TokenStart && tokens[idx-1].text == "class" {
+		return declCategoryClass, nil
+	}
+	j := idx + 1
+	if j >= m.TokenEnd {
+		return "", fmt.Errorf("声明名后缺少参数列表")
+	}
+	if tokens[j].text == "<" {
+		depth := 0
+		for ; j < m.TokenEnd; j++ {
+			switch tokens[j].text {
+			case "<":
+				depth++
+			case ">":
+				depth--
+				if depth == 0 {
+					j++
+					goto angleDone
+				}
+			}
+		}
+		return "", fmt.Errorf("泛型参数列表不完整")
+	}
+angleDone:
+	if j >= m.TokenEnd || tokens[j].text != "(" {
+		return "", fmt.Errorf("函数声明缺少参数列表")
+	}
+	depth := 0
+	for ; j < m.TokenEnd; j++ {
+		switch tokens[j].text {
+		case "(":
+			depth++
+		case ")":
+			depth--
+			if depth == 0 {
+				j++
+				goto paramsDone
+			}
+		}
+	}
+	return "", fmt.Errorf("参数列表不完整")
+paramsDone:
+	if j >= m.TokenEnd {
+		return "", fmt.Errorf("声明缺少结束符")
+	}
+	switch tokens[j].text {
+	case ";":
+		return declCategoryNative, nil
+	case "{":
+		return declCategoryFunction, nil
+	default:
+		return "", fmt.Errorf("声明结束符无效: %q", tokens[j].text)
+	}
+}
+
 func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (*CheckedProgram, error) {
 	if raw == nil || env == nil || env.modules == nil {
 		return nil, fmt.Errorf("恢复缺少模块环境或载荷")
@@ -53,15 +112,41 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 			if d == nil {
 				return nil, fmt.Errorf("声明 ID %d 为空", id)
 			}
-			found := false
-			for i := m.TokenStart; i < m.TokenEnd; i++ {
-				if env.tokens[i].pos == d.name.pos {
-					found = true
-					break
+			if d.category == declCategoryNative {
+				if m.Kind != moduleStandard {
+					return nil, fmt.Errorf("原生声明 %s 所属模块 %s 不是标准库模块", d.name.text, m.ID)
+				}
+				if m.HeaderPath == "" || m.Header == "" {
+					return nil, fmt.Errorf("原生声明 %s 所属模块 %s 缺少原生头文件资源", d.name.text, m.ID)
 				}
 			}
-			if !found {
+			matchIdx := -1
+			for i := m.TokenStart; i < m.TokenEnd; i++ {
+				if env.tokens[i].pos == d.name.pos {
+					if matchIdx >= 0 {
+						return nil, fmt.Errorf("声明 %s 的位置 %s 在模块 %s 中匹配多个 token", d.name.text, d.name.pos, rec.id)
+					}
+					matchIdx = i
+				}
+			}
+			if matchIdx < 0 {
 				return nil, fmt.Errorf("声明 %s 的位置 %s 不属于模块 %s", d.name.text, d.name.pos, rec.id)
+			}
+			if len(d.env) == 0 {
+				// Source declarations (including uninstantiated templates and
+				// normal declarations) must point at their own source token and
+				// agree on class/function/native category.
+				tok := env.tokens[matchIdx]
+				if tok.text != d.name.text {
+					return nil, fmt.Errorf("声明 %s 的源 token 名称是 %q（位置 %s），不属于模块 %s", d.name.text, tok.text, d.name.pos, rec.id)
+				}
+				sourceCategory, err := checkedSourceDeclCategory(env.tokens, m, matchIdx)
+				if err != nil {
+					return nil, fmt.Errorf("声明 %s 的源 token 类别无效: %w", d.name.text, err)
+				}
+				if sourceCategory != d.category {
+					return nil, fmt.Errorf("声明 %s 的源 token 类别是 %s，载荷类别是 %s", d.name.text, sourceCategory, d.category)
+				}
 			}
 			owner[d] = rec.id
 		}
@@ -81,6 +166,16 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 	}
 	if p.classes == nil || p.funcs == nil || p.instances == nil || p.managed == nil {
 		return nil, fmt.Errorf("检查结果缺少必要索引")
+	}
+	definedIndex := make(map[string]int, len(p.definedOrder))
+	for i, name := range p.definedOrder {
+		if name == "" {
+			return nil, fmt.Errorf("类型定义顺序包含空名称")
+		}
+		if _, dup := definedIndex[name]; dup {
+			return nil, fmt.Errorf("类型定义顺序重复 %s", name)
+		}
+		definedIndex[name] = i
 	}
 	if len(raw.order) > 0 {
 		p.order = make([]*decl, len(raw.order))
@@ -194,7 +289,7 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 		if d == nil {
 			return nil, fmt.Errorf("声明 ID %d 为空", id)
 		}
-		if err := validateCheckedDecl(d, p, owner); err != nil {
+		if err := validateCheckedDecl(d, p, owner, definedIndex); err != nil {
 			return nil, err
 		}
 		if d.category == declCategoryClass {
@@ -253,6 +348,14 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 	if err := validateCheckedTypes(p); err != nil {
 		return nil, err
 	}
+	for i := range raw.irs {
+		d := raw.decls[raw.irs[i].declID]
+		for _, x := range raw.irs[i].code {
+			if err := validateCheckedInstructionTypes(p, d, x, definedIndex); err != nil {
+				return nil, err
+			}
+		}
+	}
 	main := p.funcs["main"]
 	if main == nil {
 		return nil, fmt.Errorf("检查结果缺少入口 main")
@@ -264,21 +367,6 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 		return nil, fmt.Errorf("入口 main 归属模块错误: %s", owner[main])
 	}
 
-	for i := range raw.irs {
-		d := raw.decls[raw.irs[i].declID]
-		for _, x := range raw.irs[i].code {
-			switch x.op {
-			case "call":
-				if x.callee == "" || p.funcs[x.callee] == nil {
-					return nil, fmt.Errorf("IR 函数 %s 调用未知函数 %q", d.name.text, x.callee)
-				}
-			case "class.new":
-				if p.classes[x.typ] == nil {
-					return nil, fmt.Errorf("IR 函数 %s 构造未知类 %q", d.name.text, x.typ)
-				}
-			}
-		}
-	}
 	p.irList = make([]*functionIR, 0, len(raw.irs))
 	p.irs = make(map[string]*functionIR, len(raw.irs))
 	for i := range raw.irs {
@@ -315,7 +403,7 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 	return p, nil
 }
 
-func validateCheckedDecl(d *decl, p *CheckedProgram, owner map[*decl]string) error {
+func validateCheckedDecl(d *decl, p *CheckedProgram, owner map[*decl]string, definedIndex map[string]int) error {
 	if d.name.text == "" {
 		return fmt.Errorf("声明缺少名称")
 	}
@@ -371,9 +459,11 @@ func validateCheckedDecl(d *decl, p *CheckedProgram, owner map[*decl]string) err
 		if d.ret.text == "" {
 			return fmt.Errorf("函数声明 %s 缺少返回类型", d.name.text)
 		}
-		for _, b := range d.fields {
-			if b.mut && primitive(b.typ.text) {
-				return fmt.Errorf("函数声明 %s 的 mut 用于基本类型字段 %s", d.name.text, b.name.text)
+		if !isTemplate {
+			for _, b := range d.fields {
+				if b.mut && primitive(b.typ.text) {
+					return fmt.Errorf("函数声明 %s 的 mut 用于基本类型字段 %s", d.name.text, b.name.text)
+				}
 			}
 		}
 	default:
@@ -400,6 +490,9 @@ func validateCheckedDecl(d *decl, p *CheckedProgram, owner map[*decl]string) err
 		if !slices.Equal(template.params, d.params) {
 			return fmt.Errorf("具体实例 %s 的模板参数与定义不一致", d.name.text)
 		}
+		if d.name.pos != template.name.pos {
+			return fmt.Errorf("具体实例 %s 的源位置与模板不一致", d.name.text)
+		}
 		values := make([]string, len(template.params))
 		for i, param := range template.params {
 			values[i] = d.env[param]
@@ -421,29 +514,49 @@ func validateCheckedDecl(d *decl, p *CheckedProgram, owner map[*decl]string) err
 		}
 	}
 
-	var templateParams map[string]bool
 	if isTemplate {
-		templateParams = params
+		// Uninstantiated templates follow the frontend pattern rules, not the
+		// stricter concrete/instantiated declaration rules.
+		if d.category != declCategoryClass && d.ret.text != "void" {
+			if err := validateTypePattern(d.ret.text, params, p.classes, true); err != nil {
+				return fmt.Errorf("模板声明 %s 返回类型模式无效: %w", d.name.text, err)
+			}
+		}
+		for _, b := range d.fields {
+			if err := validateTypePattern(b.typ.text, params, p.classes, true); err != nil {
+				return fmt.Errorf("模板声明 %s 字段 %s 类型模式无效: %w", d.name.text, b.name.text, err)
+			}
+		}
+		return nil
 	}
 	if d.category != declCategoryClass && d.ret.text != "void" {
-		if err := validateTypePattern(d.ret.text, templateParams, p.classes); err != nil {
+		if err := validateTypePattern(d.ret.text, nil, p.classes, false); err != nil {
+			return fmt.Errorf("声明 %s 返回类型无效: %w", d.name.text, err)
+		}
+		if err := requireConcreteTypeDefined(d.ret.text, definedIndex); err != nil {
 			return fmt.Errorf("声明 %s 返回类型无效: %w", d.name.text, err)
 		}
 	}
 	for _, b := range d.fields {
-		if err := validateTypePattern(b.typ.text, templateParams, p.classes); err != nil {
+		if err := validateTypePattern(b.typ.text, nil, p.classes, false); err != nil {
+			return fmt.Errorf("声明 %s 字段 %s 类型无效: %w", d.name.text, b.name.text, err)
+		}
+		if err := requireConcreteTypeDefined(b.typ.text, definedIndex); err != nil {
 			return fmt.Errorf("声明 %s 字段 %s 类型无效: %w", d.name.text, b.name.text, err)
 		}
 	}
 	for _, val := range d.env {
-		if err := validateTypePattern(val, nil, p.classes); err != nil {
+		if err := validateTypePattern(val, nil, p.classes, false); err != nil {
+			return fmt.Errorf("声明 %s 的替换类型无效: %w", d.name.text, err)
+		}
+		if err := requireConcreteTypeDefined(val, definedIndex); err != nil {
 			return fmt.Errorf("声明 %s 的替换类型无效: %w", d.name.text, err)
 		}
 	}
 	return nil
 }
 
-func validateTypePattern(t string, params map[string]bool, classes map[string]*decl) error {
+func validateTypePattern(t string, params map[string]bool, classes map[string]*decl, pattern bool) error {
 	if t == "" {
 		return fmt.Errorf("空类型名")
 	}
@@ -468,18 +581,18 @@ func validateTypePattern(t string, params map[string]bool, classes map[string]*d
 		if len(args) != 1 {
 			return fmt.Errorf("List 类型参数数量错误")
 		}
-		return validateTypePattern(args[0], params, classes)
+		return validateTypePattern(args[0], params, classes, pattern)
 	case "Map":
 		if len(args) != 2 {
 			return fmt.Errorf("Map 类型参数数量错误")
 		}
-		if !primitive(args[0]) && !params[args[0]] {
+		if !pattern && !primitive(args[0]) {
 			return fmt.Errorf("Map 键类型无效 %s", args[0])
 		}
-		if err := validateTypePattern(args[0], params, classes); err != nil {
+		if err := validateTypePattern(args[0], params, classes, pattern); err != nil {
 			return err
 		}
-		return validateTypePattern(args[1], params, classes)
+		return validateTypePattern(args[1], params, classes, pattern)
 	default:
 		c := classes[base]
 		if c == nil {
@@ -489,12 +602,62 @@ func validateTypePattern(t string, params map[string]bool, classes map[string]*d
 			return fmt.Errorf("类型 %s 参数数量错误", t)
 		}
 		for _, arg := range args {
-			if err := validateTypePattern(arg, params, classes); err != nil {
+			if err := validateTypePattern(arg, params, classes, pattern); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
+}
+
+func requireConcreteTypeDefined(t string, definedIndex map[string]int) error {
+	if primitive(t) || arrayType(t) {
+		return nil
+	}
+	if _, ok := definedIndex[t]; !ok {
+		return fmt.Errorf("类型 %s 缺少具体定义", t)
+	}
+	return nil
+}
+
+func definedIndexHas(definedIndex map[string]int, t string) bool {
+	_, ok := definedIndex[t]
+	return ok
+}
+
+func checkedConcreteValueType(p *CheckedProgram, t string, definedIndex map[string]int) bool {
+	if primitive(t) || arrayType(t) {
+		return true
+	}
+	if _, ok := definedIndex[t]; !ok {
+		return false
+	}
+	if container(t) {
+		return p.managed[t]
+	}
+	d := p.classes[t]
+	return d != nil && d.category == declCategoryClass && (len(d.env) > 0 || len(d.params) == 0)
+}
+
+func validateCheckedInstructionTypes(p *CheckedProgram, d *decl, x instruction, definedIndex map[string]int) error {
+	switch x.op {
+	case "call":
+		if x.callee == "" || p.funcs[x.callee] == nil {
+			return fmt.Errorf("IR 函数 %s 调用未知函数 %q", d.name.text, x.callee)
+		}
+	case "class.new":
+		if p.classes[x.typ] == nil || !definedIndexHas(definedIndex, x.typ) || p.classes[x.typ].category != declCategoryClass ||
+			len(p.classes[x.typ].params) > 0 && len(p.classes[x.typ].env) == 0 {
+			return fmt.Errorf("IR 函数 %s 的 class.new 引用未具体化类型 %s", d.name.text, x.typ)
+		}
+	}
+	if x.typ == "" || x.typ == "void" || x.typ == "index" || x.typ == "byte" {
+		return nil
+	}
+	if !checkedConcreteValueType(p, x.typ, definedIndex) {
+		return fmt.Errorf("IR 函数 %s 的指令 %s 引用未具体化类型 %s", d.name.text, x.op, x.typ)
+	}
+	return nil
 }
 
 func validateCheckedTypes(p *CheckedProgram) error {
@@ -535,7 +698,7 @@ func validateCheckedTypes(p *CheckedProgram) error {
 	}
 	for i, name := range p.definedOrder {
 		if container(name) {
-			if err := validateTypePattern(name, nil, p.classes); err != nil {
+			if err := validateTypePattern(name, nil, p.classes, false); err != nil {
 				return fmt.Errorf("容器类型 %s 无效: %w", name, err)
 			}
 			if !p.managed[name] {

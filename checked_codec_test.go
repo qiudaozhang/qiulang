@@ -470,3 +470,332 @@ void main() { P p = P(1); touch(p, p); }`,
 		})
 	}
 }
+
+func TestCheckedCodecRegressionUninstantiatedTemplates(t *testing.T) {
+	cases := []struct{ name, path, src string }{
+		{
+			name: "template mut primitive parameter",
+			path: "template-param.qiu",
+			src: `void unused<T>(mut int x) {}
+void main() {}`,
+		},
+		{
+			name: "template map class key",
+			path: "template-map.qiu",
+			src: `class P { int x; }
+class Unused<T> { Map<P,T> m; }
+void main() {}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, data := checkedTestProgram(t, tc.path, tc.src)
+			restored := checkedTestRestore(t, data, tc.path, tc.src)
+			checkedAssertEquivalent(t, p, restored)
+			normalIR := checkedNormalOutput(t, tc.path, tc.src, outputIR)
+			normalC := checkedNormalOutput(t, tc.path, tc.src, outputC)
+			ir, err := restored.IR()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := restored.C()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ir != normalIR || c != normalC {
+				t.Fatal("uninstantiated template round trip changed output")
+			}
+			again, err := restored.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(again, data) {
+				t.Fatal("uninstantiated template re-encoding differs")
+			}
+		})
+	}
+
+	t.Run("concrete instance still rejects mut primitive", func(t *testing.T) {
+		src := `void bad<T>(mut int x) {}
+void main() { bad<int>(1); }`
+		path := "template-concrete.qiu"
+		baselineErr := func() error {
+			_, err := translate(path, src, outputC)
+			return err
+		}()
+		if baselineErr == nil || !strings.Contains(baselineErr.Error(), "mut") {
+			t.Fatalf("baseline error = %v, want mut diagnostic", baselineErr)
+		}
+		p, err := CheckProgram(path, src, DefaultBuildContext(), DefaultGlobalResources())
+		if err == nil || p != nil || err.Error() != baselineErr.Error() {
+			t.Fatalf("CheckProgram = (%v, %v), want baseline %v", p, err, baselineErr)
+		}
+	})
+}
+
+func TestCheckedCodecRegressionModuleOwnershipCollision(t *testing.T) {
+	stdBytes, err := standard.ReadFile("std/arrays.qiu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdSrc := string(stdBytes)
+	var sumPos token
+	foundSum := false
+	for _, tok := range lex("std/arrays.qiu", stdSrc) {
+		if tok.text == "sum" {
+			sumPos = tok
+			foundSum = true
+			break
+		}
+	}
+	if !foundSum {
+		t.Fatal("std/arrays.qiu sum token not found")
+	}
+	prefix := stdSrc[:sumPos.pos.Offset]
+	line1Len := len(prefix) - len("int ")
+	importLine := "import std.arrays;"
+	if len(importLine)+1 > line1Len {
+		t.Fatalf("import line too long for collision offset: %d > %d", len(importLine)+1, line1Len)
+	}
+	line1 := importLine + strings.Repeat(" ", line1Len-len(importLine)-1) + "\n"
+	src := line1 + `int foo() { return 1; }
+class G<T> { T v; }
+void main() {
+    G<int> g = G(1);
+    println(g.v);
+}`
+	path := "std/arrays.qiu"
+	var fooPos token
+	foundFoo := false
+	for _, tok := range lex(path, src) {
+		if tok.text == "foo" {
+			fooPos = tok
+			foundFoo = true
+			break
+		}
+	}
+	if !foundFoo {
+		t.Fatal("user foo token not found")
+	}
+	if fooPos.pos.Filename != sumPos.pos.Filename || fooPos.pos.Offset != sumPos.pos.Offset ||
+		fooPos.pos.Line != sumPos.pos.Line || fooPos.pos.Column != sumPos.pos.Column {
+		t.Fatalf("collision not constructed: foo=%+v sum=%+v", fooPos.pos, sumPos.pos)
+	}
+
+	p, data := checkedTestProgram(t, path, src)
+	restored := checkedTestRestore(t, data, path, src)
+	checkedAssertEquivalent(t, p, restored)
+	if restored.modules.ModuleOf(restored.funcs["foo"]) != restored.modules.Module("main") {
+		t.Fatal("legal control foo should belong to main")
+	}
+	if restored.modules.ModuleOf(restored.classes["G<int>"]) != restored.modules.Module("main") {
+		t.Fatal("concrete generic instance should inherit main")
+	}
+	normalC := checkedNormalOutput(t, path, src, outputC)
+	c, err := restored.C()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c != normalC {
+		t.Fatal("collision legal control C differs from normal path")
+	}
+	runCollection(t, compileTestC(t, c), "1\n", "", -1)
+
+	bad := checkedTestRestore(t, data, path, src)
+	d := bad.funcs["foo"]
+	from := bad.modules.Module("main")
+	to := bad.modules.Module("std.arrays")
+	next := from.Decls[:0]
+	for _, x := range from.Decls {
+		if x != d {
+			next = append(next, x)
+		}
+	}
+	from.Decls = next
+	to.Decls = append(to.Decls, d)
+	bad.modules.decls[d] = to
+	mutated, err := bad.Encode()
+	if err != nil {
+		t.Fatalf("encoding forged ownership failed: %v", err)
+	}
+	checkedExpectRestoreError(t, "colliding module ownership", mutated, path, src, DefaultBuildContext(), DefaultGlobalResources(), "foo")
+}
+
+func TestCheckedCodecRegressionUninstantiatedClassInIR(t *testing.T) {
+	path := "unconcrete.qiu"
+	src := `class Box<T> { int x; }
+void main() { println(1); }`
+	p, data := checkedTestProgram(t, path, src)
+	restored := checkedTestRestore(t, data, path, src)
+	checkedAssertEquivalent(t, p, restored)
+	if restored.classes["Box"] == nil || len(restored.classes["Box"].params) != 1 {
+		t.Fatal("legal template metadata missing")
+	}
+	if slices.Contains(restored.definedOrder, "Box") {
+		t.Fatal("uninstantiated template should not be in concrete type definition order")
+	}
+	c, err := restored.C()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c != checkedNormalOutput(t, path, src, outputC) {
+		t.Fatal("legal control C differs from normal path")
+	}
+
+	bad := checkedTestRestore(t, data, path, src)
+	var mainIR *functionIR
+	for _, f := range bad.irList {
+		if f.decl.name.text == "main" {
+			mainIR = f
+			break
+		}
+	}
+	if mainIR == nil {
+		t.Fatal("main IR missing")
+	}
+	constIndex := -1
+	constDst := ""
+	for i, x := range mainIR.code {
+		if x.op == "const" && x.typ == "int" && len(x.args) == 1 && x.args[0] == "1" {
+			constIndex = i
+			constDst = x.dst
+			break
+		}
+	}
+	if constIndex < 0 || constDst == "" {
+		t.Fatalf("did not find int constant to feed class.new: %+v", mainIR.code)
+	}
+	pos := mainIR.code[constIndex].pos
+	ins := instruction{pos: pos, op: "class.new", dst: "tBadBox", typ: "Box", args: []string{constDst}}
+	mainIR.code = append(mainIR.code, instruction{})
+	copy(mainIR.code[constIndex+2:], mainIR.code[constIndex+1:])
+	mainIR.code[constIndex+1] = ins
+	mutated, err := bad.Encode()
+	if err != nil {
+		t.Fatalf("encoding invalid IR payload failed: %v", err)
+	}
+	checkedExpectRestoreError(t, "class.new uninstantiated template", mutated, path, src, DefaultBuildContext(), DefaultGlobalResources(), "具体")
+}
+
+func TestCheckedCodecRegressionNativeModuleConstraints(t *testing.T) {
+	t.Run("legal native control", func(t *testing.T) {
+		path := "native-legal.qiu"
+		src := `import std.time;
+void main() { println(now().ok); }`
+		p, data := checkedTestProgram(t, path, src)
+		restored := checkedTestRestore(t, data, path, src)
+		checkedAssertEquivalent(t, p, restored)
+		c, err := restored.C()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c != checkedNormalOutput(t, path, src, outputC) {
+			t.Fatal("legal native restore changed C")
+		}
+		if !strings.Contains(c, "fn_now(") {
+			t.Fatal("legal native call missing")
+		}
+	})
+
+	t.Run("user module reachable native", func(t *testing.T) {
+		path := "native-user.qiu"
+		src := `void f() {}
+void main() { f(); }`
+		_, data := checkedTestProgram(t, path, src)
+		bad := checkedTestRestore(t, data, path, src)
+		f := bad.funcs["f"]
+		f.category = declCategoryNative
+		next := bad.irList[:0]
+		for _, fn := range bad.irList {
+			if fn.decl != f {
+				next = append(next, fn)
+			}
+		}
+		bad.irList = next
+		mutated, err := bad.Encode()
+		if err != nil {
+			t.Fatalf("encoding forged native payload failed: %v", err)
+		}
+		checkedExpectRestoreError(t, "user reached native", mutated, path, src, DefaultBuildContext(), DefaultGlobalResources(), "原生声明")
+	})
+
+	t.Run("user module unreachable native", func(t *testing.T) {
+		path := "native-unreachable.qiu"
+		src := `void unused() {}
+void main() {}`
+		_, data := checkedTestProgram(t, path, src)
+		bad := checkedTestRestore(t, data, path, src)
+		d := bad.funcs["unused"]
+		d.category = declCategoryNative
+		next := bad.irList[:0]
+		for _, fn := range bad.irList {
+			if fn.decl != d {
+				next = append(next, fn)
+			}
+		}
+		bad.irList = next
+		mutated, err := bad.Encode()
+		if err != nil {
+			t.Fatalf("encoding forged native payload failed: %v", err)
+		}
+		checkedExpectRestoreError(t, "user unreachable native", mutated, path, src, DefaultBuildContext(), DefaultGlobalResources(), "原生声明")
+	})
+
+	t.Run("standard module without native header", func(t *testing.T) {
+		path := "native-no-header.qiu"
+		src := `import std.arrays;
+void main() {}`
+		_, data := checkedTestProgram(t, path, src)
+		bad := checkedTestRestore(t, data, path, src)
+		d := bad.funcs["indexOf"]
+		if d == nil {
+			t.Fatal("std.arrays indexOf declaration missing")
+		}
+		d.category = declCategoryNative
+		next := bad.irList[:0]
+		for _, fn := range bad.irList {
+			if fn.decl != d {
+				next = append(next, fn)
+			}
+		}
+		bad.irList = next
+		mutated, err := bad.Encode()
+		if err != nil {
+			t.Fatalf("encoding forged native payload failed: %v", err)
+		}
+		checkedExpectRestoreError(t, "missing native header", mutated, path, src, DefaultBuildContext(), DefaultGlobalResources(), "原生头文件")
+	})
+
+	t.Run("runtime collections native", func(t *testing.T) {
+		path := "native-runtime.qiu"
+		src := `void main() {
+    List<int> a = [1];
+    println(a[0]);
+}`
+		_, data := checkedTestProgram(t, path, src)
+		bad := checkedTestRestore(t, data, path, src)
+		var d *decl
+		for name, candidate := range bad.funcs {
+			if strings.HasPrefix(name, "@runtime_add<") {
+				d = candidate
+				break
+			}
+		}
+		if d == nil {
+			t.Fatal("runtime concrete instance not found")
+		}
+		d.category = declCategoryNative
+		next := bad.irList[:0]
+		for _, fn := range bad.irList {
+			if fn.decl != d {
+				next = append(next, fn)
+			}
+		}
+		bad.irList = next
+		mutated, err := bad.Encode()
+		if err != nil {
+			t.Fatalf("encoding forged runtime native payload failed: %v", err)
+		}
+		checkedExpectRestoreError(t, "runtime native", mutated, path, src, DefaultBuildContext(), DefaultGlobalResources(), "原生声明")
+	})
+}
