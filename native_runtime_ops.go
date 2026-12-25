@@ -874,6 +874,7 @@ func emitNativeEnvHelpers(a *arm64Asm, rt nativeRuntime) {
 		a.movReg(19, 0)
 		loop := a.newLabel()
 		statsCheck := a.newLabel()
+		faultCheck := a.newLabel()
 		next := a.newLabel()
 		done := a.newLabel()
 		prefix := a.newLabel()
@@ -896,9 +897,38 @@ func emitNativeEnvHelpers(a *arm64Asm, rt nativeRuntime) {
 		a.movImm(1, 16)
 		a.movReg(2, 22)
 		a.bl(prefix)
-		a.cbz(0, next)
+		a.cbz(0, faultCheck)
 		a.movImm(0, 1)
 		a.strImm(0, 28, nativeStateStats)
+		a.bind(faultCheck)
+		a.leaString(0, "QIU_IO_FAULT=")
+		a.movImm(1, 13)
+		a.movReg(2, 22)
+		a.bl(prefix)
+		a.cbz(0, next)
+		a.addImm(23, 22, 13)
+		for _, fault := range []struct {
+			name string
+			code uint64
+		}{
+			{"read", nativeFaultRead},
+			{"short", nativeFaultShort},
+			{"fatal", nativeFaultFatal},
+			{"write", nativeFaultWrite},
+			{"zero", nativeFaultZero},
+			{"close", nativeFaultClose},
+		} {
+			skip := a.newLabel()
+			a.movReg(0, 23)
+			a.leaString(1, fault.name)
+			a.movImm(2, uint64(len(fault.name)))
+			a.bl(rt.envEq)
+			a.cbz(0, skip)
+			a.movImm(0, fault.code)
+			a.strImm(0, 28, nativeStateFault)
+			a.b(next)
+			a.bind(skip)
+		}
 		a.bind(next)
 		a.addImm(19, 19, 8)
 		a.b(loop)

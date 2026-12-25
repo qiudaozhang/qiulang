@@ -706,6 +706,9 @@ func (l *nativeLowerer) lowerInstr(pi *nativePlannedInstr, flow *[]nativeFlow) e
 			l.slotAddr(pi.dst, 8)
 		}
 		addrFromSP(a, 0, 0)
+		if callee.start == nativeBody {
+			a.movImm(1, uint64(l.lineOf(x)))
+		}
 		a.bl(label)
 		if x.typ != "" && x.typ != "void" {
 			if isClassRet {

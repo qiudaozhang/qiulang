@@ -11,6 +11,7 @@ const (
 	nativeStatePeak     = 32
 	nativeStateLimit    = 40
 	nativeStateStats    = 48
+	nativeStateFault    = 56
 	nativeStateSize     = 64
 
 	nativePointerLimit = uint64(1) << 47
@@ -24,6 +25,9 @@ type nativeRuntime struct {
 	pushGuard, popGuard           int
 	initRuntime, finishRuntime    int
 	printStats, writeStat         int
+	sysRead, sysOpen, sysClose    int
+	sysGettimeofday, closeFile    int
+	envEq                         int
 
 	dropString, keepString, replaceString  int
 	makeSlice, makeBytes, resizeBytes      int
@@ -89,6 +93,8 @@ func emitNativeRuntime(a *arm64Asm) nativeRuntime {
 	rt.pushGuard, rt.popGuard = newLabel(), newLabel()
 	rt.initRuntime, rt.finishRuntime = newLabel(), newLabel()
 	rt.printStats, rt.writeStat = newLabel(), newLabel()
+	rt.sysRead, rt.sysOpen, rt.sysClose = newLabel(), newLabel(), newLabel()
+	rt.sysGettimeofday, rt.closeFile, rt.envEq = newLabel(), newLabel(), newLabel()
 	rt.dropString, rt.keepString, rt.replaceString = newLabel(), newLabel(), newLabel()
 	rt.makeSlice, rt.makeBytes, rt.resizeBytes = newLabel(), newLabel(), newLabel()
 	rt.stringAlloc, rt.concat, rt.appendInt = newLabel(), newLabel(), newLabel()
@@ -99,6 +105,7 @@ func emitNativeRuntime(a *arm64Asm) nativeRuntime {
 	rt.hashInt, rt.hashBool, rt.hashString = newLabel(), newLabel(), newLabel()
 
 	emitNativeSyscallHelpers(a, rt)
+	emitNativePlatformHelpers(a, rt)
 	emitNativeAllocator(a, rt)
 	emitNativeGuardHelpers(a, rt)
 	emitNativeStatsHelpers(a, rt)
@@ -111,10 +118,16 @@ func emitNativeRuntime(a *arm64Asm) nativeRuntime {
 }
 
 func emitNativeSyscallHelpers(a *arm64Asm, rt nativeRuntime) {
-	// x0=fd, x1=buffer, x2=len
+	// x0=fd, x1=buffer, x2=len -> bytes written or -1
 	a.bind(rt.sysWrite)
 	a.movImm(16, 4) // SYS_write
+	a.movImm(15, 0)
+	a.cmpImm(15, 1)
 	a.svc(0x80)
+	okWrite := a.newLabel()
+	a.bCond(condLO, okWrite)
+	a.movImm(0, ^uint64(0))
+	a.bind(okWrite)
 	a.ret()
 
 	// x0=exit status

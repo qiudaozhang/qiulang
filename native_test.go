@@ -109,21 +109,15 @@ func TestNativeObjectMachO(t *testing.T) {
 }
 
 func TestNativeObjectUnsupported(t *testing.T) {
-	// Native declarations (for example std.time.now) belong to the next
-	// runtime stage and are rejected explicitly when reachable.
-	for _, tc := range []struct{ name, src, want string }{
-		{"time", `import std.time; void main(){println(now().ok);}`, "原生函数 now"},
-		{"files", `import std.files; void main(){println(writeFile("x","a").ok);}`, "原生函数"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			program, err := CheckProgram("bad.qiu", tc.src, DefaultBuildContext(), DefaultGlobalResources())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := program.Object(); err == nil || !strings.Contains(err.Error(), "native") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected native rejection containing %q, got %v", tc.want, err)
-			}
-		})
+	program, err := CheckProgram("bad.qiu", `import std.time; void main(){println(now().ok);}`, DefaultBuildContext(), DefaultGlobalResources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reachable native declarations are supported only through the platform
+	// adapter whitelist; an unknown native declaration is still rejected.
+	program.funcs["now"].name.text = "mystery"
+	if _, err := program.Object(); err == nil || !strings.Contains(err.Error(), "native 后端暂不支持原生函数 mystery") {
+		t.Fatalf("expected unknown native rejection, got %v", err)
 	}
 	// Only the reachable part is lowered, matching the C path's trimming.
 	src := `int helper(){int[] a={1};return a[0];} void main(){println(7);}`
@@ -135,7 +129,7 @@ func TestNativeObjectUnsupported(t *testing.T) {
 }
 
 func TestNativeAggregateObjectMachO(t *testing.T) {
-	for _, path := range []string{"examples/arrays.qiu", "examples/strings.qiu", "examples/classes.qiu", "examples/collections.qiu"} {
+	for _, path := range []string{"examples/arrays.qiu", "examples/strings.qiu", "examples/classes.qiu", "examples/collections.qiu", "examples/stdlib.qiu"} {
 		src, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)

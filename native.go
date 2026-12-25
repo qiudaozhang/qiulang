@@ -2,7 +2,15 @@ package main
 
 import (
 	"fmt"
+	"sort"
 )
+
+var nativePlatformDecls = map[string]bool{
+	"now":             true,
+	"@files_withFile": true,
+	"@files_read":     true,
+	"@files_write":    true,
+}
 
 const (
 	nativeOverflow   = "integer overflow"
@@ -21,18 +29,24 @@ func (p *CheckedProgram) Object() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	var nativeDecls []*decl
 	for name := range reachable {
 		d := p.funcs[name]
 		if d == nil {
 			return nil, fmt.Errorf("native 可达函数 %s 缺少声明", name)
 		}
 		if d.start == nativeBody {
-			return nil, fmt.Errorf("native 后端暂不支持原生函数 %s", name)
+			if !nativePlatformDecls[name] {
+				return nil, fmt.Errorf("native 后端暂不支持原生函数 %s", name)
+			}
+			nativeDecls = append(nativeDecls, d)
+			continue
 		}
 		if p.irs[name] == nil {
 			return nil, fmt.Errorf("native 可达函数 %s 缺少 IR 函数体", name)
 		}
 	}
+	sort.Slice(nativeDecls, func(i, j int) bool { return nativeDecls[i].name.text < nativeDecls[j].name.text })
 	var funcs []*functionIR
 	for _, f := range p.irList {
 		if f != nil && f.decl != nil && reachable[f.decl.name.text] {
@@ -44,11 +58,14 @@ func (p *CheckedProgram) Object() ([]byte, error) {
 	rt := emitNativeRuntime(a)
 	types := newNativeTypes(a, rt, funcs)
 	types.prepare()
-	labels := make(map[string]int, len(funcs))
+	labels := make(map[string]int, len(funcs)+len(nativeDecls))
 	for _, f := range funcs {
 		labels[f.decl.name.text] = a.newLabel()
 	}
 	if err := types.emit(); err != nil {
+		return nil, err
+	}
+	if err := emitNativeDeclarations(a, rt, nativeDecls, labels); err != nil {
 		return nil, err
 	}
 	for _, f := range funcs {

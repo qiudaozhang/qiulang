@@ -51,20 +51,26 @@ go build -o ql .
 
 `emit-obj` 复用同一份可达 IR 直接生成 macOS arm64 的 Mach-O 目标文件，不生成 C，也不启动 C 编译器。覆盖标量 `int`/`bool`、字符串、`int[]`/`byte[]`、类（含嵌套与泛型实例）、`List`/`Map` 集合和 `shared` 共享对象；支持值/借用/可写参数（含混合聚合参数）、递归、条件与循环、受检算术、下标与字节范围检查、字符串方法、写时复制、别名、提前返回和失败清理。诊断保留源码行号并以状态码 1 退出。
 
-编译器自己编码 AArch64 指令、类型布局、符号、本地字符串重定位和 `__text`/`__cstring` 段。目标文件内的原生运行时直接使用 Darwin 系统调用：`mmap`/`munmap` 分配和释放托管存储，`write`/`exit` 输出和退出；引用计数、清理栈、字符串存储、`List`/`Map` 的存储原语及类/集合的保留与释放助手都由编译器生成。运行时状态放在入口栈帧中，目标文件没有未定义符号，既不依赖项目 C 运行时也不调用 libc。仍按可达性裁剪函数；当前明确拒绝可达的原生声明（例如 `std.time.now`、`std.files` 适配函数），遇到时返回包含 `native 后端暂不支持原生函数` 的错误。
+编译器自己编码 AArch64 指令、类型布局、符号、本地字符串重定位和 `__text`/`__cstring` 段。目标文件内的原生运行时直接使用 Darwin 系统调用：`mmap`/`munmap` 分配和释放托管存储，`write`/`exit` 输出和退出；引用计数、清理栈、字符串存储、`List`/`Map` 的存储原语及类/集合的保留与释放助手都由编译器生成。运行时状态放在入口栈帧中，目标文件没有未定义符号，既不依赖项目 C 运行时也不调用 libc。仍按可达性裁剪函数。
+
+原生平台声明同样由编译器生成并直接使用系统调用：`std.time.now` 通过 `gettimeofday` 返回 `Result<int>`；`std.files` 的 `_withFile`、`_read`、`_write` 使用 `open`/`read`/`write`/`close` 同步回调 `@files_transfer`，保留路径缓冲分配、关闭守卫、分块读写、UTF-8 错误和失败清理。全量示例（含 `examples/stdlib.qiu`）以及 `std.strings`、`std.json`、`std.math`、`std.time`、`std.files`、`std.errors` 的跨模块程序均可由 `emit-obj` 生成并运行；未知可达原生声明仍返回包含 `native 后端暂不支持原生函数` 的错误。
 
 ```sh
 ./ql emit-obj examples/scalar.qiu -o scalar.o
 ./ql emit-obj examples/collections.qiu -o collections.o
+./ql emit-obj examples/stdlib.qiu -o stdlib.o
 ld -arch arm64 -platform_version macos 11.0 11.0 -lSystem \
    -syslibroot "$(xcrun --show-sdk-path)" -o scalar scalar.o
 ld -arch arm64 -platform_version macos 11.0 11.0 -lSystem \
    -syslibroot "$(xcrun --show-sdk-path)" -o collections collections.o
+ld -arch arm64 -platform_version macos 11.0 11.0 -lSystem \
+   -syslibroot "$(xcrun --show-sdk-path)" -o stdlib stdlib.o
 ./scalar
 ./collections
+./stdlib
 ```
 
-过渡期由系统链接器把目标文件链接成可执行文件；`check`、`emit-ir`、`emit-c`、`run` 和 `build` 仍走 C 后端。`emit-obj` 支持 `--cache-dir` 复用前端检查结果，输出文件默认为当前目录下的同名 `.o`。为对照 C 路径，原生程序识别两个测试用环境变量：`QIU_MEMORY_TEST=1` 在 stderr 输出形如 `allocations=8 retains=28 live=0 peak=7` 的统计，`QIU_TEST_LIMIT=N` 在第 N 次分配前注入 `out of memory`，用于核对每个分配点的清理和计数。实现见 [native.go](native.go)、[native_lower.go](native_lower.go)、[native_collection.go](native_collection.go)、[native_types.go](native_types.go)、[native_runtime.go](native_runtime.go)、[native_runtime_ops.go](native_runtime_ops.go)、[native_arm64.go](native_arm64.go)、[native_macho.go](native_macho.go)，测试见 [native_test.go](native_test.go) 和 [native_aggregate_test.go](native_aggregate_test.go)。
+过渡期由系统链接器把目标文件链接成可执行文件；`check`、`emit-ir`、`emit-c`、`run` 和 `build` 仍走 C 后端。`emit-obj` 支持 `--cache-dir` 复用前端检查结果，输出文件默认为当前目录下的同名 `.o`。为对照 C 路径，原生程序识别三个测试用环境变量：`QIU_MEMORY_TEST=1` 在 stderr 输出形如 `allocations=8 retains=28 live=0 peak=7` 的统计，`QIU_TEST_LIMIT=N` 在第 N 次分配前注入 `out of memory`，`QIU_IO_FAULT` 支持 `read`、`short`、`fatal`、`write`、`zero` 和 `close` 文件故障注入，用于核对每个分配点和故障路径的清理与计数。实现见 [native.go](native.go)、[native_lower.go](native_lower.go)、[native_collection.go](native_collection.go)、[native_types.go](native_types.go)、[native_platform.go](native_platform.go)、[native_runtime.go](native_runtime.go)、[native_runtime_ops.go](native_runtime_ops.go)、[native_arm64.go](native_arm64.go)、[native_macho.go](native_macho.go)，测试见 [native_test.go](native_test.go)、[native_aggregate_test.go](native_aggregate_test.go) 和 [native_platform_test.go](native_platform_test.go)。
 
 ## 示例
 
@@ -386,6 +392,7 @@ void main() {
 go test -count=1 ./...
 go test -count=1 -run TestNativeObject ./...
 go test -count=1 -run 'TestNative(Aggregate|Feature|Shared|Collection|Mixed|Empty|List)' ./...
+go test -count=1 -run 'TestNative(Time|File|Std|Examples)' ./...
 go vet ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go test -bench=BenchmarkCompile -benchmem
@@ -406,6 +413,8 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 [共享对象 IR 测试](ir_shared_test.go) 检查 `shared.new`、`shared.alias` 和 `shared.guard` 的只读访问、引用计数与失败清理。含嵌套共享的循环 10,000 轮，累计分配 35,000 次、增加共享引用 5,000 次、同时存活峰值 4 个、退出时为 0。短用例逐一模拟 5 个分配点失败，含字符串字段的返回用例模拟 3 个分配点，退出时存活分配均为 0。校验器还会拒绝写入共享字段、把普通值当作共享别名、未登记清理或遗漏释放。
 
 [原生目标文件测试](native_test.go) 覆盖 AArch64 指令编码、Mach-O 结构、确定性输出、标量函数、递归、短路、栈参数、泛型标量实例、溢出/除零诊断、不可达裁剪和 `emit-obj` CLI；[聚合原生测试](native_aggregate_test.go) 覆盖数组与字节数组调整大小、字符串方法与 UTF-8 错误、类和泛型复制、集合写时复制、共享对象、混合参数、边界诊断行号、逐分配点失败注入以及与 C 基线一致的分配/保留/峰值计数。原生执行用例需要 macOS arm64，其他平台跳过链接执行。
+
+[平台层原生测试](native_platform_test.go) 覆盖 `now`、文件读写与追加、缺失/非法 UTF-8 和 UTF-8 边界、`QIU_IO_FAULT` 六类故障、逐分配点失败注入、全量示例与跨模块标准库差分，逐项对照 C 后端的输出、诊断、退出码和分配/保留/存活/峰值计数；同样需要 macOS arm64 链接执行。
 
 [原生调用 IR 测试](ir_native_test.go) 覆盖 `now()` 与文件读写、追加和多字节分块传输，原生函数与普通函数的嵌套调用，`mut Result<String>` 与 `mut byte[]` 参数，临时返回值清理，文件错误、提前返回和逐分配点失败注入。测试还检查生成 C 的原生调用行号参数、全部示例的 `emit-ir` 输出不含 `legacy`，并对比包含原生调用的新旧路径输出、退出码和内存计数；`now()` 只检查确定性布尔结果，不比较时间戳值。
 

@@ -1,0 +1,380 @@
+package main
+
+import "fmt"
+
+// Fault codes parsed from QIU_IO_FAULT for the native file adapter. The values
+// mirror the C files.h fault injection used by the differential tests.
+const (
+	nativeFaultNone = iota
+	nativeFaultRead
+	nativeFaultShort
+	nativeFaultFatal
+	nativeFaultWrite
+	nativeFaultZero
+	nativeFaultClose
+)
+
+func emitNativePlatformHelpers(a *arm64Asm, rt nativeRuntime) {
+	// read(x0=fd, x1=buffer, x2=len) -> bytes or -1
+	a.bind(rt.sysRead)
+	a.movImm(16, 3)
+	a.movImm(15, 0)
+	a.cmpImm(15, 1)
+	a.svc(0x80)
+	okRead := a.newLabel()
+	a.bCond(condLO, okRead)
+	a.movImm(0, ^uint64(0))
+	a.bind(okRead)
+	a.ret()
+
+	// open(x0=path, x1=flags, x2=mode) -> fd or -1
+	a.bind(rt.sysOpen)
+	a.movImm(16, 5)
+	a.movImm(15, 0)
+	a.cmpImm(15, 1)
+	a.svc(0x80)
+	okOpen := a.newLabel()
+	a.bCond(condLO, okOpen)
+	a.movImm(0, ^uint64(0))
+	a.bind(okOpen)
+	a.ret()
+
+	// close(x0=fd) -> 0 or -1
+	a.bind(rt.sysClose)
+	a.movImm(16, 6)
+	a.movImm(15, 0)
+	a.cmpImm(15, 1)
+	a.svc(0x80)
+	okClose := a.newLabel()
+	a.bCond(condLO, okClose)
+	a.movImm(0, ^uint64(0))
+	a.bind(okClose)
+	a.ret()
+
+	// gettimeofday(x0=timeval pointer) -> 0 or -1. libsyscall clears x2 as
+	// well; leaving an earlier write count there makes the syscall EFAULT.
+	a.bind(rt.sysGettimeofday)
+	a.movImm(1, 0)
+	a.movImm(2, 0)
+	a.movImm(16, 116)
+	a.movImm(15, 0)
+	a.cmpImm(15, 1)
+	a.svc(0x80)
+	okTime := a.newLabel()
+	a.bCond(condLO, okTime)
+	a.movImm(0, ^uint64(0))
+	a.bind(okTime)
+	a.ret()
+
+	// closeFile(x0=scope pointer): close the fd and record the status.
+	a.bind(rt.closeFile)
+	{
+		const frame = 32
+		regs := []nativeSavedReg{{19, 16}}
+		a.saveFrame(frame, regs, 24)
+		a.movReg(19, 0)
+		a.ldrImm(0, 19, 0)
+		a.bl(rt.sysClose)
+		keep := a.newLabel()
+		a.ldrImm(1, 28, nativeStateFault)
+		a.cmpImm(1, nativeFaultClose)
+		a.bCond(condNE, keep)
+		a.movImm(0, ^uint64(0))
+		a.bind(keep)
+		a.strImm(0, 19, 8)
+		a.restoreFrame(frame, regs, 24)
+		a.ret()
+	}
+
+	// envEq(x0=value, x1=literal, x2=len) -> bool; requires a NUL terminator.
+	a.bind(rt.envEq)
+	{
+		loop := a.newLabel()
+		end := a.newLabel()
+		no := a.newLabel()
+		a.movImm(3, 0)
+		a.bind(loop)
+		a.cmpReg(3, 2)
+		a.bCond(condHS, end)
+		a.addReg(4, 0, 3)
+		a.ldrbImm(5, 4, 0)
+		a.addReg(6, 1, 3)
+		a.ldrbImm(7, 6, 0)
+		a.cmpReg(5, 7)
+		a.bCond(condNE, no)
+		a.addImm(3, 3, 1)
+		a.b(loop)
+		a.bind(end)
+		a.addReg(4, 0, 2)
+		a.ldrbImm(5, 4, 0)
+		a.cbnz(5, no)
+		a.movImm(0, 1)
+		a.ret()
+		a.bind(no)
+		a.movImm(0, 0)
+		a.ret()
+	}
+}
+
+func emitNativeNow(a *arm64Asm, rt nativeRuntime) {
+	const frame = 32
+	regs := []nativeSavedReg{{19, 16}}
+	a.saveFrame(frame, regs, 24)
+	a.movReg(19, 8)
+	a.addImm(0, regSP, 0)
+	a.bl(rt.sysGettimeofday)
+	fail := a.newLabel()
+	done := a.newLabel()
+	a.cbnz(0, fail)
+	a.movImm(1, 1)
+	a.strImm(1, 19, 0)
+	a.ldrImm(1, regSP, 0)
+	a.strImm(1, 19, 8)
+	a.leaString(2, "")
+	a.strImm(2, 19, 16)
+	a.strImm(31, 19, 24)
+	a.strImm(31, 19, 32)
+	a.b(done)
+	a.bind(fail)
+	a.strImm(31, 19, 0)
+	a.strImm(31, 19, 8)
+	a.leaString(2, "clock unavailable")
+	a.strImm(2, 19, 16)
+	a.movImm(3, uint64(len("clock unavailable")))
+	a.strImm(3, 19, 24)
+	a.strImm(31, 19, 32)
+	a.bind(done)
+	a.restoreFrame(frame, regs, 24)
+	a.ret()
+}
+
+func emitNativeRead(a *arm64Asm, rt nativeRuntime) {
+	const frame = 48
+	regs := []nativeSavedReg{{19, 0}, {20, 8}, {21, 16}, {22, 24}}
+	a.saveFrame(frame, regs, 32)
+	a.movReg(19, 0)
+	a.movReg(20, 1)
+	a.ldrImm(21, 19, 0) // scope pointer
+	a.ldrImm(2, 19, 16)
+	a.ldrImm(3, 19, 32)
+	errLabel := a.newLabel()
+	done := a.newLabel()
+	a.cmpImm(3, 0)
+	a.bCond(condLT, errLabel)
+	a.cmpReg(3, 2)
+	a.bCond(condGE, errLabel)
+	a.subReg(22, 2, 3) // count
+	a.ldrImm(4, 28, nativeStateFault)
+	notRead := a.newLabel()
+	a.cmpImm(4, nativeFaultRead)
+	a.bCond(condNE, notRead)
+	a.ldrImm(5, 21, 16)
+	a.addImm(6, 5, 1)
+	a.strImm(6, 21, 16)
+	a.cbnz(5, errLabel)
+	a.bind(notRead)
+	notShort := a.newLabel()
+	a.cmpImm(4, nativeFaultShort)
+	a.bCond(condNE, notShort)
+	a.movImm(5, 3)
+	a.cmpReg(22, 5)
+	a.bCond(condLE, notShort)
+	a.movReg(22, 5)
+	a.bind(notShort)
+	notFatal := a.newLabel()
+	a.cmpImm(4, nativeFaultFatal)
+	a.bCond(condNE, notFatal)
+	a.ldrImm(5, 21, 16)
+	a.addImm(6, 5, 1)
+	a.strImm(6, 21, 16)
+	a.cbz(5, notFatal)
+	a.jumpFail(rt, 20, "injected read failure")
+	a.bind(notFatal)
+	a.ldrImm(1, 19, 8)
+	a.addReg(1, 1, 3)
+	a.ldrImm(0, 21, 0)
+	a.movReg(2, 22)
+	a.bl(rt.sysRead)
+	a.b(done)
+	a.bind(errLabel)
+	a.movImm(0, ^uint64(0))
+	a.bind(done)
+	a.restoreFrame(frame, regs, 32)
+	a.ret()
+}
+
+func emitNativeWrite(a *arm64Asm, rt nativeRuntime) {
+	const frame = 48
+	regs := []nativeSavedReg{{19, 0}, {20, 8}, {21, 16}, {22, 24}}
+	a.saveFrame(frame, regs, 32)
+	a.movReg(19, 0)
+	a.movReg(20, 1)
+	a.ldrImm(21, 19, 0) // scope pointer
+	a.ldrImm(2, 19, 16)
+	a.ldrImm(3, 19, 32)
+	errLabel := a.newLabel()
+	done := a.newLabel()
+	a.cmpImm(3, 0)
+	a.bCond(condLT, errLabel)
+	a.cmpReg(3, 2)
+	a.bCond(condGE, errLabel)
+	a.subReg(22, 2, 3) // count
+	a.ldrImm(4, 28, nativeStateFault)
+	notWrite := a.newLabel()
+	a.cmpImm(4, nativeFaultWrite)
+	a.bCond(condNE, notWrite)
+	a.ldrImm(5, 21, 16)
+	a.addImm(6, 5, 1)
+	a.strImm(6, 21, 16)
+	a.cbnz(5, errLabel)
+	a.bind(notWrite)
+	notZero := a.newLabel()
+	a.cmpImm(4, nativeFaultZero)
+	a.bCond(condNE, notZero)
+	a.movImm(0, 0)
+	a.b(done)
+	a.bind(notZero)
+	noLimit := a.newLabel()
+	a.cbz(4, noLimit)
+	a.movImm(5, 3)
+	a.cmpReg(22, 5)
+	a.bCond(condLE, noLimit)
+	a.movReg(22, 5)
+	a.bind(noLimit)
+	a.ldrImm(1, 19, 8)
+	a.addReg(1, 1, 3)
+	a.ldrImm(0, 21, 0)
+	a.movReg(2, 22)
+	a.bl(rt.sysWrite)
+	a.b(done)
+	a.bind(errLabel)
+	a.movImm(0, ^uint64(0))
+	a.bind(done)
+	a.restoreFrame(frame, regs, 32)
+	a.ret()
+}
+
+func emitNativeWithFile(a *arm64Asm, rt nativeRuntime, transfer int) error {
+	const frame = 160
+	// frame layout: 0..23 scope (fd,status,calls), 24..55 guard record,
+	// 56..103 @files_transfer argument block, 112..152 saved registers/LR.
+	regs := []nativeSavedReg{{19, 112}, {20, 120}, {21, 128}, {22, 136}, {23, 144}}
+	a.saveFrame(frame, regs, 152)
+	a.movReg(19, 0) // arg block pointer
+	a.movReg(22, 1) // call line
+	a.ldrImm(20, 19, 24)
+	badMode := a.newLabel()
+	done := a.newLabel()
+	a.cmpImm(20, 2)
+	a.bCond(condHI, badMode)
+	// Allocate and fill the NUL-terminated path buffer.
+	a.ldrImm(21, 19, 8)
+	a.addImm(0, 21, 1)
+	a.movImm(1, 1)
+	a.movReg(2, 22)
+	a.bl(rt.alloc)
+	a.movReg(23, 0)
+	a.ldrImm(4, 19, 0)
+	a.ldrImm(5, 19, 8)
+	a.movImm(6, 0)
+	copyLoop := a.newLabel()
+	copyDone := a.newLabel()
+	a.bind(copyLoop)
+	a.cmpReg(6, 5)
+	a.bCond(condHS, copyDone)
+	a.addReg(7, 4, 6)
+	a.ldrbImm(8, 7, 0)
+	a.addReg(9, 23, 6)
+	a.strbImm(8, 9, 0)
+	a.addImm(6, 6, 1)
+	a.b(copyLoop)
+	a.bind(copyDone)
+	a.addReg(7, 23, 5)
+	a.movImm(8, 0)
+	a.strbImm(8, 7, 0)
+	// fopen modes: rb, wb (truncate/create), ab (append/create).
+	a.movImm(1, 0)
+	haveFlags := a.newLabel()
+	a.cbz(20, haveFlags)
+	a.movImm(1, 0x601)
+	a.cmpImm(20, 1)
+	a.bCond(condEQ, haveFlags)
+	a.movImm(1, 0x209)
+	a.bind(haveFlags)
+	a.movReg(0, 23)
+	a.movImm(2, 0666)
+	a.bl(rt.sysOpen)
+	a.movReg(21, 0)
+	a.movReg(0, 23)
+	a.bl(rt.dealloc)
+	a.cmpImm(21, 0)
+	a.bCond(condLT, badMode)
+	// scope: fd, status, calls
+	a.strImm(21, regSP, 0)
+	a.strImm(31, regSP, 8)
+	a.strImm(31, regSP, 16)
+	// Close the stream during failure unwinding and after a normal callback.
+	addrFromSP(a, 0, 24)
+	a.addImm(1, regSP, 0)
+	a.movImm(2, 0)
+	a.leaLabel(3, rt.closeFile)
+	a.bl(rt.pushGuard)
+	// Callback argument block: handle, mode, text, result pointer.
+	a.addImm(0, regSP, 0)
+	a.strImm(0, regSP, 56)
+	a.strImm(20, regSP, 64)
+	a.ldrImm(0, 19, 32)
+	a.strImm(0, regSP, 72)
+	a.ldrImm(0, 19, 40)
+	a.strImm(0, regSP, 80)
+	a.ldrImm(0, 19, 48)
+	a.strImm(0, regSP, 88)
+	a.ldrImm(0, 19, 56)
+	a.strImm(0, regSP, 96)
+	a.addImm(0, regSP, 56)
+	a.bl(transfer)
+	a.bl(rt.popGuard)
+	a.ldrImm(0, regSP, 8)
+	a.cmpImm(0, 0)
+	okStatus := a.newLabel()
+	a.bCond(condEQ, okStatus)
+	a.movImm(0, ^uint64(1)) // -2
+	a.b(done)
+	a.bind(okStatus)
+	a.movImm(0, 0)
+	a.b(done)
+	a.bind(badMode)
+	a.movImm(0, ^uint64(0))
+	a.bind(done)
+	a.restoreFrame(frame, regs, 152)
+	a.ret()
+	return nil
+}
+
+func emitNativeDeclarations(a *arm64Asm, rt nativeRuntime, decls []*decl, labels map[string]int) error {
+	for _, d := range decls {
+		name := d.name.text
+		label := a.newLabel()
+		labels[name] = label
+		a.bind(label)
+		switch name {
+		case "now":
+			emitNativeNow(a, rt)
+		case "@files_withFile":
+			transfer, ok := labels["@files_transfer"]
+			if !ok {
+				return fmt.Errorf("native 回调目标 @files_transfer 不在可达函数中")
+			}
+			if err := emitNativeWithFile(a, rt, transfer); err != nil {
+				return err
+			}
+		case "@files_read":
+			emitNativeRead(a, rt)
+		case "@files_write":
+			emitNativeWrite(a, rt)
+		default:
+			return fmt.Errorf("native 后端暂不支持原生函数 %s", name)
+		}
+	}
+	return nil
+}
