@@ -142,6 +142,37 @@ func (p *parser) emit(f string, a ...any) {
 	fmt.Fprintf(&p.Builder, f+"\n", a...)
 }
 func primitive(s string) bool { return s == "int" || s == "bool" || s == "String" }
+
+func (p *parser) readBinding(class bool, seen map[string]bool) binding {
+	mut := !class && p.eat("mut")
+	typ := p.readType()
+	if !class && (typ.text == "byte" || typ.text == "int") && p.eat("[") {
+		p.need("]")
+		typ.text += "[]"
+	}
+	b := binding{typ, p.name(), mut}
+	if seen[b.name.text] {
+		b.name.fail("重复名称 %s", b.name.text)
+	}
+	seen[b.name.text] = true
+	return b
+}
+
+func (p *parser) readParameters(seen map[string]bool) []binding {
+	p.need("(")
+	var fields []binding
+	if !p.eat(")") {
+		for {
+			fields = append(fields, p.readBinding(false, seen))
+			if p.eat(")") {
+				break
+			}
+			p.need(",")
+		}
+	}
+	return fields
+}
+
 func (p *parser) collect() {
 	p.ensureMainModule()
 	for p.peek().kind != scanner.EOF {
@@ -177,24 +208,10 @@ func (p *parser) collect() {
 				p.need(",")
 			}
 		}
-		field := func() {
-			mut := !class && p.eat("mut")
-			typ := p.readType()
-			if !class && (typ.text == "byte" || typ.text == "int") && p.eat("[") {
-				p.need("]")
-				typ.text += "[]"
-			}
-			b := binding{typ, p.name(), mut}
-			if seen[b.name.text] {
-				b.name.fail("重复名称 %s", b.name.text)
-			}
-			seen[b.name.text] = true
-			d.fields = append(d.fields, b)
-		}
 		if class {
 			p.need("{")
 			for !p.eat("}") {
-				field()
+				d.fields = append(d.fields, p.readBinding(true, seen))
 				p.need(";")
 			}
 			if len(d.fields) == 0 {
@@ -203,16 +220,7 @@ func (p *parser) collect() {
 			p.classes[n] = d
 			p.modules.recordDecl(d, owner)
 		} else {
-			p.need("(")
-			if !p.eat(")") {
-				for {
-					field()
-					if p.eat(")") {
-						break
-					}
-					p.need(",")
-				}
-			}
+			d.fields = p.readParameters(seen)
 			if owner.Kind == moduleStandard && p.eat(";") {
 				d.start = nativeBody
 				d.category = declCategoryNative

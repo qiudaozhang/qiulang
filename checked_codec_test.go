@@ -799,3 +799,92 @@ void main() {}`
 		checkedExpectRestoreError(t, "runtime native", mutated, path, src, DefaultBuildContext(), DefaultGlobalResources(), "原生声明")
 	})
 }
+
+func TestCheckedCodecNativeSignatures(t *testing.T) {
+	const path = "native-signatures.qiu"
+	const imports = "import std.time; import std.files; "
+	for _, tc := range []struct {
+		name, function string
+		change         func(*decl)
+	}{
+		{"return type", "now", func(d *decl) { d.ret.text = "Result<String>" }},
+		{"parameter count", "@files_read", func(d *decl) { d.fields = d.fields[:2] }},
+		{"array type", "@files_read", func(d *decl) { d.fields[1].typ.text = "int[]" }},
+		{"array mut", "@files_read", func(d *decl) { d.fields[1].mut = false }},
+		{"class mut", "@files_withFile", func(d *decl) { d.fields[3].mut = false }},
+		{"parameter order", "@files_write", func(d *decl) { d.fields[0], d.fields[2] = d.fields[2], d.fields[0] }},
+		{"parameter type", "@files_write", func(d *decl) { d.fields[1].typ.text = "bool" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// All four declarations must be checked even when none is reachable.
+			src := imports + "void main() {}"
+			_, data := checkedTestProgram(t, path, src)
+			p := checkedTestRestore(t, data, path, src)
+			tc.change(p.funcs[tc.function])
+			bad, err := p.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkedExpectRestoreError(t, tc.name, bad, path, src, DefaultBuildContext(), DefaultGlobalResources(), "原生声明 "+tc.function+" 的签名")
+		})
+	}
+
+	t.Run("missing unused declaration", func(t *testing.T) {
+		const src = "import std.time; void main() {}"
+		_, data := checkedTestProgram(t, path, src)
+		p := checkedTestRestore(t, data, path, src)
+		now := p.funcs["now"]
+		remove := func(d *decl) bool { return d == now }
+		p.order = slices.DeleteFunc(p.order, remove)
+		p.declared = slices.DeleteFunc(p.declared, remove)
+		m := p.modules.ModuleOf(now)
+		m.Decls = slices.DeleteFunc(m.Decls, remove)
+		delete(p.modules.decls, now)
+		delete(p.funcs, "now")
+		bad, err := p.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkedExpectRestoreError(t, t.Name(), bad, path, src, DefaultBuildContext(), DefaultGlobalResources(), "缺少原生声明 now")
+	})
+
+	t.Run("matching call with incorrect native result", func(t *testing.T) {
+		const src = "import std.time; void main() { println(now().ok); }"
+		_, data := checkedTestProgram(t, path, src)
+		p := checkedTestRestore(t, data, path, src)
+		// Both Result types have an ok field. The modified IR is internally
+		// consistent, but its return type no longer matches the native ABI.
+		p.funcs["now"].ret.text = "Result<String>"
+		f := p.irs["main"]
+		for i, x := range f.code {
+			if x.callee == "now" {
+				f.code[i].typ = "Result<String>"
+			}
+		}
+		if err := f.verify(p.funcs); err != nil {
+			t.Fatal(err)
+		}
+		bad, err := p.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkedExpectRestoreError(t, t.Name(), bad, path, src, DefaultBuildContext(), DefaultGlobalResources(), "原生声明 now 的签名")
+	})
+}
+
+func TestCheckedCodecTemplateDefinitionOrder(t *testing.T) {
+	const path = "box.qiu"
+	const src = "class Box<T> { int x; } class P { int x; } void main() { Box<int> b = Box<int>(1); println(b.x); }"
+	original, data := checkedTestProgram(t, path, src)
+	p := checkedTestRestore(t, data, path, src)
+	checkedAssertEquivalent(t, original, p)
+	if !slices.Contains(p.definedOrder, "P") || !slices.Contains(p.definedOrder, "Box<int>") || slices.Contains(p.definedOrder, "Box") {
+		t.Fatalf("unexpected definitions: %v", p.definedOrder)
+	}
+	p.definedOrder = append(p.definedOrder, "Box")
+	bad, err := p.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkedExpectRestoreError(t, t.Name(), bad, path, src, DefaultBuildContext(), DefaultGlobalResources(), "未实例化泛型模板 Box")
+}

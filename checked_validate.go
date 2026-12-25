@@ -65,6 +65,35 @@ paramsDone:
 	}
 }
 
+// Only top-level semicolon declarations in the trusted embedded module
+// describe native calls. A call in a function body is not a declaration.
+// Read their signatures with the frontend's type and parameter rules.
+func checkedNativeSignatures(tokens []token) map[string]*decl {
+	signatures := make(map[string]*decl)
+	start, depth := 0, 0
+	for i, tok := range tokens {
+		switch tok.text {
+		case "{":
+			depth++
+		case "}":
+			depth--
+			if depth == 0 {
+				start = i + 1
+			}
+		case ";":
+			if depth != 0 {
+				continue
+			}
+			p := parser{ts: tokens[start : i+1]}
+			start = i + 1
+			d := &decl{ret: p.readType(), name: p.name()}
+			d.fields = p.readParameters(map[string]bool{})
+			signatures[d.name.text] = d
+		}
+	}
+	return signatures
+}
+
 func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (*CheckedProgram, error) {
 	if raw == nil || env == nil || env.modules == nil {
 		return nil, fmt.Errorf("恢复缺少模块环境或载荷")
@@ -97,6 +126,10 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 		if m.TokenStart < 0 || m.TokenEnd < m.TokenStart || m.TokenEnd > len(env.tokens) {
 			return nil, fmt.Errorf("模块 %s 的当前 token 范围无效", m.ID)
 		}
+		var native map[string]*decl
+		if m.Kind == moduleStandard && m.HeaderPath != "" {
+			native = checkedNativeSignatures(env.tokens[m.TokenStart:m.TokenEnd])
+		}
 		for _, id := range rec.declID {
 			if id < 0 || id >= len(raw.decls) {
 				return nil, fmt.Errorf("模块 %s 引用未知声明 ID %d", rec.id, id)
@@ -119,6 +152,14 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 				if m.HeaderPath == "" || m.Header == "" {
 					return nil, fmt.Errorf("原生声明 %s 所属模块 %s 缺少原生头文件资源", d.name.text, m.ID)
 				}
+				want := native[d.name.text]
+				if want == nil || d.name != want.name || d.ret != want.ret ||
+					len(d.params) != 0 || len(d.env) != 0 || !slices.Equal(d.fields, want.fields) {
+					return nil, fmt.Errorf("原生声明 %s 的签名与模块 %s 不一致", d.name.text, m.ID)
+				}
+				delete(native, d.name.text)
+				owner[d] = rec.id
+				continue
 			}
 			matchIdx := -1
 			for i := m.TokenStart; i < m.TokenEnd; i++ {
@@ -149,6 +190,9 @@ func buildRestoredProgram(raw *decodedCheckedPayload, env *checkedEnvironment) (
 				}
 			}
 			owner[d] = rec.id
+		}
+		if len(native) != 0 {
+			return nil, fmt.Errorf("模块 %s 缺少原生声明 %s", m.ID, sortedDeclNames(native)[0])
 		}
 	}
 	for id, ok := range seenDecl {
@@ -690,6 +734,9 @@ func validateCheckedTypes(p *CheckedProgram) error {
 			return fmt.Errorf("类索引包含容器类型 %s", name)
 		}
 		if _, ok := definedIndex[name]; ok {
+			if len(d.params) > 0 && len(d.env) == 0 {
+				return fmt.Errorf("未实例化泛型模板 %s 不应出现在具体类型定义序列中", name)
+			}
 			continue
 		}
 		if len(d.params) == 0 || len(d.env) != 0 {
