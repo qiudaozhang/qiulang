@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|run|build 文件.qiu [ -o 输出路径 ] [ --release ]"
+const usage = "用法: ql check|emit-ir|emit-c|run|build 文件.qiu [ -o 输出路径 ] [ --release ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
 	if err := cli(os.Args[1:]); err != nil {
@@ -21,7 +21,40 @@ func main() {
 		os.Exit(1)
 	}
 }
+func cacheCLI(args []string) error {
+	if len(args) == 2 && args[0] == "clean" {
+		return (ModuleCache{Dir: args[1]}).Clean()
+	}
+	if len(args) != 3 || (args[0] != "store" && args[0] != "verify") || !strings.HasSuffix(args[2], ".qiu") {
+		return errors.New(usage)
+	}
+	cache, path := ModuleCache{Dir: args[1]}, args[2]
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	ctx, r := DefaultBuildContext(), DefaultGlobalResources()
+	if args[0] == "store" {
+		p, err := CheckProgram(path, string(src), ctx, r)
+		if err != nil {
+			return err
+		}
+		return cache.Store(p, ctx, r)
+	}
+	_, hit, err := cache.Load(path, string(src), ctx, r)
+	if err != nil {
+		return err
+	}
+	if !hit {
+		return fmt.Errorf("未找到匹配的检查缓存 %s", path)
+	}
+	return nil
+}
+
 func cli(args []string) error {
+	if len(args) > 0 && args[0] == "cache" {
+		return cacheCLI(args[1:])
+	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Println(usage)
 		return nil

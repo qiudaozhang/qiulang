@@ -234,6 +234,12 @@ func encodeSortedDeclMap(e *canonicalEncoder, entries map[string]*decl, ids map[
 }
 
 func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
+	return encodeCheckedParts(p, nil)
+}
+
+// report identifies module-owned records in the canonical payload. Global
+// declaration IDs and ordering indexes stay in the per-check manifest.
+func encodeCheckedParts(p *CheckedProgram, report func(module string, start, end int)) ([]byte, error) {
 	decls, err := collectCheckedDecls(p)
 	if err != nil {
 		return nil, err
@@ -249,6 +255,7 @@ func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
 		if m == nil {
 			return nil, fmt.Errorf("声明 %s 缺少模块归属", d.name.text)
 		}
+		start := len(e.buf)
 		e.str(string(category))
 		e.str(m.ID)
 		encodeCheckedToken(&e, d.name)
@@ -273,6 +280,9 @@ func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
 			e.str(k)
 			e.str(d.env[k])
 		}
+		if report != nil {
+			report(m.ID, start, len(e.buf))
+		}
 	}
 
 	modules := p.modules.OrderedModules()
@@ -292,6 +302,16 @@ func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
 		return nil, err
 	}
 
+	reportLayout := func(name string, start int) {
+		if report == nil || name == "String" {
+			return
+		}
+		if container(name) {
+			report("runtime.collections", start, len(e.buf))
+		} else if m := p.modules.ModuleOf(p.classes[name]); m != nil {
+			report(m.ID, start, len(e.buf))
+		}
+	}
 	managedNames := make([]string, 0, len(p.managed))
 	for name := range p.managed {
 		managedNames = append(managedNames, name)
@@ -299,13 +319,17 @@ func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
 	sort.Strings(managedNames)
 	e.count(len(managedNames))
 	for _, name := range managedNames {
+		start := len(e.buf)
 		e.str(name)
 		e.boolean(p.managed[name])
+		reportLayout(name, start)
 	}
 
 	e.count(len(p.definedOrder))
 	for _, name := range p.definedOrder {
+		start := len(e.buf)
 		e.str(name)
+		reportLayout(name, start)
 	}
 	if err := encodeSortedDeclMap(&e, p.funcs, decls.id); err != nil {
 		return nil, err
@@ -339,6 +363,7 @@ func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
 			return nil, fmt.Errorf("IR 函数引用了未编码声明")
 		}
 		e.u64(uint64(id))
+		start := len(e.buf)
 		e.count(len(f.code))
 		for _, x := range f.code {
 			e.str(x.op)
@@ -354,6 +379,9 @@ func encodeCheckedPayload(p *CheckedProgram) ([]byte, error) {
 			e.u64(uint64(x.pos.Offset))
 			e.u64(uint64(x.pos.Line))
 			e.u64(uint64(x.pos.Column))
+		}
+		if report != nil {
+			report(p.modules.ModuleOf(f.decl).ID, start, len(e.buf))
 		}
 	}
 	return e.buf, nil
