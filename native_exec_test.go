@@ -206,7 +206,7 @@ func TestNativeEmitExecutableCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(dir, "program")
-	if err := cli([]string{"emit-exe", path, "-o", out}); err != nil {
+	if err := cli([]string{"emit-exe", path, "-o", out, "--target", "darwin/arm64"}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(out)
@@ -225,7 +225,7 @@ func TestNativeEmitExecutableCLI(t *testing.T) {
 		}
 	}
 	out2 := filepath.Join(dir, "program2")
-	if err := cli([]string{"emit-exe", path, "-o", out2}); err != nil {
+	if err := cli([]string{"emit-exe", path, "-o", out2, "--target", "darwin/arm64"}); err != nil {
 		t.Fatal(err)
 	}
 	again, err := os.ReadFile(out2)
@@ -237,7 +237,7 @@ func TestNativeEmitExecutableCLI(t *testing.T) {
 	}
 	cacheDir := filepath.Join(dir, "cache")
 	out3 := filepath.Join(dir, "program3")
-	if err := cli([]string{"emit-exe", path, "-o", out3, "--cache-dir", cacheDir}); err != nil {
+	if err := cli([]string{"emit-exe", path, "-o", out3, "--target", "darwin/arm64", "--cache-dir", cacheDir}); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := os.ReadFile(out3)
@@ -247,7 +247,7 @@ func TestNativeEmitExecutableCLI(t *testing.T) {
 	if !bytes.Equal(data, cached) {
 		t.Fatal("cached emit-exe differs from uncached output")
 	}
-	if err := cli([]string{"emit-exe", path, "-o", out + ".qiu"}); err == nil {
+	if err := cli([]string{"emit-exe", path, "-o", out + ".qiu", "--target", "darwin/arm64"}); err == nil {
 		t.Fatal("accepted source suffix as executable output")
 	}
 	if err := cli([]string{"bad-exe", path}); err == nil {

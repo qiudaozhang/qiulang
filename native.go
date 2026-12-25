@@ -27,29 +27,31 @@ type nativeImage struct {
 // nativeImage lowers the reachable part of the checked program into one
 // resolved AArch64 text and string-data image shared by Mach-O objects and
 // directly written executables. It never emits C or invokes an external tool.
-func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
+// reachableNativeFunctions computes the shared reachable function set and
+// supported platform declarations used by every native target backend.
+func (p *CheckedProgram) reachableNativeFunctions() ([]*functionIR, []*decl, error) {
 	if p == nil || p.modules == nil {
-		return nil, fmt.Errorf("检查结果缺少模块环境")
+		return nil, nil, fmt.Errorf("检查结果缺少模块环境")
 	}
 	reachable, err := reachableIR("main", p.funcs, p.irs, nativeCallbacks)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var nativeDecls []*decl
 	for name := range reachable {
 		d := p.funcs[name]
 		if d == nil {
-			return nil, fmt.Errorf("native 可达函数 %s 缺少声明", name)
+			return nil, nil, fmt.Errorf("native 可达函数 %s 缺少声明", name)
 		}
 		if d.start == nativeBody {
 			if !nativePlatformDecls[name] {
-				return nil, fmt.Errorf("native 后端暂不支持原生函数 %s", name)
+				return nil, nil, fmt.Errorf("native 后端暂不支持原生函数 %s", name)
 			}
 			nativeDecls = append(nativeDecls, d)
 			continue
 		}
 		if p.irs[name] == nil {
-			return nil, fmt.Errorf("native 可达函数 %s 缺少 IR 函数体", name)
+			return nil, nil, fmt.Errorf("native 可达函数 %s 缺少 IR 函数体", name)
 		}
 	}
 	sort.Slice(nativeDecls, func(i, j int) bool { return nativeDecls[i].name.text < nativeDecls[j].name.text })
@@ -58,6 +60,14 @@ func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
 		if f != nil && f.decl != nil && reachable[f.decl.name.text] {
 			funcs = append(funcs, f)
 		}
+	}
+	return funcs, nativeDecls, nil
+}
+
+func (p *CheckedProgram) nativeImage() (*nativeImage, error) {
+	funcs, nativeDecls, err := p.reachableNativeFunctions()
+	if err != nil {
+		return nil, err
 	}
 
 	a := newArm64Asm()

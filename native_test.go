@@ -219,7 +219,7 @@ func TestNativeEmitObjectCLI(t *testing.T) {
 	if err := os.WriteFile(path, src, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli([]string{"emit-obj", path, "-o", out}); err != nil {
+	if err := cli([]string{"emit-obj", path, "-o", out, "--target", "darwin/arm64"}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(out)
@@ -229,11 +229,11 @@ func TestNativeEmitObjectCLI(t *testing.T) {
 	if _, err := macho.NewFile(bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli([]string{"emit-obj", path, "-o", out + ".qiu"}); err == nil {
+	if err := cli([]string{"emit-obj", path, "-o", out + ".qiu", "--target", "darwin/arm64"}); err == nil {
 		t.Fatal("accepted source suffix as object output")
 	}
 	cacheDir := filepath.Join(dir, "cache")
-	if err := cli([]string{"emit-obj", path, "-o", out, "--cache-dir", cacheDir}); err != nil {
+	if err := cli([]string{"emit-obj", path, "-o", out, "--target", "darwin/arm64", "--cache-dir", cacheDir}); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := os.ReadFile(out)
@@ -243,7 +243,7 @@ func TestNativeEmitObjectCLI(t *testing.T) {
 	if !bytes.Equal(data, cached) {
 		t.Fatal("uncached and cached emit-obj bytes differ")
 	}
-	if err := cli([]string{"emit-obj", path, "-o", out, "--cache-dir", cacheDir}); err != nil {
+	if err := cli([]string{"emit-obj", path, "-o", out, "--target", "darwin/arm64", "--cache-dir", cacheDir}); err != nil {
 		t.Fatal(err)
 	}
 	if err := cli([]string{"bad-obj", path}); err == nil {

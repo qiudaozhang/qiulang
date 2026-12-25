@@ -1,0 +1,232 @@
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"sort"
+)
+
+// ELF64 constants for the Linux x86-64 static outputs.
+const (
+	elfHeaderSize   = 64
+	elfProgramSize  = 56
+	elfSectionSize  = 64
+	elfSymbolSize   = 24
+	elfRelaSize     = 24
+	elfMachineAMD64 = 62
+	elfTypeRel      = 1
+	elfTypeExec     = 2
+	elfBaseAddress  = 0x400000
+
+	elfPTLoad     = 1
+	elfPTGNUStack = 0x6474e551
+	elfPFExecute  = 1
+	elfPFWrite    = 2
+	elfPFRead     = 4
+
+	elfSHTNull     = 0
+	elfSHTProgBits = 1
+	elfSHTSymtab   = 2
+	elfSHTStrtab   = 3
+	elfSHTRela     = 4
+
+	elfSHFAlloc     = 2
+	elfSHFExecInstr = 4
+	elfSHFInfoLink  = 0x40
+
+	elfSTBLocal   = 0
+	elfSTBGlobal  = 1
+	elfSTTSection = 3
+	elfSTTFunc    = 2
+
+	elfRelX86_64PC32 = 2
+)
+
+func elfSectionNameTable(names ...string) ([]byte, []uint32) {
+	table := []byte{0}
+	offsets := make([]uint32, len(names))
+	for i, name := range names {
+		offsets[i] = uint32(len(table))
+		table = append(table, name...)
+		table = append(table, 0)
+	}
+	return table, offsets
+}
+
+func putELFHeader(out []byte, typ uint16, entry, phoff, shoff uint64, phentsize, phnum, shentsize, shnum, shstrndx uint16) {
+	copy(out[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	out[4] = 2 // ELFCLASS64
+	out[5] = 1 // ELFDATA2LSB
+	out[6] = 1 // EV_CURRENT
+	out[7] = 0 // ELFOSABI_NONE
+	be := binary.LittleEndian
+	be.PutUint16(out[16:], typ)
+	be.PutUint16(out[18:], elfMachineAMD64)
+	be.PutUint32(out[20:], 1)
+	be.PutUint64(out[24:], entry)
+	be.PutUint64(out[32:], phoff)
+	be.PutUint64(out[40:], shoff)
+	be.PutUint32(out[48:], 0)
+	be.PutUint16(out[52:], elfHeaderSize)
+	be.PutUint16(out[54:], phentsize)
+	be.PutUint16(out[56:], phnum)
+	be.PutUint16(out[58:], shentsize)
+	be.PutUint16(out[60:], shnum)
+	be.PutUint16(out[62:], shstrndx)
+}
+
+func putELFProgramHeader(out []byte, at int, typ, flags uint32, offset, vaddr, paddr, filesz, memsz, align uint64) {
+	le := binary.LittleEndian
+	le.PutUint32(out[at:], typ)
+	le.PutUint32(out[at+4:], flags)
+	le.PutUint64(out[at+8:], offset)
+	le.PutUint64(out[at+16:], vaddr)
+	le.PutUint64(out[at+24:], paddr)
+	le.PutUint64(out[at+32:], filesz)
+	le.PutUint64(out[at+40:], memsz)
+	le.PutUint64(out[at+48:], align)
+}
+
+func putELFSectionHeader(out []byte, at int, name, typ uint32, flags uint64, addr uint64, offset, size uint64, link, info uint32, align, entsize uint64) {
+	le := binary.LittleEndian
+	le.PutUint32(out[at:], name)
+	le.PutUint32(out[at+4:], typ)
+	le.PutUint64(out[at+8:], flags)
+	le.PutUint64(out[at+16:], addr)
+	le.PutUint64(out[at+24:], offset)
+	le.PutUint64(out[at+32:], size)
+	le.PutUint32(out[at+40:], link)
+	le.PutUint32(out[at+44:], info)
+	le.PutUint64(out[at+48:], align)
+	le.PutUint64(out[at+56:], entsize)
+}
+
+func putELFSymbol(out []byte, at int, name uint32, info byte, shndx uint16, value, size uint64) {
+	le := binary.LittleEndian
+	le.PutUint32(out[at:], name)
+	out[at+4] = info
+	out[at+5] = 0
+	le.PutUint16(out[at+6:], shndx)
+	le.PutUint64(out[at+8:], value)
+	le.PutUint64(out[at+16:], size)
+}
+
+// encodeELFExecutable writes a static ET_EXEC image with a single RX PT_LOAD
+// and a non-executable GNU stack note. There is no PT_INTERP, PT_DYNAMIC,
+// dynamic symbol table or undefined symbol. References to .rodata are patched
+// directly using the final virtual addresses.
+func encodeELFExecutable(a *amd64Asm, entry int) ([]byte, error) {
+	if entry < 0 || entry >= len(a.code) {
+		return nil, fmt.Errorf("amd64 可执行文件入口 %d 超出代码范围 %d", entry, len(a.code))
+	}
+	const phnum = 2
+	textOff := alignUp(elfHeaderSize+phnum*elfProgramSize, 16)
+	rodataOff := alignUp(textOff+len(a.code), 16)
+	loadEnd := rodataOff + len(a.rodata)
+	shstr, names := elfSectionNameTable(".text", ".rodata", ".shstrtab")
+	shstrOff := alignUp(loadEnd, 8)
+	shoff := alignUp(shstrOff+len(shstr), 8)
+	total := shoff + 4*elfSectionSize
+	out := make([]byte, total)
+	le := binary.LittleEndian
+
+	putELFHeader(out, elfTypeExec, uint64(elfBaseAddress+textOff+entry), elfHeaderSize, uint64(shoff), elfProgramSize, phnum, elfSectionSize, 4, 3)
+	putELFProgramHeader(out, elfHeaderSize, elfPTLoad, elfPFRead|elfPFExecute, 0, elfBaseAddress, elfBaseAddress, uint64(loadEnd), uint64(loadEnd), 0x1000)
+	putELFProgramHeader(out, elfHeaderSize+elfProgramSize, elfPTGNUStack, elfPFRead|elfPFWrite, 0, 0, 0, 0, 0, 16)
+
+	copy(out[textOff:], a.code)
+	copy(out[rodataOff:], a.rodata)
+	for _, f := range a.strFixups {
+		if f.at < 0 || f.at+4 > len(a.code) || f.offset < 0 || f.offset >= len(a.rodata) {
+			return nil, fmt.Errorf("amd64 字符串重定位越界")
+		}
+		target := int64(elfBaseAddress + rodataOff + f.offset)
+		next := int64(elfBaseAddress + textOff + f.at + 4)
+		delta := target - next
+		if delta < -(1<<31) || delta >= 1<<31 {
+			return nil, fmt.Errorf("amd64 字符串地址超出 RIP 相对范围")
+		}
+		le.PutUint32(out[textOff+f.at:], uint32(int32(delta)))
+	}
+	copy(out[shstrOff:], shstr)
+
+	textAddr := uint64(elfBaseAddress + textOff)
+	rodataAddr := uint64(elfBaseAddress + rodataOff)
+	putELFSectionHeader(out, shoff+1*elfSectionSize, names[0], elfSHTProgBits, elfSHFAlloc|elfSHFExecInstr, textAddr, uint64(textOff), uint64(len(a.code)), 0, 0, 16, 0)
+	putELFSectionHeader(out, shoff+2*elfSectionSize, names[1], elfSHTProgBits, elfSHFAlloc, rodataAddr, uint64(rodataOff), uint64(len(a.rodata)), 0, 0, 16, 0)
+	putELFSectionHeader(out, shoff+3*elfSectionSize, names[2], elfSHTStrtab, 0, 0, uint64(shstrOff), uint64(len(shstr)), 0, 0, 1, 0)
+	return out, nil
+}
+
+// encodeELFObject writes a relocatable ET_REL x86-64 object. Internal branch
+// fixups are already resolved; only RIP-relative string addresses remain and
+// are emitted as R_X86_64_PC32 relocations against the .rodata section symbol.
+func encodeELFObject(a *amd64Asm, entry int) ([]byte, error) {
+	if entry < 0 || entry >= len(a.code) {
+		return nil, fmt.Errorf("amd64 目标文件入口 %d 超出代码范围 %d", entry, len(a.code))
+	}
+	shstr, names := elfSectionNameTable(".text", ".rodata", ".rela.text", ".symtab", ".strtab", ".note.GNU-stack", ".shstrtab")
+	strtab := []byte{0}
+	strtab = append(strtab, "_start"...)
+	strtab = append(strtab, 0)
+	const startName = 1
+
+	relocs := append([]amd64StringFixup(nil), a.strFixups...)
+	sort.SliceStable(relocs, func(i, j int) bool { return relocs[i].at < relocs[j].at })
+	for _, r := range relocs {
+		if r.at < 0 || r.at+4 > len(a.code) || r.offset < 0 || r.offset >= len(a.rodata) {
+			return nil, fmt.Errorf("amd64 目标文件字符串重定位越界")
+		}
+	}
+
+	textOff := alignUp(elfHeaderSize, 16)
+	rodataOff := alignUp(textOff+len(a.code), 16)
+	relaOff := alignUp(rodataOff+len(a.rodata), 8)
+	relaSize := len(relocs) * elfRelaSize
+	symOff := alignUp(relaOff+relaSize, 8)
+	const symCount = 4
+	symSize := symCount * elfSymbolSize
+	strOff := symOff + symSize
+	shstrOff := strOff + len(strtab)
+	noteOff := shstrOff + len(shstr)
+	shoff := alignUp(noteOff, 8)
+	const shnum = 8
+	total := shoff + shnum*elfSectionSize
+	out := make([]byte, total)
+	le := binary.LittleEndian
+
+	putELFHeader(out, elfTypeRel, 0, 0, uint64(shoff), 0, 0, elfSectionSize, shnum, 7)
+	copy(out[textOff:], a.code)
+	copy(out[rodataOff:], a.rodata)
+
+	for i, r := range relocs {
+		at := relaOff + i*elfRelaSize
+		le.PutUint64(out[at:], uint64(r.at))
+		le.PutUint64(out[at+8:], uint64(2)<<32|uint64(elfRelX86_64PC32))
+		le.PutUint64(out[at+16:], uint64(int64(r.offset)-4))
+	}
+
+	putELFSymbol(out, symOff+1*elfSymbolSize, 0, elfSTBLocal<<4|elfSTTSection, 1, 0, 0)
+	putELFSymbol(out, symOff+2*elfSymbolSize, 0, elfSTBLocal<<4|elfSTTSection, 2, 0, 0)
+	putELFSymbol(out, symOff+3*elfSymbolSize, startName, elfSTBGlobal<<4|elfSTTFunc, 1, uint64(entry), uint64(len(a.code)-entry))
+	copy(out[strOff:], strtab)
+	copy(out[shstrOff:], shstr)
+
+	const (
+		secText     = 1
+		secRodata   = 2
+		secRela     = 3
+		secSymtab   = 4
+		secStrtab   = 5
+		secGNUStack = 6
+		secShstr    = 7
+	)
+	putELFSectionHeader(out, shoff+secText*elfSectionSize, names[0], elfSHTProgBits, elfSHFAlloc|elfSHFExecInstr, 0, uint64(textOff), uint64(len(a.code)), 0, 0, 16, 0)
+	putELFSectionHeader(out, shoff+secRodata*elfSectionSize, names[1], elfSHTProgBits, elfSHFAlloc, 0, uint64(rodataOff), uint64(len(a.rodata)), 0, 0, 16, 0)
+	putELFSectionHeader(out, shoff+secRela*elfSectionSize, names[2], elfSHTRela, elfSHFInfoLink, 0, uint64(relaOff), uint64(relaSize), secSymtab, secText, 8, elfRelaSize)
+	putELFSectionHeader(out, shoff+secSymtab*elfSectionSize, names[3], elfSHTSymtab, 0, 0, uint64(symOff), uint64(symSize), secStrtab, 3, 8, elfSymbolSize)
+	putELFSectionHeader(out, shoff+secStrtab*elfSectionSize, names[4], elfSHTStrtab, 0, 0, uint64(strOff), uint64(len(strtab)), 0, 0, 1, 0)
+	putELFSectionHeader(out, shoff+secGNUStack*elfSectionSize, names[5], elfSHTProgBits, 0, 0, uint64(noteOff), 0, 0, 0, 1, 0)
+	putELFSectionHeader(out, shoff+secShstr*elfSectionSize, names[6], elfSHTStrtab, 0, 0, uint64(shstrOff), uint64(len(shstr)), 0, 0, 1, 0)
+	return out, nil
+}

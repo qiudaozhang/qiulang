@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
+const usage = "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录"
 
 func main() {
 	if err := cli(os.Args[1:]); err != nil {
@@ -52,11 +52,11 @@ func cacheCLI(args []string) error {
 // checkedProgramCLI runs the common complete frontend check used by all
 // native build outputs. Cache write failures are reported like the C path and
 // never discard the checked program.
-func checkedProgramCLI(path, src, cacheDir string, stats bool) (*CheckedProgram, error) {
+func checkedProgramCLI(path, src, cacheDir string, stats bool, ctx BuildContext) (*CheckedProgram, error) {
 	if cacheDir == "" {
-		return CheckProgram(path, src, DefaultBuildContext(), DefaultGlobalResources())
+		return CheckProgram(path, src, ctx, DefaultGlobalResources())
 	}
-	program, counts, checkErr := (ModuleCache{Dir: cacheDir}).Check(path, src, DefaultBuildContext(), DefaultGlobalResources())
+	program, counts, checkErr := (ModuleCache{Dir: cacheDir}).Check(path, src, ctx, DefaultGlobalResources())
 	if program == nil {
 		return nil, checkErr
 	}
@@ -77,6 +77,43 @@ func writeFileMode(path string, data []byte, mode os.FileMode) error {
 }
 
 func nativeHost() bool { return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" }
+
+// writeNativeExecutable atomically publishes a directly generated executable
+// for build, or writes and runs it for run. It never invokes external tools.
+func writeNativeExecutable(mode, out string, executable []byte) error {
+	dir := ""
+	if mode == "build" {
+		if out == "" || strings.HasSuffix(out, ".qiu") {
+			return fmt.Errorf("无效输出路径 %q", out)
+		}
+		self, _ := os.Executable()
+		compiler, _ := os.Stat(self)
+		if f, e := os.Lstat(out); e == nil && (!f.Mode().IsRegular() || f.Mode()&0111 == 0 || os.SameFile(f, compiler)) {
+			return fmt.Errorf("拒绝覆盖 %s", out)
+		}
+		dir = filepath.Dir(out)
+	}
+	tmp, err := os.MkdirTemp(dir, ".qiu-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	bin := filepath.Join(tmp, "program")
+	if err := writeFileMode(bin, executable, 0755); err != nil {
+		return err
+	}
+	if mode == "build" {
+		if err := os.Rename(bin, out); err != nil {
+			return err
+		}
+		return os.Chmod(out, 0755)
+	}
+	cmd := exec.Command(bin)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
 
 func cli(args []string) error {
 	if len(args) > 0 && args[0] == "cache" {
@@ -100,7 +137,7 @@ func cli(args []string) error {
 		out += ".o"
 	}
 	opt := "-O0"
-	var cacheDir string
+	var cacheDir, targetName string
 	var stats bool
 	for i := 2; i < len(args); i++ {
 		switch {
@@ -109,6 +146,9 @@ func cli(args []string) error {
 			cacheDir = args[i]
 		case args[i] == "--cache-stats":
 			stats = true
+		case args[i] == "--target" && (mode == "emit-obj" || mode == "emit-exe") && i+1 < len(args) && targetName == "":
+			i++
+			targetName = args[i]
 		case args[i] == "--release" && (mode == "build" || mode == "run" || mode == "emit-exe"):
 			opt = "-O2"
 		case args[i] == "-o" && (mode == "build" || mode == "emit-obj" || mode == "emit-exe") && i+1 < len(args):
@@ -121,12 +161,25 @@ func cli(args []string) error {
 	if stats && cacheDir == "" {
 		return errors.New(usage)
 	}
+	var emitTarget nativeTarget
+	if mode == "emit-obj" || mode == "emit-exe" {
+		if targetName == "" {
+			targetName = defaultOutputTarget().String()
+		}
+		target, err := parseNativeTarget(targetName)
+		if err != nil {
+			return err
+		}
+		emitTarget = target
+	}
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	if mode == "emit-obj" || mode == "emit-exe" {
-		program, err := checkedProgramCLI(path, string(src), cacheDir, stats)
+		ctx := DefaultBuildContext()
+		ctx.GOOS, ctx.GOARCH = emitTarget.GOOS, emitTarget.GOARCH
+		program, err := checkedProgramCLI(path, string(src), cacheDir, stats, ctx)
 		if err != nil {
 			return err
 		}
@@ -134,66 +187,52 @@ func cli(args []string) error {
 			return fmt.Errorf("无效输出路径 %q", out)
 		}
 		if mode == "emit-obj" {
-			object, err := program.Object()
+			object, err := program.ObjectForTarget(targetName)
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(out, object, 0644)
+			return writeFileMode(out, object, 0644)
 		}
-		executable, err := program.Executable()
+		executable, err := program.ExecutableForTarget(targetName)
 		if err != nil {
 			return err
 		}
 		return writeFileMode(out, executable, 0755)
 	}
-	if (mode == "build" || mode == "run") && nativeHost() {
-		program, err := checkedProgramCLI(path, string(src), cacheDir, stats)
-		if err != nil {
-			return err
-		}
-		executable, err := program.Executable()
-		if err != nil {
-			return err
-		}
-		dir := ""
-		if mode == "build" {
-			if out == "" || strings.HasSuffix(out, ".qiu") {
-				return fmt.Errorf("无效输出路径 %q", out)
-			}
-			self, _ := os.Executable()
-			compiler, _ := os.Stat(self)
-			if f, e := os.Lstat(out); e == nil && (!f.Mode().IsRegular() || f.Mode()&0111 == 0 || os.SameFile(f, compiler)) {
-				return fmt.Errorf("拒绝覆盖 %s", out)
-			}
-			dir = filepath.Dir(out)
-		}
-		tmp, err := os.MkdirTemp(dir, ".qiu-*")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(tmp)
-		bin := filepath.Join(tmp, "program")
-		if err := writeFileMode(bin, executable, 0755); err != nil {
-			return err
-		}
-		if mode == "build" {
-			if err := os.Rename(bin, out); err != nil {
+	precheckedC := ""
+	if mode == "build" || mode == "run" {
+		if target, ok := hostNativeTarget(); ok {
+			ctx := DefaultBuildContext()
+			ctx.GOOS, ctx.GOARCH = target.GOOS, target.GOARCH
+			program, err := checkedProgramCLI(path, string(src), cacheDir, stats, ctx)
+			if err != nil {
 				return err
 			}
-			return os.Chmod(out, 0755)
+			executable, nativeErr := program.ExecutableForTarget(target.String())
+			if nativeErr == nil {
+				return writeNativeExecutable(mode, out, executable)
+			}
+			// Linux x86-64 currently lowers the scalar subset natively. Other
+			// programs keep the existing C transition path on Linux hosts;
+			// explicit emit commands still report the missing native feature.
+			if target != targetLinuxAMD64 || !isNativeUnsupported(nativeErr) {
+				return nativeErr
+			}
+			cText, cErr := program.C()
+			if cErr != nil {
+				return cErr
+			}
+			precheckedC = cText
 		}
-		cmd := exec.Command(bin)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		return cmd.Run()
 	}
 	output := outputC
 	if mode == "emit-ir" {
 		output = outputIR
 	}
 	var c string
-	if cacheDir == "" {
+	if precheckedC != "" {
+		c = precheckedC
+	} else if cacheDir == "" {
 		c, err = translate(path, string(src), output)
 	} else {
 		program, counts, checkErr := (ModuleCache{Dir: cacheDir}).Check(path, string(src), DefaultBuildContext(), DefaultGlobalResources())
