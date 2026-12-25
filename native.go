@@ -6,12 +6,14 @@ import (
 )
 
 var nativePlatformDecls = map[string]bool{
-	"argCount":        true,
-	"arg":             true,
-	"now":             true,
-	"@files_withFile": true,
-	"@files_read":     true,
-	"@files_write":    true,
+	"argCount":          true,
+	"arg":               true,
+	"now":               true,
+	"@files_withFile":   true,
+	"@files_withBytes":  true,
+	"@files_writeBytes": true,
+	"@files_read":       true,
+	"@files_write":      true,
 }
 
 const (

@@ -108,3 +108,77 @@ Result<bool> appendFile(String path, String text) {
     Result<String> result = _run(path, 2, text);
     return Result(result.ok, result.ok, result.error);
 }
+
+// The read destination is mutable, the write source is borrowed read-only.
+// Modes and close status match _withFile. Neither buffer is converted to String.
+int _withBytes(String path, int mode, mut byte[] dst, byte[] src, mut Result<int> result);
+int _writeBytes(int handle, byte[] data, int offset);
+
+Result<int> _fillBytes(int handle, mut byte[] dst) {
+    int used = 0;
+    while (used < dst.length) {
+        int n = _read(handle, dst, used);
+        if (n < 0) { return failure(0, "read failed"); }
+        if (n == 0) { return success(used); }
+        used = used + n;
+    }
+    // Probe for an exact fit, including an empty file and an empty buffer.
+    byte[] probe = {0};
+    int extra = _read(handle, probe, 0);
+    if (extra < 0) { return failure(0, "read failed"); }
+    if (extra == 0) { return success(used); }
+
+    // A borrowed array cannot be resized. Count the remainder in bounded
+    // storage so the caller can resize its own array and retry.
+    byte[] chunk = new byte[16384];
+    int required = used;
+    while (extra > 0) {
+        if (extra > 9223372036854775807 - required) { return failure(0, "file too large"); }
+        required = required + extra;
+        extra = _read(handle, chunk, 0);
+        if (extra < 0) { return failure(0, "read failed"); }
+    }
+    return failure(required, "buffer too small");
+}
+
+void _transferBytes(int handle, int mode, mut byte[] dst, byte[] src, mut Result<int> result) {
+    if (mode == 0) {
+        result = _fillBytes(handle, dst);
+        return;
+    }
+    int used = 0;
+    while (used < src.length) {
+        int n = _writeBytes(handle, src, used);
+        if (n <= 0) { result = failure(0, "write failed"); return; }
+        used = used + n;
+    }
+    result = success(used);
+}
+
+Result<int> _runBytes(String path, int mode, mut byte[] dst, byte[] src) {
+    if (path.isEmpty() || path.contains("\x00")) { return failure(0, "cannot open file"); }
+    Result<int> result = failure(0, "cannot open file");
+    int status = _withBytes(path, mode, dst, src, result);
+    if (status == -2) {
+        if (mode == 0) { return failure(0, "read failed"); }
+        return failure(0, "write failed");
+    }
+    return result;
+}
+
+Result<int> readBytes(String path, mut byte[] buffer) {
+    byte[] unused = {0};
+    return _runBytes(path, 0, buffer, unused);
+}
+
+Result<bool> writeBytes(String path, byte[] data) {
+    byte[] unused = {0};
+    Result<int> result = _runBytes(path, 1, unused, data);
+    return Result(result.ok, result.ok, result.error);
+}
+
+Result<bool> appendBytes(String path, byte[] data) {
+    byte[] unused = {0};
+    Result<int> result = _runBytes(path, 2, unused, data);
+    return Result(result.ok, result.ok, result.error);
+}

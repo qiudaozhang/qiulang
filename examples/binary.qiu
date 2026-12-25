@@ -1,0 +1,27 @@
+import std.args;
+import std.files;
+
+// Copy arbitrary bytes. The destination is created or overwritten.
+void main() {
+    if (argCount() != 2) {
+        println("usage: binary INPUT OUTPUT");
+        return;
+    }
+    byte[] data = new byte[4096];
+    Result<int> read = readBytes(arg(0), data);
+    if (!read.ok && read.error == "buffer too small") {
+        data.resize(read.value);
+        read = readBytes(arg(0), data);
+    }
+    if (!read.ok) {
+        println(read.error);
+        return;
+    }
+    data.resize(read.value);
+    Result<bool> written = writeBytes(arg(1), data);
+    if (!written.ok) {
+        println(written.error);
+        return;
+    }
+    println(read.value);
+}

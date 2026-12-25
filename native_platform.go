@@ -250,12 +250,14 @@ func emitNativeWrite(a nativeAsm, rt nativeRuntime) {
 	a.ret()
 }
 
-func emitNativeWithFile(a nativeAsm, rt nativeRuntime, transfer int) error {
-	const frame = 160
-	// frame layout: 0..23 scope (fd,status,calls), 24..55 guard record,
-	// 56..103 @files_transfer argument block, 112..152 saved registers/LR.
-	regs := []nativeSavedReg{{19, 112}, {20, 120}, {21, 128}, {22, 136}, {23, 144}}
-	a.saveFrame(frame, regs, 152)
+func emitNativeWithFile(a nativeAsm, rt nativeRuntime, transfer, payloadSize int) {
+	// Scope at 0, guard at 24, callback arguments at 56. The first two
+	// callback arguments are handle and mode, followed by the original
+	// buffer descriptors and result pointer.
+	saved := alignNative16(72 + payloadSize)
+	frame := saved + 48
+	regs := []nativeSavedReg{{19, saved}, {20, saved + 8}, {21, saved + 16}, {22, saved + 24}, {23, saved + 32}}
+	a.saveFrame(frame, regs, saved+40)
 	a.movReg(19, 0) // arg block pointer
 	a.movReg(22, 1) // call line
 	a.ldrImm(20, 19, 24)
@@ -315,18 +317,13 @@ func emitNativeWithFile(a nativeAsm, rt nativeRuntime, transfer int) error {
 	a.movImm(2, 0)
 	a.leaLabel(3, rt.closeFile)
 	a.bl(rt.pushGuard)
-	// Callback argument block: handle, mode, text, result pointer.
 	a.addImm(0, regSP, 0)
 	a.strImm(0, regSP, 56)
 	a.strImm(20, regSP, 64)
-	a.ldrImm(0, 19, 32)
-	a.strImm(0, regSP, 72)
-	a.ldrImm(0, 19, 40)
-	a.strImm(0, regSP, 80)
-	a.ldrImm(0, 19, 48)
-	a.strImm(0, regSP, 88)
-	a.ldrImm(0, 19, 56)
-	a.strImm(0, regSP, 96)
+	for off := 0; off < payloadSize; off += 8 {
+		a.ldrImm(0, 19, uint32(32+off))
+		a.strImm(0, regSP, uint32(72+off))
+	}
 	a.addImm(0, regSP, 56)
 	a.bl(transfer)
 	a.bl(rt.popGuard)
@@ -342,9 +339,8 @@ func emitNativeWithFile(a nativeAsm, rt nativeRuntime, transfer int) error {
 	a.bind(badMode)
 	a.movImm(0, ^uint64(0))
 	a.bind(done)
-	a.restoreFrame(frame, regs, 152)
+	a.restoreFrame(frame, regs, saved+40)
 	a.ret()
-	return nil
 }
 
 func emitNativeDeclarations(a nativeAsm, rt nativeRuntime, decls []*decl, labels map[string]int) error {
@@ -361,17 +357,21 @@ func emitNativeDeclarations(a nativeAsm, rt nativeRuntime, decls []*decl, labels
 			emitNativeArg(a, rt)
 		case "now":
 			emitNativeNow(a, rt)
-		case "@files_withFile":
-			transfer, ok := labels["@files_transfer"]
+		case "@files_withFile", "@files_withBytes":
+			callback := "@files_transfer"
+			payload := 24 + 8 // String and result pointer
+			if name == "@files_withBytes" {
+				callback = "@files_transferBytes"
+				payload = 2*24 + 8 // two byte slices and result pointer
+			}
+			transfer, ok := labels[callback]
 			if !ok {
-				return fmt.Errorf("native 回调目标 @files_transfer 不在可达函数中")
+				return fmt.Errorf("native 回调目标 %s 不在可达函数中", callback)
 			}
-			if err := emitNativeWithFile(a, rt, transfer); err != nil {
-				return err
-			}
+			emitNativeWithFile(a, rt, transfer, payload)
 		case "@files_read":
 			emitNativeRead(a, rt)
-		case "@files_write":
+		case "@files_write", "@files_writeBytes": // String and byte[] share data/length offsets.
 			emitNativeWrite(a, rt)
 		default:
 			return fmt.Errorf("native 后端暂不支持原生函数 %s", name)

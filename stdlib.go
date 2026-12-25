@@ -135,7 +135,8 @@ func (p *parser) mainUsesCollections() bool {
 
 // nativeCallbacks records synchronous C-to-Qiu calls that are invisible in IR.
 var nativeCallbacks = map[string][]string{
-	"@files_withFile": {"@files_transfer"},
+	"@files_withFile":  {"@files_transfer"},
+	"@files_withBytes": {"@files_transferBytes"},
 }
 
 func (p *parser) nativeCode(reachable map[string]bool) (string, error) {
@@ -207,6 +208,16 @@ func emitNativeCode(modules *moduleSet, declared []*decl, reachable map[string]b
 	var out strings.Builder
 	for _, m := range modules.OrderedModules() {
 		if needed[m.ID] {
+			// Each file adapter calls a distinct Qiu function. Only reference
+			// callbacks that survived reachability trimming.
+			if m.ID == "std.files" {
+				if reachable == nil || reachable["@files_withFile"] {
+					out.WriteString("#define QIU_FILE_TEXT\n")
+				}
+				if reachable == nil || reachable["@files_withBytes"] {
+					out.WriteString("#define QIU_FILE_BYTES\n")
+				}
+			}
 			out.WriteString(m.Header)
 			out.WriteString("\n")
 		}

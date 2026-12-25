@@ -76,11 +76,11 @@ argv[3] = --
 
 用 `./ql emit-ir examples/memory.qiu` 查看[共享对象示例](examples/memory.qiu)。`shared.new` 把类值复制到带引用计数的共享盒，`shared.alias` 复用已有共享盒并增加引用，随后由 `shared.guard` 在当前作用域登记清理。来源表达式的临时值在登记前释放；共享绑定及其字段保持只读，可复制为普通值后修改。
 
-用 `./ql emit-ir examples/stdlib.qiu` 可以查看标准库的原生声明和调用。`native` 标出由原生平台层实现的 `_withFile`、`_read`、`_write` 和 `now`；`call` 记录调用位置，C 后端生成原生调用时追加行号参数，普通函数调用不追加。所有具有秋浪函数体的函数（包括调用这些原生声明的标准库包装函数）都生成 `func` 形式的 IR 并通过校验器，`emit-ir` 不再输出 `legacy`。
+用 `./ql emit-ir examples/stdlib.qiu` 可以查看标准库的原生声明和调用。`native` 标出由原生平台层实现的 `_withFile`、`_withBytes`、`_read`、`_write`、`_writeBytes` 和 `now`；`call` 记录调用位置，C 后端生成原生调用时追加行号参数，普通函数调用不追加。所有具有秋浪函数体的函数（包括调用这些原生声明的标准库包装函数）都生成 `func` 形式的 IR 并通过校验器，`emit-ir` 不再输出 `legacy`。
 
 编译器总是先为所有函数和泛型实例生成并验证 IR，因此不可达函数里的类型错误、非法借用、只读写入、shared 错误和泛型实例化错误仍会保留原有诊断及源码位置。验证完成后，从 `main` 沿 IR 中的 `call` 指令和显式记录的原生回调表计算可达闭包；每条调用边都会考虑，包括位于不会执行的分支中的调用。
 
-`emit-ir` 保留全部已验证的函数、具体泛型实例和已导入的原生声明，方便检查完整程序。`emit-c` 只输出可达秋浪函数的原型与定义，以及可达原生函数所需的 C 模块；未调用的普通函数、`@runtime_*` 泛型实例、标准库函数和原生模块不会进入 C。`id<int>` 与 `id<String>` 按完整内部名称分别裁剪；原生文件适配层通过集中维护的回调表记录 `@files_withFile -> @files_transfer` 这类在 IR 中不可见的同步调用，并继续遍历回调的全部传递依赖。当前只做函数级裁剪，保留基础运行时、字符串运行时、类型布局与辅助函数以及 List/Map 的 C 存储操作；尚未做类型裁剪、常量折叠或内联。macOS arm64 和 Linux x86-64 和 arm64 的 `run`/`build` 都使用同一可达集合交给原生后端，不生成 C。
+`emit-ir` 保留全部已验证的函数、具体泛型实例和已导入的原生声明，方便检查完整程序。`emit-c` 只输出可达秋浪函数的原型与定义，以及可达原生函数所需的 C 模块；未调用的普通函数、`@runtime_*` 泛型实例、标准库函数和原生模块不会进入 C。`id<int>` 与 `id<String>` 按完整内部名称分别裁剪；原生文件适配层通过集中维护的回调表记录 `@files_withFile -> @files_transfer` 和 `@files_withBytes -> @files_transferBytes` 这两条在 IR 中不可见的同步调用，并继续遍历回调的全部传递依赖。当前只做函数级裁剪，保留基础运行时、字符串运行时、类型布局与辅助函数以及 List/Map 的 C 存储操作；尚未做类型裁剪、常量折叠或内联。macOS arm64 和 Linux x86-64 和 arm64 的 `run`/`build` 都使用同一可达集合交给原生后端，不生成 C。
 
 `emit-ir` 只输出检查结果，不启动系统编译器。`check`、`emit-ir`、`emit-c` 和原生后端都使用同一条 IR 路径；旧生成器仅保留用于差分测试，无需修改源码。
 
@@ -94,7 +94,7 @@ argv[3] = --
 
 编译器自己编码 AArch64 指令、类型布局、本地字符串重定位和 `__text`/`__const` 段。目标文件内的原生运行时直接使用 Darwin 系统调用：`mmap`/`munmap` 分配和释放托管存储，`write`/`exit` 输出和退出；引用计数、清理栈、字符串存储、`List`/`Map` 的存储原语及类/集合的保留与释放助手都由编译器生成。运行时状态放在入口栈帧中，目标文件没有未定义符号，既不依赖项目 C 运行时也不调用 libc。仍按可达性裁剪函数。
 
-原生平台声明同样由编译器生成并直接使用系统调用：`std.time.now` 通过 `gettimeofday` 返回 `Result<int>`；`std.files` 的 `_withFile`、`_read`、`_write` 使用 `open`/`read`/`write`/`close` 同步回调 `@files_transfer`，保留路径缓冲分配、关闭守卫、分块读写、UTF-8 错误和失败清理。全量示例（含 `examples/stdlib.qiu`）以及 `std.strings`、`std.json`、`std.math`、`std.time`、`std.files`、`std.errors` 的跨模块程序均可直接生成并运行；未知可达原生声明仍返回包含 `native 后端暂不支持原生函数` 的错误。
+原生平台声明同样由编译器生成并直接使用系统调用：`std.time.now` 通过 `gettimeofday` 返回 `Result<int>`；`std.files` 的文本与二进制接口共享文件打开、读写和关闭逻辑，分别同步回调 `@files_transfer` 和 `@files_transferBytes`，保留路径缓冲分配、关闭守卫、分块读写、UTF-8 错误和失败清理。全量示例（含 `examples/stdlib.qiu`）以及 `std.strings`、`std.json`、`std.math`、`std.time`、`std.files`、`std.errors` 的跨模块程序均可直接生成并运行；未知可达原生声明仍返回包含 `native 后端暂不支持原生函数` 的错误。
 
 `emit-exe` 和 macOS arm64 的 `build`/`run` 直接写出 `MH_EXECUTE`：布局 `__PAGEZERO`、`__TEXT`（`__text`/`__const`）和 `__LINKEDIT`，写出前解析本地字符串 `ADRP`/`ADD` 重定位，通过 `LC_MAIN` 指定入口、`LC_LOAD_DYLINKER` 指定 `/usr/lib/dyld`、`LC_BUILD_VERSION`/确定性 `LC_UUID` 描述目标，并在 `LC_CODE_SIGNATURE` 中嵌入按页 SHA-256 校验的 ad-hoc `CodeDirectory`。可执行文件没有 `LC_LOAD_DYLIB`、未定义符号或符号表，也不调用外部工具。
 
@@ -424,7 +424,7 @@ void main() {
 | --- | --- |
 | [std.args](std/args.qiu) | `argCount()`、`arg(i)` 和 `args()` 读取[命令行参数](#命令行参数)，不含可执行文件名。 |
 | [std.strings](std/strings.qiu) | `trim` 去掉两端 ASCII 空白，`toUpper`、`toLower` 转换 ASCII 字母，其他字符保持原样。`startsWith`、`endsWith` 判断前后缀。`parseInt` 严格解析带可选正负号的十进制整数，返回 `Result<int>`。 |
-| [std.files](std/files.qiu) | `readFile(path)` 整体读取并检查 UTF-8，返回 `Result<String>`。`writeFile(path, text)` 创建或覆盖，`appendFile(path, text)` 创建或追加，均返回 `Result<bool>`。写入非原子，失败可能留下部分内容。相对路径基于进程工作目录，路径不能包含 NUL。 |
+| [std.files](std/files.qiu) | `readFile(path)` 整体读取并检查 UTF-8，返回 `Result<String>`。`writeFile(path, text)` 创建或覆盖，`appendFile(path, text)` 创建或追加，均返回 `Result<bool>`。用 [二进制接口](#二进制文件) 读写任意字节。写入非原子，失败可能留下部分内容。相对路径基于进程工作目录，路径不能包含 NUL。 |
 | [std.time](std/time.qiu) | `now()` 和 `parseTime(text)` 返回 Unix 秒数 `Result<int>`。接受 UTC 的 `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM:SSZ`，日期默认午夜。`formatTime(seconds)` 返回完整 UTC 时间 `Result<String>`。年份范围 0001 至 9999。另有 `isLeapYear(year)`。 |
 | [std.math](std/math.qiu) | `min(a,b)`、`max(a,b)` 直接返回整数。`abs(n)`、`clamp(n,low,high)`、`pow(base,exponent)`、`sqrt(n)` 返回 `Result<int>`，可处理溢出和无效输入。指数须非负，零次幂为 1，平方根向下取整。 |
 
@@ -437,6 +437,27 @@ void main() {
 平台层在打开文件后注册关闭操作。正常返回、提前返回和运行时主动报错退出都会执行清理。打开失败返回 `cannot open file`。读写错误或关闭失败返回 `read failed` 或 `write failed`。若传输和关闭都出错，保留传输错误。写入有进展时继续写剩余内容，零进展时返回失败。关闭文件不会回滚已写入的内容。
 
 [文件专项测试](files_test.go) 注入短读写、读写失败、写入零进展、关闭失败及运行时中止。大文件用例在 1,048,579 字节输入上逐一模拟 16 个分配点失败，同时存活的受管分配峰值为 3 个。
+
+### 二进制文件
+
+导入 `std.files` 后，可以直接用 `byte[]` 读写包含 NUL、非法 UTF-8 或任意其他字节的文件。路径仍使用 `String`，不能为空或包含 NUL。
+
+| 调用 | 返回值 | 行为 |
+| --- | --- | --- |
+| `readBytes(path, buffer)` | `Result<int>` | 从文件开头读入可写缓冲区。成功时 `value` 是实际字节数，缓冲区尾部保持原值。 |
+| `writeBytes(path, data)` | `Result<bool>` | 创建或截断文件，写入整个数组。空数组生成空文件。 |
+| `appendBytes(path, data)` | `Result<bool>` | 创建文件或在末尾追加整个数组。 |
+
+缓冲区装不下文件时，`readBytes` 保留已经填入的前缀，用 16 KiB 的临时缓冲区读完剩余内容并计数。此时 `ok` 为 `false`，`error` 为 `"buffer too small"`，`value` 为本次读到的文件总长度。可调整局部动态数组大小后重新读取。重试会再次打开文件，文件可能发生变化，因此仍需检查结果。其他读错误的 `value` 为 0，缓冲区可能已被部分改写。
+
+[二进制复制示例](examples/binary.qiu) 在写入前将数组缩到实际读取长度，避免把未使用的尾部也写入文件。以下命令会创建或覆盖 `copy.bin`，只复制内容，不复制文件权限。
+
+```sh
+./ql run examples/binary.qiu -- ./ql copy.bin
+cmp ./ql copy.bin
+```
+
+[二进制文件测试](binary_files_test.go) 覆盖全部 256 种字节值、空文件、缓冲区边界、截断和追加、无效路径、借用检查、缓存恢复、短读写、失败清理及与 C 后端的结果对照。
 
 ### JSON
 
