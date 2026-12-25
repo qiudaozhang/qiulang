@@ -7,8 +7,8 @@
 | 依赖 | 第一阶段开始时 | 当前 | 最终目标 |
 | --- | --- | --- | --- |
 | 标准库以 C 实现的函数声明 | 23 | 9 | 0 |
-| 编译器和构建驱动 | Go | Go；词法分析器、语法分析器、类型与借用检查器、中间表示和机器码生成已用秋浪重写 | 秋浪 |
-| 代码生成和链接 | 生成 C，调用 cc | 所有秋浪函数均生成并验证 IR，按 `main` 可达性裁剪；机器码生成（指令选择、类型/运行时/平台助手、AArch64/x86-64 编码与分支解析）已有秋浪独立实现并与 Go 逐字节对照；macOS arm64 直接写出带 ad-hoc 签名的 Mach-O 可执行文件，Linux x86-64 和 arm64 直接写出静态 ELF 目标文件/可执行文件并覆盖完整语言与平台声明，均不调用 C 编译器、汇编器或链接器 | 直接生成目标平台可执行文件 |
+| 编译器和构建驱动 | Go | Go；词法分析器、语法分析器、类型与借用检查器、中间表示、机器码生成和链接已用秋浪重写 | 秋浪 |
+| 代码生成和链接 | 生成 C，调用 cc | 所有秋浪函数均生成并验证 IR，按 `main` 可达性裁剪；机器码生成（指令选择、类型/运行时/平台助手、AArch64/x86-64 编码与分支解析）和链接（Mach-O/ELF 布局、符号/重定位、字符串地址修补与 ad-hoc 签名）已有秋浪独立实现并与 Go 逐字节对照；macOS arm64 直接写出带 ad-hoc 签名的 Mach-O 可执行文件，Linux x86-64 和 arm64 直接写出静态 ELF 目标文件/可执行文件并覆盖完整语言与平台声明，均不调用 C 编译器、汇编器或链接器 | 直接生成目标平台可执行文件 |
 | 运行时 | C | 秋浪集合算法，macOS arm64 和 Linux x86-64 和 arm64 原生运行时代替 C 存储和基础操作，分别直接使用 Darwin/Linux 系统调用 | 秋浪和少量平台专用机器指令 |
 | 操作系统接口 | C 系统库 | macOS 原生平台声明由编译器生成，直接使用 Darwin 系统调用；Linux x86-64 和 arm64 平台声明直接使用 Linux 系统调用 | 明确列出每个平台的系统依赖 |
 
@@ -92,8 +92,8 @@
 - [x] 用秋浪重写类型与借用检查。[compiler/checker.qiu](compiler/checker.qiu) 提供 `checkModules`、`checkSource`、`checkBytes`、`CheckResult` 和 `CheckedProgram`，在扁平 AST 上完成类型模式与参数数量、值类型循环和展开限制、入口和缺失返回路径、类字段/构造、数组与 `String()`/整数/字符串字面量校验、泛型推断和具体实例检查、集合字面量/方法/下标及运行时泛型实例化、容器存储操作、`shared` 仅类类型和只读别名，以及持续到调用后续实参求值结束的根借用冲突检查。成功结果保存每模块节点表达式类型、解析目标、借用根和标志，以及已检查函数、具体类型定义、受管类型和原生声明。`ModuleInput.prefix` 限定模块私有名称，诊断保留关联位置。Go 对照验证有效程序的函数/类型/受管类型顺序，并对错误位置、消息、关联位置和诊断行逐项比较；差分工具还加载本地、标准和集合运行时模块，并自检检查器自身。见[秋浪检查测试](compiler/checker_test.qiu)和[Go 差分测试](checker_rewrite_test.go)。
 - [x] 用秋浪重写中间表示。[compiler/ir.qiu](compiler/ir.qiu) 从秋浪检查结果构造结构化 IR（函数、类、指令、参数与清理信息），`buildIR` 为全部已检查函数（含不可达函数和具体泛型实例）按 Go 前端相同的求值顺序、临时槽和源码位置生成指令，`verifyFunctionIR`/`verifyProgramIR` 按 Go 校验器检查槽位类型、借用、临时值顺序、清理栈、数组下标来源、集合存储操作、字符串字面量和控制流，`reachableIR` 沿 `call` 与显式原生回调表计算可达闭包并保留缺失声明/回调错误，`dumpIR` 输出与 `emit-ir` 逐字节一致的文本。为精确记录结束、括号、条件右括号和 `else` 位置扩展了 [AST](compiler/ast.qiu) 与[语法分析器](compiler/parser.qiu)，并让[检查器](compiler/checker.qiu) 导出每函数实例独立的类型/目标/根/标志快照和结构化声明。见[秋浪中间表示测试](compiler/ir_test.qiu)、[Go 差分测试](ir_rewrite_test.go) 和[差分工具](compiler/ir_dump.qiu)。
 - [x] 用秋浪重写机器码生成。[compiler/native_codegen.qiu](compiler/native_codegen.qiu) 消费已验证 IR，从 `main` 沿 `call` 与原生回调裁剪可达函数，为 `darwin/arm64`、`linux/arm64` 和 `linux/amd64` 生成已解析机器码镜像；[compiler/native_state.qiu](compiler/native_state.qiu)、[compiler/native_asm.qiu](compiler/native_asm.qiu) 和 [compiler/native_x86.qiu](compiler/native_x86.qiu) 编码 AArch64、解析分支/ADR、驻留字符串并记录重定位，同时把同一 AArch64 形态指令翻译到 x86-64（内存寄存器文件、Linux 系统调用桥和物理入口）；[compiler/native_runtime.qiu](compiler/native_runtime.qiu)、[compiler/native_runtime_ops.qiu](compiler/native_runtime_ops.qiu) 和 [compiler/native_platform.qiu](compiler/native_platform.qiu) 生成系统调用、分配器、清理栈、统计、字符串、数组、哈希、环境变量和平台声明助手；[compiler/native_types.qiu](compiler/native_types.qiu) 实现类型布局与 keep/retain/drop/release/集合清理；[compiler/native_lower.qiu](compiler/native_lower.qiu) 规划栈帧并降低全部 IR 指令。镜像输出、字流/代码、只读字符串、符号地址、字符串修正和入口与 Go `nativeImage`/`amd64Image` 逐字节一致。见[秋浪机器码测试](compiler/native_test.qiu)、[Go 差分测试](native_rewrite_test.go) 和[差分工具](compiler/native_dump.qiu)。
-- [ ] **下一项** 用秋浪重写链接。
-- [ ] 用秋浪重写 CLI。
+- [x] 用秋浪重写链接。[compiler/native_link.qiu](compiler/native_link.qiu) 消费已解析机器码镜像，生成 `darwin/arm64` Mach-O 目标文件和可执行文件（段/节、加载命令、符号表、ADRP/ADD 重定位、字符串地址修补、`LC_UUID` 与按 4 KiB 页计算 SHA-256 CodeDirectory 的 ad-hoc 签名及 SuperBlob）以及 `linux/arm64`/`linux/amd64` 静态 ELF 可执行文件和可重定位目标文件（程序头、节头、`.rela.text`、`.symtab`/`.strtab`、GNU 栈标记、ARM64 ADRP/ADD 与 x86-64 PC32 重定位及最终地址修补）；[compiler/sha256.qiu](compiler/sha256.qiu) 以纯秋浪实现 SHA-256，支持任意输入切片。秋浪产出的对象/可执行文件与 Go `ObjectForTarget`/`ExecutableForTarget` 逐字节一致。见[秋浪链接测试](compiler/link_test.qiu)、[Go 差分测试](link_rewrite_test.go) 和[差分工具](compiler/link_dump.qiu)。
+- [ ] **下一项** 用秋浪重写 CLI。
 - [ ] 用最后一版 Go 编译器生成第一代秋浪编译器。用第一代编译同一份源码生成第二代，再生成第三代。固定输入、路径、构建时间和目标选项，比较第二代与第三代产物。
 - [ ] 将依赖 Go 的测试驱动和生成工具迁移到秋浪。发布可复验的引导编译器、校验值和重建说明，归档旧工具链。
 
@@ -133,6 +133,8 @@ go test -count=1 -run '^TestCheckerRewrite' ./...
 go test -count=1 -run '^TestIRRewrite' ./...
 ./ql test compiler/native_test.qiu
 go test -count=1 -run '^TestNativeRewrite' ./...
+./ql test compiler/link_test.qiu
+go test -count=1 -run '^TestLinkRewrite' ./...
 go test -count=1 ./...
 QIU_SANITIZE=1 go test -count=1 ./...
 go vet ./...

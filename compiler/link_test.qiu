@@ -1,0 +1,189 @@
+import std.test;
+import local.native_state;
+import local.sha256;
+import local.native_link;
+
+String _hexBytes(List<int> data) {
+    String digits = "0123456789abcdef";
+    String out = "";
+    int i = 0;
+    while (i < data.length) {
+        int b = data[i];
+        out = out + digits.substring(b / 16, b / 16 + 1) + digits.substring(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+List<int> _bytesOf(String s) {
+    List<int> out = [];
+    int i = 0;
+    while (i < s.byteLength) {
+        out.add(s.byteAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+int _le16(List<int> data, int at) {
+    return data[at] + data[at + 1] * 256;
+}
+
+int _le32(List<int> data, int at) {
+    return data[at] + data[at + 1] * 256 + data[at + 2] * 65536 + data[at + 3] * 16777216;
+}
+
+int _le64(List<int> data, int at) {
+    int out = 0;
+    int place = 1;
+    int i = 0;
+    while (i < 8) {
+        out = out + data[at + i] * place;
+        if (i < 7) { place = place * 256; }
+        i = i + 1;
+    }
+    return out;
+}
+
+int _be32(List<int> data, int at) {
+    return data[at] * 16777216 + data[at + 1] * 65536 + data[at + 2] * 256 + data[at + 3];
+}
+
+void testShaVectors() {
+    List<int> empty = [];
+    expectString(_hexBytes(sha256Bytes(empty)),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty");
+    List<int> abc = [97, 98, 99];
+    expectString(_hexBytes(sha256Bytes(abc)),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc");
+    List<int> v56 = _bytesOf("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    expectString(_hexBytes(sha256Bytes(v56)),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "56 bytes");
+    List<int> a55 = [];
+    while (a55.length < 55) { a55.add(97); }
+    expectString(_hexBytes(sha256Bytes(a55)),
+        "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318", "55 bytes");
+    List<int> a1000 = [];
+    while (a1000.length < 1000) { a1000.add(97); }
+    expectString(_hexBytes(sha256Bytes(a1000)),
+        "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3", "1000 bytes");
+    List<int> src = [120, 120, 97, 98, 99, 120, 120];
+    expectString(_hexBytes(sha256Range(src, 2, 3)),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "range");
+}
+
+void testLinkHelpers() {
+    expectString(linkFunctionName("main"), "fn_main", "plain function");
+    expectString(linkFunctionName("@files_read"), "internal_files_read", "internal function");
+    expectString(linkFunctionName("id<int>"), "special_69643c696e743e", "specialized function");
+    expectInt(linkPatchPageOffset(0, 2748), 2813952, "page offset");
+    expectInt(linkPatchPageOffset(4194304, 1), 4194304 + 1024, "page offset replaces field");
+    expectInt(linkPatchAdrp(2415919109, 4096, 8192), 2952790021, "adrp next page");
+    expectInt(linkPatchAdrp(2415919104, 0, 4294967296), -1, "adrp range");
+}
+
+void testElfImages() {
+    List<int> code = [0, 0, 0, 0, 195];
+    List<int> rodata = [65, 0];
+    List<int> fixAt = [0];
+    List<int> fixOff = [0];
+    NativeImage img = NativeImage("linux/amd64", false, newInts(), code, rodata, newInts(),
+        newStrings(), newInts(), newInts(), newInts(), newStrings(), fixAt, fixOff,
+        newStrings(), newInts(), 4);
+    LinkResult exe = nativeLinkImage(img, false);
+    expect(exe.ok, "amd64 executable links");
+    expectInt(exe.data.length, 488, "amd64 executable size");
+    expectInt(exe.data[0], 127, "elf magic");
+    expectInt(_le16(exe.data, 16), 2, "elf executable type");
+    expectInt(_le16(exe.data, 18), 62, "elf amd64 machine");
+    expectInt(_le64(exe.data, 24), 4194484, "elf entry");
+    expectInt(_le32(exe.data, 176), 12, "amd64 pc32 patch");
+    expectInt(exe.data[180], 195, "ret byte preserved");
+
+    LinkResult obj = nativeLinkImage(img, true);
+    expect(obj.ok, "amd64 object links");
+    expectInt(obj.data.length, 800, "amd64 object size");
+    expectInt(_le16(obj.data, 16), 1, "elf object type");
+    expectInt(_le64(obj.data, 96), 8589934594, "rela info");
+    expectInt(obj.data[104], 252, "negative addend low byte");
+    expectInt(obj.data[111], 255, "negative addend high byte");
+
+    NativeImage badEntry = NativeImage("linux/amd64", false, newInts(), code, rodata, newInts(),
+        newStrings(), newInts(), newInts(), newInts(), newStrings(), fixAt, fixOff,
+        newStrings(), newInts(), 99);
+    LinkResult bad = nativeLinkImage(badEntry, false);
+    expect(!bad.ok, "bad entry rejected");
+    expectString(bad.message, "ELF 入口 99 超出代码范围 5", "bad entry message");
+
+    List<int> badAt = [2];
+    NativeImage badReloc = NativeImage("linux/amd64", false, newInts(), code, rodata, newInts(),
+        newStrings(), newInts(), newInts(), newInts(), newStrings(), badAt, fixOff,
+        newStrings(), newInts(), 4);
+    LinkResult badR = nativeLinkImage(badReloc, true);
+    expect(!badR.ok, "bad reloc rejected");
+    expectString(badR.message, "ELF 字符串重定位越界", "bad reloc message");
+}
+
+void testMachImages() {
+    List<int> words = [3596551104];
+    List<int> cstring = [0];
+    List<String> funcKeys = ["main"];
+    List<int> funcAddrs = [0];
+    NativeImage img = NativeImage("darwin/arm64", true, words, newInts(), newInts(), cstring,
+        newStrings(), newInts(), newInts(), newInts(), newStrings(), newInts(), newInts(),
+        funcKeys, funcAddrs, 0);
+    LinkResult exe = nativeLinkImage(img, false);
+    expect(exe.ok, "mach executable links");
+    expectInt(_le32(exe.data, 0), 4277009103, "mach magic");
+    expectInt(_le32(exe.data, 12), 2, "mach executable type");
+    expectInt(_le32(exe.data, 544), 3596551104, "mach text word");
+    expectInt(_be32(exe.data, 16384), 4208856256, "mach signature magic");
+    List<int> digest = sha256Range(exe.data, 544, 5);
+    int i = 0;
+    while (i < 16) {
+        int want = digest[i];
+        if (i == 6) { want = want % 16 + 64; }
+        if (i == 8) { want = want % 64 + 128; }
+        expectInt(exe.data[496 + i], want, "mach uuid byte");
+        i = i + 1;
+    }
+
+    List<int> words2 = [0, 0, 3596551104];
+    List<String> strNames = ["l_str_0"];
+    List<int> strOffsets = [0];
+    List<int> relAdrp = [0];
+    List<int> relAdd = [1];
+    List<String> relSyms = ["l_str_0"];
+    List<String> funcKeys2 = ["main"];
+    List<int> funcAddrs2 = [2];
+    NativeImage objImg = NativeImage("darwin/arm64", true, words2, newInts(), newInts(), cstring,
+        strNames, strOffsets, relAdrp, relAdd, relSyms, newInts(), newInts(),
+        funcKeys2, funcAddrs2, 2);
+    LinkResult obj = nativeLinkImage(objImg, true);
+    expect(obj.ok, "mach object links");
+    expectInt(_le32(obj.data, 0), 4277009103, "mach object magic");
+    expectInt(_le32(obj.data, 12), 1, "mach object type");
+
+    List<String> missingSyms = ["missing"];
+    NativeImage missing = NativeImage("darwin/arm64", true, words2, newInts(), newInts(), cstring,
+        newStrings(), newInts(), relAdrp, relAdd, missingSyms, newInts(), newInts(),
+        funcKeys2, funcAddrs2, 2);
+    LinkResult bad = nativeLinkImage(missing, true);
+    expect(!bad.ok, "missing string symbol rejected");
+    expectString(bad.message, "native 字符串符号 missing 缺失", "missing string message");
+
+    List<int> badAdrp = [9];
+    NativeImage badFix = NativeImage("darwin/arm64", true, words2, newInts(), newInts(), cstring,
+        strNames, strOffsets, badAdrp, relAdd, relSyms, newInts(), newInts(),
+        funcKeys2, funcAddrs2, 2);
+    LinkResult badF = nativeLinkImage(badFix, false);
+    expect(!badF.ok, "bad mach reloc index rejected");
+    expectString(badF.message, "native 字符串重定位索引无效", "bad mach reloc message");
+
+    NativeImage unknown = NativeImage("bad/target", false, newInts(), newInts(), newInts(), newInts(),
+        newStrings(), newInts(), newInts(), newInts(), newStrings(), newInts(), newInts(),
+        newStrings(), newInts(), 0);
+    LinkResult badT = nativeLinkImage(unknown, false);
+    expect(!badT.ok, "unknown target rejected");
+    expectString(badT.message, "不支持的原生目标 \"bad/target\"", "unknown target message");
+}

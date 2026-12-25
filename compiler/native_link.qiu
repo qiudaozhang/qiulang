@@ -1,0 +1,883 @@
+// Native linkers for the resolved machine-code image. This module consumes
+// the Qiu NativeImage and writes the same Mach-O and ELF files as the Go
+// linkers: macOS arm64 objects and ad-hoc signed executables, plus Linux
+// arm64 and x86-64 relocatable objects and static executables.
+
+import local.native_state;
+import local.sha256;
+
+class LinkResult {
+    bool ok;
+    String message;
+    List<int> data;
+}
+
+LinkResult _linkFail(String message) {
+    List<int> none = [];
+    return LinkResult(false, message, none);
+}
+
+List<int> _zeroList(int n) {
+    List<int> out = [];
+    int i = 0;
+    while (i < n) {
+        out.add(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+LinkResult _linkOk(List<int> data) {
+    return LinkResult(true, "", data);
+}
+
+int _alignUp(int n, int align) {
+    return ((n + align - 1) / align) * align;
+}
+
+int _u32(int v) {
+    int m = v % 4294967296;
+    if (m < 0) { m = m + 4294967296; }
+    return m;
+}
+
+int _get32le(List<int> data, int at) {
+    return data[at] + data[at + 1] * 256 + data[at + 2] * 65536 + data[at + 3] * 16777216;
+}
+
+void _put16le(mut List<int> out, int at, int v) {
+    int x = v;
+    out[at] = x % 256;
+    x = x / 256;
+    out[at + 1] = x % 256;
+}
+
+void _put32le(mut List<int> out, int at, int v) {
+    int x = _u32(v);
+    int i = 0;
+    while (i < 4) {
+        out[at + i] = x % 256;
+        x = x / 256;
+        i = i + 1;
+    }
+}
+
+void _put64le(mut List<int> out, int at, int v) {
+    int x = v;
+    int i = 0;
+    while (i < 8) {
+        out[at + i] = x % 256;
+        x = x / 256;
+        i = i + 1;
+    }
+}
+
+void _putSigned64le(mut List<int> out, int at, int v) {
+    int cur = v;
+    int i = 0;
+    while (i < 8) {
+        int chunk = low16(cur);
+        out[at + i] = chunk % 256;
+        out[at + i + 1] = (chunk / 256) % 256;
+        cur = next16(cur, chunk);
+        i = i + 2;
+    }
+}
+
+void _put32be(mut List<int> out, int at, int v) {
+    int x = _u32(v);
+    out[at] = (x / 16777216) % 256;
+    out[at + 1] = (x / 65536) % 256;
+    out[at + 2] = (x / 256) % 256;
+    out[at + 3] = x % 256;
+}
+
+void _put64be(mut List<int> out, int at, int v) {
+    int x = v;
+    int i = 7;
+    while (i >= 0) {
+        out[at + i] = x % 256;
+        x = x / 256;
+        i = i - 1;
+    }
+}
+
+void _putFixed16(mut List<int> out, int at, String s) {
+    int i = 0;
+    while (i < 16) {
+        if (i < s.byteLength) {
+            out[at + i] = s.byteAt(i);
+        } else {
+            out[at + i] = 0;
+        }
+        i = i + 1;
+    }
+}
+
+void _copyList(mut List<int> out, int at, List<int> src) {
+    int i = 0;
+    while (i < src.length) {
+        out[at + i] = src[i];
+        i = i + 1;
+    }
+}
+
+List<int> _stringBytes(String s) {
+    List<int> out = [];
+    int i = 0;
+    while (i < s.byteLength) {
+        out.add(s.byteAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+List<int> _wordsToBytes(List<int> words) {
+    List<int> out = _zeroList(words.length * 4);
+    int i = 0;
+    while (i < words.length) {
+        int w = _u32(words[i]);
+        out[i * 4] = w % 256;
+        out[i * 4 + 1] = (w / 256) % 256;
+        out[i * 4 + 2] = (w / 65536) % 256;
+        out[i * 4 + 3] = (w / 16777216) % 256;
+        i = i + 1;
+    }
+    return out;
+}
+
+String _hexLower(String text) {
+    String digits = "0123456789abcdef";
+    String out = "";
+    int i = 0;
+    while (i < text.byteLength) {
+        int b = text.byteAt(i);
+        out = out + digits.substring(b / 16, b / 16 + 1) + digits.substring(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+String linkFunctionName(String key) {
+    if (key.byteLength > 0 && key.byteAt(0) == 64 && !key.contains("<")) {
+        return "internal_" + key.byteSlice(1, key.byteLength);
+    }
+    if (key.contains("<")) {
+        return "special_" + _hexLower(key);
+    }
+    return "fn_" + key;
+}
+
+// ADRP patch used by executable linkers. Returns -1 when the target is out of
+// the signed 21-bit page range.
+int linkPatchAdrp(int word, int pc, int target) {
+    int delta = target / 4096 - pc / 4096;
+    if (delta < -1048576 || delta >= 1048576) { return -1; }
+    int imm = lowBits(delta, 21);
+    return 2415919104 + word % 32 + lowBits(imm, 2) * 536870912 + (imm / 4) * 32;
+}
+
+int linkPatchPageOffset(int word, int target) {
+    return word - ((word / 1024) % 4096) * 1024 + (target % 4096) * 1024;
+}
+
+// --- Mach-O arm64 object ---
+
+class _LinkSymbol {
+    String name;
+    bool local;
+    int section;
+    int value;
+}
+
+class _LinkMachReloc {
+    int at;
+    int symbol;
+    bool pcrel;
+    int typ;
+}
+
+void _machSection(mut List<int> out, int at, String name, String segname, int addr, int size,
+    int fileOff, int align, int relOff, int nreloc, int flags) {
+    _putFixed16(out, at, name);
+    _putFixed16(out, at + 16, segname);
+    _put64le(out, at + 32, addr);
+    _put64le(out, at + 40, size);
+    _put32le(out, at + 48, fileOff);
+    _put32le(out, at + 52, align);
+    _put32le(out, at + 56, relOff);
+    _put32le(out, at + 60, nreloc);
+    _put32le(out, at + 64, flags);
+}
+
+LinkResult _machObject(NativeImage img) {
+    List<int> text = _wordsToBytes(img.words);
+    List<int> cstring = img.cstring;
+    List<_LinkSymbol> symbols = [];
+    Map<String, int> stringIndex = {};
+    List<_LinkMachReloc> relocs = [];
+    int i = 0;
+    while (i < img.relocAdrp.length) {
+        String name = img.relocSymbol[i];
+        int id = -1;
+        int j = 0;
+        while (j < img.stringNames.length) {
+            if (img.stringNames[j] == name) { id = j; j = img.stringNames.length; } else { j = j + 1; }
+        }
+        if (id < 0) { return _linkFail("native 字符串符号 " + name + " 缺失"); }
+        if (!stringIndex.containsKey(name)) {
+            stringIndex[name] = symbols.length;
+            symbols.add(_LinkSymbol(name, true, 2, text.length + img.stringOffsets[id]));
+        }
+        int sym = stringIndex[name];
+        relocs.add(_LinkMachReloc(img.relocAdrp[i] * 4, sym, true, 3));
+        relocs.add(_LinkMachReloc(img.relocAdd[i] * 4, sym, false, 4));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < img.funcKeys.length) {
+        symbols.add(_LinkSymbol("_" + linkFunctionName(img.funcKeys[i]), false, 1, img.funcAddrs[i] * 4));
+        i = i + 1;
+    }
+    symbols.add(_LinkSymbol("_main", false, 1, img.entry * 4));
+
+    int locals = 0;
+    int externals = 0;
+    i = 0;
+    while (i < symbols.length) {
+        if (symbols[i].local) {
+            if (externals != 0) { return _linkFail("native 符号表本地符号必须位于外部符号之前"); }
+            locals = locals + 1;
+        } else {
+            externals = externals + 1;
+        }
+        i = i + 1;
+    }
+
+    // Stable insertion sort by relocation offset.
+    i = 1;
+    while (i < relocs.length) {
+        _LinkMachReloc cur = relocs[i];
+        int j = i - 1;
+        while (j >= 0 && relocs[j].at > cur.at) {
+            relocs[j + 1] = relocs[j];
+            j = j - 1;
+        }
+        relocs[j + 1] = cur;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < relocs.length) {
+        _LinkMachReloc r = relocs[i];
+        if (r.symbol >= symbols.length) { return _linkFail("native 重定位引用了未知符号 " + r.symbol); }
+        if (r.at < 0 || r.at >= text.length || r.at % 4 != 0) {
+            return _linkFail("native 重定位地址无效 " + r.at);
+        }
+        i = i + 1;
+    }
+
+    List<int> table = [0];
+    List<int> nameOffsets = [];
+    Map<String, int> seen = {};
+    i = 0;
+    while (i < symbols.length) {
+        String name = symbols[i].name;
+        if (seen.containsKey(name)) {
+            nameOffsets.add(seen[name]);
+        } else {
+            int off = table.length;
+            seen[name] = off;
+            nameOffsets.add(off);
+            int j = 0;
+            while (j < name.byteLength) {
+                table.add(name.byteAt(j));
+                j = j + 1;
+            }
+            table.add(0);
+        }
+        i = i + 1;
+    }
+    List<int> strtab = table;
+
+    int headerSize = 32;
+    int sectionCount = 2;
+    int sectionSize = 80;
+    int segmentHeader = 72;
+    int segmentSize = segmentHeader + sectionCount * sectionSize;
+    int buildSize = 24;
+    int symtabSize = 24;
+    int dysymtabSize = 80;
+    int cmdsSize = segmentSize + buildSize + symtabSize + dysymtabSize;
+    int textOffset = _alignUp(headerSize + cmdsSize, 8);
+    int cstringOffset = textOffset + text.length;
+    int segmentFileSize = text.length + cstring.length;
+    int relocOffset = _alignUp(cstringOffset + cstring.length, 8);
+    int relocBytes = relocs.length * 8;
+    int symOffset = _alignUp(relocOffset + relocBytes, 8);
+    int symBytes = symbols.length * 16;
+    int strOffset = symOffset + symBytes;
+    int totalSize = strOffset + strtab.length;
+    List<int> out = _zeroList(totalSize);
+
+    _put32le(out, 0, 4277009103); // MH_MAGIC_64
+    _put32le(out, 4, 16777228);   // CPU_TYPE_ARM64
+    _put32le(out, 8, 0);
+    _put32le(out, 12, 1); // MH_OBJECT
+    _put32le(out, 16, 4);
+    _put32le(out, 20, cmdsSize);
+    _put32le(out, 24, 0);
+    _put32le(out, 28, 0);
+
+    int off = headerSize;
+    _put32le(out, off, 25); // LC_SEGMENT_64
+    _put32le(out, off + 4, segmentSize);
+    _put64le(out, off + 24, 0);
+    _put64le(out, off + 32, segmentFileSize);
+    _put64le(out, off + 40, textOffset);
+    _put64le(out, off + 48, segmentFileSize);
+    _put32le(out, off + 56, 7);
+    _put32le(out, off + 60, 7);
+    _put32le(out, off + 64, sectionCount);
+    _put32le(out, off + 68, 0);
+    int sectionBase = off + segmentHeader;
+    int textRelOff = 0;
+    if (relocBytes > 0) { textRelOff = relocOffset; }
+    _machSection(out, sectionBase, "__text", "__TEXT", 0, text.length, textOffset, 2,
+        textRelOff, relocs.length, 2147484672);
+    _machSection(out, sectionBase + sectionSize, "__const", "__TEXT", text.length, cstring.length,
+        cstringOffset, 0, 0, 0, 0);
+    off = off + segmentSize;
+
+    _put32le(out, off, 50); // LC_BUILD_VERSION
+    _put32le(out, off + 4, buildSize);
+    _put32le(out, off + 8, 1); // macOS
+    _put32le(out, off + 12, 720896);
+    _put32le(out, off + 16, 720896);
+    _put32le(out, off + 20, 0);
+    off = off + buildSize;
+
+    _put32le(out, off, 2); // LC_SYMTAB
+    _put32le(out, off + 4, symtabSize);
+    _put32le(out, off + 8, symOffset);
+    _put32le(out, off + 12, symbols.length);
+    _put32le(out, off + 16, strOffset);
+    _put32le(out, off + 20, strtab.length);
+    off = off + symtabSize;
+
+    _put32le(out, off, 11); // LC_DYSYMTAB
+    _put32le(out, off + 4, dysymtabSize);
+    _put32le(out, off + 8, 0);
+    _put32le(out, off + 12, locals);
+    _put32le(out, off + 16, locals);
+    _put32le(out, off + 20, externals);
+    _put32le(out, off + 24, symbols.length);
+    _put32le(out, off + 28, 0);
+    off = off + dysymtabSize;
+
+    _copyList(out, textOffset, text);
+    _copyList(out, cstringOffset, cstring);
+
+    int rel = relocOffset;
+    i = 0;
+    while (i < relocs.length) {
+        _LinkMachReloc r = relocs[i];
+        if (r.symbol >= 16777216) { return _linkFail("native 不支持的重定位"); }
+        _put32le(out, rel, r.at);
+        int info = r.symbol + 201326592;
+        if (r.pcrel) { info = info + 16777216; }
+        info = info + r.typ * 268435456;
+        _put32le(out, rel + 4, info);
+        rel = rel + 8;
+        i = i + 1;
+    }
+
+    int sym = symOffset;
+    i = 0;
+    while (i < symbols.length) {
+        _LinkSymbol s = symbols[i];
+        _put32le(out, sym, nameOffsets[i]);
+        if (s.local) {
+            out[sym + 4] = 14;
+        } else {
+            out[sym + 4] = 15;
+        }
+        out[sym + 5] = s.section;
+        _put64le(out, sym + 8, s.value);
+        sym = sym + 16;
+        i = i + 1;
+    }
+    _copyList(out, strOffset, strtab);
+    return _linkOk(out);
+}
+
+// --- Mach-O arm64 executable ---
+
+LinkResult _machExecutable(NativeImage img) {
+    if (img.entry < 0 || img.entry > img.words.length) {
+        return _linkFail("native 可执行文件缺少入口标签");
+    }
+    int headerSize = 32;
+    int textFileOff = 544;
+    int cstringFileOff = textFileOff + img.words.length * 4;
+    int linkeditFileOff = _alignUp(cstringFileOff + img.cstring.length, 16384);
+    if (linkeditFileOff > 4294967295) { return _linkFail("native 可执行文件超出签名范围"); }
+    int codeLimit = linkeditFileOff;
+    int codeSlots = (codeLimit + 4095) / 4096;
+    int cdLen = 88 + 3 + codeSlots * 32;
+    int superLen = 12 + 8 + cdLen;
+    int sigSize = _alignUp(superLen, 16);
+    int linkeditVM = 4294967296 + linkeditFileOff;
+    int linkeditVMSize = _alignUp(sigSize, 16384);
+    int totalSize = linkeditFileOff + sigSize;
+
+    List<int> words = [];
+    int i = 0;
+    while (i < img.words.length) {
+        words.add(img.words[i]);
+        i = i + 1;
+    }
+    Map<String, int> offsets = {};
+    i = 0;
+    while (i < img.stringNames.length) {
+        offsets[img.stringNames[i]] = img.stringOffsets[i];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < img.relocAdrp.length) {
+        int adrp = img.relocAdrp[i];
+        int add = img.relocAdd[i];
+        if (adrp < 0 || adrp >= words.length || add < 0 || add >= words.length) {
+            return _linkFail("native 字符串重定位索引无效");
+        }
+        String symbol = img.relocSymbol[i];
+        if (!offsets.containsKey(symbol)) {
+            return _linkFail("native 字符串符号 " + symbol + " 缺失");
+        }
+        int off = offsets[symbol];
+        int target = 4294967296 + cstringFileOff + off;
+        int pc = 4294967296 + textFileOff + adrp * 4;
+        int patched = linkPatchAdrp(words[adrp], pc, target);
+        if (patched < 0) { return _linkFail("native 字符串地址超出 ADRP 范围"); }
+        words[adrp] = patched;
+        words[add] = linkPatchPageOffset(words[add], target);
+        i = i + 1;
+    }
+    List<int> text = _wordsToBytes(words);
+    List<int> cstring = img.cstring;
+    List<int> out = _zeroList(totalSize);
+
+    _put32le(out, 0, 4277009103);
+    _put32le(out, 4, 16777228);
+    _put32le(out, 8, 0);
+    _put32le(out, 12, 2); // MH_EXECUTE
+    _put32le(out, 16, 9);
+    _put32le(out, 20, 512);
+    _put32le(out, 24, 2097285);
+    _put32le(out, 28, 0);
+
+    int off = headerSize;
+    // __PAGEZERO
+    _put32le(out, off, 25);
+    _put32le(out, off + 4, 72);
+    _putFixed16(out, off + 8, "__PAGEZERO");
+    _put64le(out, off + 24, 0);
+    _put64le(out, off + 32, 4294967296);
+    _put64le(out, off + 40, 0);
+    _put64le(out, off + 48, 0);
+    _put32le(out, off + 56, 0);
+    _put32le(out, off + 60, 0);
+    _put32le(out, off + 64, 0);
+    _put32le(out, off + 68, 0);
+    off = off + 72;
+
+    // __TEXT
+    _put32le(out, off, 25);
+    _put32le(out, off + 4, 232);
+    _putFixed16(out, off + 8, "__TEXT");
+    _put64le(out, off + 24, 4294967296);
+    _put64le(out, off + 32, linkeditFileOff);
+    _put64le(out, off + 40, 0);
+    _put64le(out, off + 48, linkeditFileOff);
+    _put32le(out, off + 56, 5);
+    _put32le(out, off + 60, 5);
+    _put32le(out, off + 64, 2);
+    _put32le(out, off + 68, 0);
+    int textSeg = off;
+    _machSection(out, textSeg + 72, "__text", "__TEXT", 4294967296 + textFileOff,
+        text.length, textFileOff, 2, 0, 0, 2147484672);
+    _machSection(out, textSeg + 152, "__const", "__TEXT", 4294967296 + cstringFileOff,
+        cstring.length, cstringFileOff, 0, 0, 0, 0);
+    off = off + 232;
+
+    // __LINKEDIT
+    _put32le(out, off, 25);
+    _put32le(out, off + 4, 72);
+    _putFixed16(out, off + 8, "__LINKEDIT");
+    _put64le(out, off + 24, linkeditVM);
+    _put64le(out, off + 32, linkeditVMSize);
+    _put64le(out, off + 40, linkeditFileOff);
+    _put64le(out, off + 48, sigSize);
+    _put32le(out, off + 56, 1);
+    _put32le(out, off + 60, 1);
+    _put32le(out, off + 64, 0);
+    _put32le(out, off + 68, 0);
+    off = off + 72;
+
+    // LC_LOAD_DYLINKER
+    _put32le(out, off, 14);
+    _put32le(out, off + 4, 32);
+    _put32le(out, off + 8, 12);
+    _copyList(out, off + 12, _stringBytes("/usr/lib/dyld"));
+    off = off + 32;
+
+    // LC_MAIN
+    _put32le(out, off, 2147483688);
+    _put32le(out, off + 4, 24);
+    _put64le(out, off + 8, textFileOff + img.entry * 4);
+    _put64le(out, off + 16, 0);
+    off = off + 24;
+
+    // LC_BUILD_VERSION
+    _put32le(out, off, 50);
+    _put32le(out, off + 4, 24);
+    _put32le(out, off + 8, 1);
+    _put32le(out, off + 12, 720896);
+    _put32le(out, off + 16, 720896);
+    _put32le(out, off + 20, 0);
+    off = off + 24;
+
+    // LC_UUID (filled after content hash is known)
+    int uuidOff = off + 8;
+    _put32le(out, off, 27);
+    _put32le(out, off + 4, 24);
+    off = off + 24;
+
+    // LC_SOURCE_VERSION
+    _put32le(out, off, 42);
+    _put32le(out, off + 4, 16);
+    _put64le(out, off + 8, 0);
+    off = off + 16;
+
+    // LC_CODE_SIGNATURE
+    _put32le(out, off, 29);
+    _put32le(out, off + 4, 16);
+    _put32le(out, off + 8, linkeditFileOff);
+    _put32le(out, off + 12, sigSize);
+    off = off + 16;
+    if (off != textFileOff) { return _linkFail("native 可执行文件加载命令布局不一致"); }
+
+    _copyList(out, textFileOff, text);
+    _copyList(out, cstringFileOff, cstring);
+
+    List<int> contentHash = sha256Range(out, textFileOff, text.length + cstring.length);
+    i = 0;
+    while (i < 16) {
+        int b = contentHash[i];
+        if (i == 6) { b = b % 16 + 64; }
+        if (i == 8) { b = b % 64 + 128; }
+        out[uuidOff + i] = b;
+        i = i + 1;
+    }
+
+    List<int> cd = _zeroList(cdLen);
+    _put32be(cd, 0, 4208856066); // CSMAGIC_CODEDIRECTORY
+    _put32be(cd, 4, cdLen);
+    _put32be(cd, 8, 132096);
+    _put32be(cd, 12, 131074);
+    _put32be(cd, 16, 91);
+    _put32be(cd, 20, 88);
+    _put32be(cd, 24, 0);
+    _put32be(cd, 28, codeSlots);
+    _put32be(cd, 32, codeLimit);
+    cd[36] = 32;
+    cd[37] = 2;
+    cd[38] = 0;
+    cd[39] = 12;
+    _put64be(cd, 64, 0);
+    _put64be(cd, 72, text.length);
+    _put64be(cd, 80, 1);
+    cd[88] = 113;
+    cd[89] = 108;
+    cd[90] = 0;
+
+    int slot = 0;
+    while (slot < codeSlots) {
+        int start = slot * 4096;
+        int end = start + 4096;
+        if (end > codeLimit) { end = codeLimit; }
+        List<int> digest = sha256Range(out, start, end - start);
+        int j = 0;
+        while (j < 32) {
+            cd[91 + slot * 32 + j] = digest[j];
+            j = j + 1;
+        }
+        slot = slot + 1;
+    }
+
+    int sigStart = linkeditFileOff;
+    _put32be(out, sigStart, 4208856256); // CSMAGIC_EMBEDDED_SIGNATURE
+    _put32be(out, sigStart + 4, superLen);
+    _put32be(out, sigStart + 8, 1);
+    _put32be(out, sigStart + 12, 0);
+    _put32be(out, sigStart + 16, 20);
+    _copyList(out, sigStart + 20, cd);
+    return _linkOk(out);
+}
+
+// --- ELF arm64 and x86-64 ---
+
+class _LinkElfReloc {
+    int at;
+    int offset;
+    int kind;
+}
+
+void _elfHeader(mut List<int> out, int machine, int typ, int entry, int phoff, int shoff,
+    int phentsize, int phnum, int shentsize, int shnum, int shstrndx) {
+    out[0] = 127;
+    out[1] = 69;
+    out[2] = 76;
+    out[3] = 70;
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    out[7] = 0;
+    _put16le(out, 16, typ);
+    _put16le(out, 18, machine);
+    _put32le(out, 20, 1);
+    _put64le(out, 24, entry);
+    _put64le(out, 32, phoff);
+    _put64le(out, 40, shoff);
+    _put32le(out, 48, 0);
+    _put16le(out, 52, 64);
+    _put16le(out, 54, phentsize);
+    _put16le(out, 56, phnum);
+    _put16le(out, 58, shentsize);
+    _put16le(out, 60, shnum);
+    _put16le(out, 62, shstrndx);
+}
+
+void _elfProgram(mut List<int> out, int at, int typ, int flags, int offset, int vaddr,
+    int paddr, int filesz, int memsz, int align) {
+    _put32le(out, at, typ);
+    _put32le(out, at + 4, flags);
+    _put64le(out, at + 8, offset);
+    _put64le(out, at + 16, vaddr);
+    _put64le(out, at + 24, paddr);
+    _put64le(out, at + 32, filesz);
+    _put64le(out, at + 40, memsz);
+    _put64le(out, at + 48, align);
+}
+
+void _elfSection(mut List<int> out, int at, int name, int typ, int flags, int addr,
+    int offset, int size, int link, int info, int align, int entsize) {
+    _put32le(out, at, name);
+    _put32le(out, at + 4, typ);
+    _put64le(out, at + 8, flags);
+    _put64le(out, at + 16, addr);
+    _put64le(out, at + 24, offset);
+    _put64le(out, at + 32, size);
+    _put32le(out, at + 40, link);
+    _put32le(out, at + 44, info);
+    _put64le(out, at + 48, align);
+    _put64le(out, at + 56, entsize);
+}
+
+void _elfSymbol(mut List<int> out, int at, int name, int info, int shndx, int value, int size) {
+    _put32le(out, at, name);
+    out[at + 4] = info;
+    out[at + 5] = 0;
+    _put16le(out, at + 6, shndx);
+    _put64le(out, at + 8, value);
+    _put64le(out, at + 16, size);
+}
+
+LinkResult _elfExecutable(int machine, List<int> code, List<int> rodata, List<_LinkElfReloc> relocs, int entry) {
+    int base = 4194304;
+    int align = 4096;
+    if (machine == 183) { align = 65536; }
+    int textOff = _alignUp(64 + 2 * 56, 16);
+    int rodataOff = _alignUp(textOff + code.length, 16);
+    int loadEnd = rodataOff + rodata.length;
+    List<int> shstr = _stringBytes("\x00.text\x00.rodata\x00.shstrtab\x00");
+    int shstrOff = _alignUp(loadEnd, 8);
+    int shoff = _alignUp(shstrOff + shstr.length, 8);
+    int totalSize = shoff + 4 * 64;
+    List<int> out = _zeroList(totalSize);
+
+    _elfHeader(out, machine, 2, base + textOff + entry, 64, shoff, 56, 2, 64, 4, 3);
+    _elfProgram(out, 64, 1, 5, 0, base, base, loadEnd, loadEnd, align);
+    _elfProgram(out, 120, 1685382481, 6, 0, 0, 0, 0, 0, 16);
+    _copyList(out, textOff, code);
+    _copyList(out, rodataOff, rodata);
+
+    int i = 0;
+    while (i < relocs.length) {
+        _LinkElfReloc r = relocs[i];
+        int target = base + rodataOff + r.offset;
+        int pc = base + textOff + r.at;
+        int site = textOff + r.at;
+        if (r.kind == 2) {
+            int delta = target - (pc + 4);
+            if (delta < -2147483648 || delta >= 2147483648) {
+                return _linkFail("amd64 字符串地址超出 RIP 相对范围");
+            }
+            _put32le(out, site, _u32(delta));
+        } else {
+            if (r.kind == 275) {
+                int word = _get32le(out, site);
+                int patched = linkPatchAdrp(word, pc, target);
+                if (patched < 0) { return _linkFail("native 字符串地址超出 ADRP 范围"); }
+                _put32le(out, site, patched);
+            } else {
+                if (r.kind == 277) {
+                    int word = _get32le(out, site);
+                    _put32le(out, site, linkPatchPageOffset(word, target));
+                } else {
+                    return _linkFail("未知 ELF 重定位 " + r.kind);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    _copyList(out, shstrOff, shstr);
+
+    _elfSection(out, shoff + 64, 1, 1, 6, base + textOff, textOff, code.length, 0, 0, 16, 0);
+    _elfSection(out, shoff + 128, 7, 1, 2, base + rodataOff, rodataOff, rodata.length, 0, 0, 16, 0);
+    _elfSection(out, shoff + 192, 15, 3, 0, 0, shstrOff, shstr.length, 0, 0, 1, 0);
+    return _linkOk(out);
+}
+
+LinkResult _elfObject(int machine, List<int> code, List<int> rodata, mut List<_LinkElfReloc> relocs, int entry) {
+    int i = 1;
+    while (i < relocs.length) {
+        _LinkElfReloc cur = relocs[i];
+        int j = i - 1;
+        while (j >= 0 && relocs[j].at > cur.at) {
+            relocs[j + 1] = relocs[j];
+            j = j - 1;
+        }
+        relocs[j + 1] = cur;
+        i = i + 1;
+    }
+    List<int> shstr = _stringBytes("\x00.text\x00.rodata\x00.rela.text\x00.symtab\x00.strtab\x00.note.GNU-stack\x00.shstrtab\x00");
+    List<int> strtab = [0, 95, 115, 116, 97, 114, 116, 0];
+    int textOff = _alignUp(64, 16);
+    int rodataOff = _alignUp(textOff + code.length, 16);
+    int relaOff = _alignUp(rodataOff + rodata.length, 8);
+    int relaSize = relocs.length * 24;
+    int symOff = _alignUp(relaOff + relaSize, 8);
+    int symSize = 4 * 24;
+    int strOff = symOff + symSize;
+    int shstrOff = strOff + strtab.length;
+    int noteOff = shstrOff + shstr.length;
+    int shoff = _alignUp(noteOff, 8);
+    int totalSize = shoff + 8 * 64;
+    List<int> out = _zeroList(totalSize);
+
+    _elfHeader(out, machine, 1, 0, 0, shoff, 0, 0, 64, 8, 7);
+    _copyList(out, textOff, code);
+    _copyList(out, rodataOff, rodata);
+
+    i = 0;
+    while (i < relocs.length) {
+        _LinkElfReloc r = relocs[i];
+        int at = relaOff + i * 24;
+        _put64le(out, at, r.at);
+        _put64le(out, at + 8, 8589934592 + r.kind);
+        int addend = r.offset;
+        if (r.kind == 2) { addend = addend - 4; }
+        _putSigned64le(out, at + 16, addend);
+        i = i + 1;
+    }
+    _elfSymbol(out, symOff + 24, 0, 3, 1, 0, 0);
+    _elfSymbol(out, symOff + 48, 0, 3, 2, 0, 0);
+    _elfSymbol(out, symOff + 72, 1, 18, 1, entry, code.length - entry);
+    _copyList(out, strOff, strtab);
+    _copyList(out, shstrOff, shstr);
+
+    _elfSection(out, shoff + 64, 1, 1, 6, 0, textOff, code.length, 0, 0, 16, 0);
+    _elfSection(out, shoff + 128, 7, 1, 2, 0, rodataOff, rodata.length, 0, 0, 16, 0);
+    _elfSection(out, shoff + 192, 15, 4, 64, 0, relaOff, relaSize, 4, 1, 8, 24);
+    _elfSection(out, shoff + 256, 26, 2, 0, 0, symOff, symSize, 5, 3, 8, 24);
+    _elfSection(out, shoff + 320, 34, 3, 0, 0, strOff, strtab.length, 0, 0, 1, 0);
+    _elfSection(out, shoff + 384, 42, 1, 0, 0, noteOff, 0, 0, 0, 1, 0);
+    _elfSection(out, shoff + 448, 58, 3, 0, 0, shstrOff, shstr.length, 0, 0, 1, 0);
+    return _linkOk(out);
+}
+
+LinkResult _linkELF(NativeImage img, bool object) {
+    bool amd64 = img.target == "linux/amd64";
+    int machine = 183;
+    if (amd64) { machine = 62; }
+    int entry = img.entry;
+    List<int> code = [];
+    List<int> rodata = [];
+    if (img.arm) {
+        code = _wordsToBytes(img.words);
+        rodata = img.cstring;
+        entry = img.entry * 4;
+    } else {
+        code = img.code;
+        rodata = img.rodata;
+    }
+    List<_LinkElfReloc> relocs = [];
+    int i = 0;
+    if (img.arm) {
+        Map<String, int> offsets = {};
+        i = 0;
+        while (i < img.stringNames.length) {
+            offsets[img.stringNames[i]] = img.stringOffsets[i];
+            i = i + 1;
+        }
+        i = 0;
+        while (i < img.relocAdrp.length) {
+            String symbol = img.relocSymbol[i];
+            if (!offsets.containsKey(symbol)) {
+                return _linkFail("native 字符串符号 " + symbol + " 缺失");
+            }
+            int off = offsets[symbol];
+            relocs.add(_LinkElfReloc(img.relocAdrp[i] * 4, off, 275));
+            relocs.add(_LinkElfReloc(img.relocAdd[i] * 4, off, 277));
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while (i < img.strFixAt.length) {
+            relocs.add(_LinkElfReloc(img.strFixAt[i], img.strFixOff[i], 2));
+            i = i + 1;
+        }
+    }
+    if (entry < 0 || entry >= code.length) {
+        return _linkFail("ELF 入口 " + entry + " 超出代码范围 " + code.length);
+    }
+    i = 0;
+    while (i < relocs.length) {
+        _LinkElfReloc r = relocs[i];
+        if (r.at < 0 || r.at + 4 > code.length || r.offset < 0 || r.offset >= rodata.length) {
+            return _linkFail("ELF 字符串重定位越界");
+        }
+        i = i + 1;
+    }
+    if (object) {
+        return _elfObject(machine, code, rodata, relocs, entry);
+    }
+    return _elfExecutable(machine, code, rodata, relocs, entry);
+}
+
+LinkResult nativeLinkObject(NativeImage img) {
+    if (img.target == "darwin/arm64") { return _machObject(img); }
+    if (img.target == "linux/arm64" || img.target == "linux/amd64") { return _linkELF(img, true); }
+    return _linkFail("不支持的原生目标 \"" + img.target + "\"");
+}
+
+LinkResult nativeLinkExecutable(NativeImage img) {
+    if (img.target == "darwin/arm64") { return _machExecutable(img); }
+    if (img.target == "linux/arm64" || img.target == "linux/amd64") { return _linkELF(img, false); }
+    return _linkFail("不支持的原生目标 \"" + img.target + "\"");
+}
+
+LinkResult nativeLinkImage(NativeImage img, bool object) {
+    if (object) { return nativeLinkObject(img); }
+    return nativeLinkExecutable(img);
+}

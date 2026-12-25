@@ -1,0 +1,165 @@
+// Pure Qiu SHA-256 for the native linkers. Qiu integers are signed 64-bit
+// values without bitwise operators, so the 32-bit word operations use
+// arithmetic and a compact nibble lookup table. All intermediate values stay
+// non-negative and below 2^32.
+
+int _shaAdd(int a, int b) {
+    return (a + b) % 4294967296;
+}
+
+// The table is indexed by highNibble * 16 + lowNibble and stores their XOR.
+String _shaXorTable() {
+    return "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x01\x00\x03\x02\x05\x04\x07\x06\x09\x08\x0b\x0a\x0d\x0c\x0f\x0e\x02\x03\x00\x01\x06\x07\x04\x05\x0a\x0b\x08\x09\x0e\x0f\x0c\x0d\x03\x02\x01\x00\x07\x06\x05\x04\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c\x04\x05\x06\x07\x00\x01\x02\x03\x0c\x0d\x0e\x0f\x08\x09\x0a\x0b\x05\x04\x07\x06\x01\x00\x03\x02\x0d\x0c\x0f\x0e\x09\x08\x0b\x0a\x06\x07\x04\x05\x02\x03\x00\x01\x0e\x0f\x0c\x0d\x0a\x0b\x08\x09\x07\x06\x05\x04\x03\x02\x01\x00\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x00\x01\x02\x03\x04\x05\x06\x07\x09\x08\x0b\x0a\x0d\x0c\x0f\x0e\x01\x00\x03\x02\x05\x04\x07\x06\x0a\x0b\x08\x09\x0e\x0f\x0c\x0d\x02\x03\x00\x01\x06\x07\x04\x05\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c\x03\x02\x01\x00\x07\x06\x05\x04\x0c\x0d\x0e\x0f\x08\x09\x0a\x0b\x04\x05\x06\x07\x00\x01\x02\x03\x0d\x0c\x0f\x0e\x09\x08\x0b\x0a\x05\x04\x07\x06\x01\x00\x03\x02\x0e\x0f\x0c\x0d\x0a\x0b\x08\x09\x06\x07\x04\x05\x02\x03\x00\x01\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x07\x06\x05\x04\x03\x02\x01\x00";
+}
+
+int _shaXor(int a, int b) {
+    String table = _shaXorTable();
+    int x = a;
+    int y = b;
+    int out = 0;
+    int place = 1;
+    int i = 0;
+    while (i < 8) {
+        int xa = x % 16;
+        int xb = y % 16;
+        x = x / 16;
+        y = y / 16;
+        out = out + table.byteAt(xa * 16 + xb) * place;
+        place = place * 16;
+        i = i + 1;
+    }
+    return out;
+}
+
+int _shaNot(int x) {
+    return 4294967295 - x;
+}
+
+// a + b = (a xor b) + 2 * (a and b)
+int _shaAnd(int a, int b) {
+    return (a + b - _shaXor(a, b)) / 2;
+}
+
+int _shaRotr(int x, int div, int mul) {
+    return x / div + (x % div) * mul;
+}
+
+void _shaBlock(List<int> data, int start, List<int> k, mut List<int> w, mut List<int> state) {
+    int i = 0;
+    while (i < 16) {
+        int at = start + i * 4;
+        int word = data[at] * 16777216 + data[at + 1] * 65536 + data[at + 2] * 256 + data[at + 3];
+        w[i] = word;
+        i = i + 1;
+    }
+    while (i < 64) {
+        int x = w[i - 15];
+        int s0 = _shaXor(_shaXor(_shaRotr(x, 128, 33554432), _shaRotr(x, 262144, 16384)), x / 8);
+        int y = w[i - 2];
+        int s1 = _shaXor(_shaXor(_shaRotr(y, 131072, 32768), _shaRotr(y, 524288, 8192)), y / 1024);
+        w[i] = _shaAdd(_shaAdd(w[i - 16], s0), _shaAdd(w[i - 7], s1));
+        i = i + 1;
+    }
+    int a = state[0];
+    int b = state[1];
+    int c = state[2];
+    int d = state[3];
+    int e = state[4];
+    int f = state[5];
+    int g = state[6];
+    int h = state[7];
+    i = 0;
+    while (i < 64) {
+        int s1 = _shaXor(_shaXor(_shaRotr(e, 64, 67108864), _shaRotr(e, 2048, 2097152)), _shaRotr(e, 33554432, 128));
+        int ch = _shaXor(_shaAnd(e, f), _shaAnd(_shaNot(e), g));
+        int t1 = _shaAdd(_shaAdd(_shaAdd(_shaAdd(h, s1), ch), k[i]), w[i]);
+        int s0 = _shaXor(_shaXor(_shaRotr(a, 4, 1073741824), _shaRotr(a, 8192, 524288)), _shaRotr(a, 4194304, 1024));
+        int maj = _shaXor(_shaAnd(a, b), _shaAnd(c, _shaXor(a, b)));
+        int t2 = _shaAdd(s0, maj);
+        h = g;
+        g = f;
+        f = e;
+        e = _shaAdd(d, t1);
+        d = c;
+        c = b;
+        b = a;
+        a = _shaAdd(t1, t2);
+        i = i + 1;
+    }
+    state[0] = _shaAdd(state[0], a);
+    state[1] = _shaAdd(state[1], b);
+    state[2] = _shaAdd(state[2], c);
+    state[3] = _shaAdd(state[3], d);
+    state[4] = _shaAdd(state[4], e);
+    state[5] = _shaAdd(state[5], f);
+    state[6] = _shaAdd(state[6], g);
+    state[7] = _shaAdd(state[7], h);
+}
+
+List<int> sha256Range(List<int> data, int start, int length) {
+    List<int> k = [
+        1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+    ];
+    List<int> state = [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225
+    ];
+    List<int> w = [];
+    int i = 0;
+    while (i < 64) {
+        w.add(0);
+        i = i + 1;
+    }
+    int full = length / 64;
+    i = 0;
+    while (i < full) {
+        _shaBlock(data, start + i * 64, k, w, state);
+        i = i + 1;
+    }
+    int rem = length % 64;
+    int padLen = 64;
+    if (rem >= 56) { padLen = 128; }
+    List<int> tail = [];
+    while (tail.length < padLen) {
+        tail.add(0);
+    }
+    i = 0;
+    while (i < rem) {
+        tail[i] = data[start + full * 64 + i];
+        i = i + 1;
+    }
+    tail[rem] = 128;
+    int bits = length * 8;
+    i = 0;
+    while (i < 8) {
+        tail[padLen - 1 - i] = bits % 256;
+        bits = bits / 256;
+        i = i + 1;
+    }
+    _shaBlock(tail, 0, k, w, state);
+    if (padLen == 128) {
+        _shaBlock(tail, 64, k, w, state);
+    }
+    List<int> out = [];
+    i = 0;
+    while (i < 8) {
+        int word = state[i];
+        out.add(word / 16777216);
+        out.add((word / 65536) % 256);
+        out.add((word / 256) % 256);
+        out.add(word % 256);
+        i = i + 1;
+    }
+    return out;
+}
+
+List<int> sha256Bytes(List<int> data) {
+    return sha256Range(data, 0, data.length);
+}
