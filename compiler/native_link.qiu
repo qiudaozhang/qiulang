@@ -569,7 +569,9 @@ LinkResult _machExecutable(NativeImage img) {
     _copyList(out, textFileOff, text);
     _copyList(out, cstringFileOff, cstring);
 
-    List<int> contentHash = sha256Range(out, textFileOff, text.length + cstring.length);
+    byte[] hashTable = new byte[65536];
+    sha256FillXorTable(hashTable);
+    List<int> contentHash = sha256RangeWithTable(out, textFileOff, text.length + cstring.length, hashTable);
     i = 0;
     while (i < 16) {
         int b = contentHash[i];
@@ -605,7 +607,7 @@ LinkResult _machExecutable(NativeImage img) {
         int start = slot * 4096;
         int end = start + 4096;
         if (end > codeLimit) { end = codeLimit; }
-        List<int> digest = sha256Range(out, start, end - start);
+        List<int> digest = sha256RangeWithTable(out, start, end - start, hashTable);
         int j = 0;
         while (j < 32) {
             cd[91 + slot * 32 + j] = digest[j];

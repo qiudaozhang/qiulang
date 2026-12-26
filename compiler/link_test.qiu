@@ -70,6 +70,12 @@ void testShaVectors() {
     List<int> src = [120, 120, 97, 98, 99, 120, 120];
     expectString(_hexBytes(sha256Range(src, 2, 3)),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "range");
+    byte[] table = new byte[65536];
+    sha256FillXorTable(table);
+    expectString(_hexBytes(sha256RangeWithTable(abc, 0, 3, table)),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "shared table bytes");
+    expectString(_hexBytes(sha256RangeWithTable(src, 2, 3, table)),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "shared table reuse");
 }
 
 void testLinkHelpers() {

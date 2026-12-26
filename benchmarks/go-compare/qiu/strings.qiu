@@ -1,0 +1,18 @@
+import std.strings;
+
+void main() {
+    String base = "  alpha,beta,gamma,delta,epsilon,zeta,eta,theta  ";
+    int total = 0;
+    int i = 0;
+    while (i < 100000) {
+        String line = trim(base);
+        List<String> parts = split(line, ",");
+        String joined = join(parts, "|");
+        String upper = toUpper(joined);
+        String replaced = replace(upper, "ALPHA", "A");
+        Result<int> n = parseInt("12345");
+        total = total + replaced.byteLength + parts.length + n.value;
+        i = i + 1;
+    }
+    println(total);
+}

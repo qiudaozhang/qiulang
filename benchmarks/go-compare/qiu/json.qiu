@@ -1,0 +1,22 @@
+import std.json;
+import std.strings;
+
+void main() {
+    String doc = "{\"name\":\"  qiu lang  \",\"scores\":[81,100,77,65],\"date\":\"2024-02-29\",\"items\":[{\"id\":1,\"label\":\"alpha\"},{\"id\":2,\"label\":\"beta\"}]}";
+    int total = 0;
+    int i = 0;
+    while (i < 20000) {
+        bool valid = jsonValid(doc);
+        String name = jsonDecodeString(jsonGet(doc, "name").value).value;
+        String scores = jsonGet(doc, "scores").value;
+        Result<int> first = parseInt(jsonAt(scores, 0).value);
+        String items = jsonGet(doc, "items").value;
+        String item = jsonAt(items, 1).value;
+        Result<int> id = parseInt(jsonGet(item, "id").value);
+        String label = jsonDecodeString(jsonGet(item, "label").value).value;
+        total = total + name.byteLength + first.value + id.value + label.byteLength;
+        if (valid) { total = total + 1; }
+        i = i + 1;
+    }
+    println(total);
+}

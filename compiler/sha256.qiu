@@ -1,33 +1,38 @@
 // Pure Qiu SHA-256 for the native linkers. Qiu integers are signed 64-bit
-// values without bitwise operators, so the 32-bit word operations use
-// arithmetic and a compact nibble lookup table. All intermediate values stay
-// non-negative and below 2^32.
-
+// values without bitwise operators, so byte XOR uses a 256x256 lookup table
+// filled on demand. The linker fills one table per executable and shares it
+// across the content hash and every page digest; arrays hold the mutable
+// message schedule and state without collection runtime calls.
 int _shaAdd(int a, int b) {
     return (a + b) % 4294967296;
 }
 
-// The table is indexed by highNibble * 16 + lowNibble and stores their XOR.
 String _shaXorTable() {
     return "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x01\x00\x03\x02\x05\x04\x07\x06\x09\x08\x0b\x0a\x0d\x0c\x0f\x0e\x02\x03\x00\x01\x06\x07\x04\x05\x0a\x0b\x08\x09\x0e\x0f\x0c\x0d\x03\x02\x01\x00\x07\x06\x05\x04\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c\x04\x05\x06\x07\x00\x01\x02\x03\x0c\x0d\x0e\x0f\x08\x09\x0a\x0b\x05\x04\x07\x06\x01\x00\x03\x02\x0d\x0c\x0f\x0e\x09\x08\x0b\x0a\x06\x07\x04\x05\x02\x03\x00\x01\x0e\x0f\x0c\x0d\x0a\x0b\x08\x09\x07\x06\x05\x04\x03\x02\x01\x00\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x00\x01\x02\x03\x04\x05\x06\x07\x09\x08\x0b\x0a\x0d\x0c\x0f\x0e\x01\x00\x03\x02\x05\x04\x07\x06\x0a\x0b\x08\x09\x0e\x0f\x0c\x0d\x02\x03\x00\x01\x06\x07\x04\x05\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c\x03\x02\x01\x00\x07\x06\x05\x04\x0c\x0d\x0e\x0f\x08\x09\x0a\x0b\x04\x05\x06\x07\x00\x01\x02\x03\x0d\x0c\x0f\x0e\x09\x08\x0b\x0a\x05\x04\x07\x06\x01\x00\x03\x02\x0e\x0f\x0c\x0d\x0a\x0b\x08\x09\x06\x07\x04\x05\x02\x03\x00\x01\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x07\x06\x05\x04\x03\x02\x01\x00";
 }
 
-int _shaXor(int a, int b) {
-    String table = _shaXorTable();
-    int x = a;
-    int y = b;
-    int out = 0;
-    int place = 1;
-    int i = 0;
-    while (i < 8) {
-        int xa = x % 16;
-        int xb = y % 16;
-        x = x / 16;
-        y = y / 16;
-        out = out + table.byteAt(xa * 16 + xb) * place;
-        place = place * 16;
-        i = i + 1;
+void sha256FillXorTable(mut byte[] table) {
+    String nib = _shaXorTable();
+    int a = 0;
+    while (a < 256) {
+        int ahi = a / 16;
+        int alo = a - ahi * 16;
+        int b = 0;
+        while (b < 256) {
+            int bhi = b / 16;
+            int blo = b - bhi * 16;
+            table[a * 256 + b] = nib.byteAt(ahi * 16 + bhi) * 16 + nib.byteAt(alo * 16 + blo);
+            b = b + 1;
+        }
+        a = a + 1;
     }
+}
+
+int _shaXor(int a, int b, byte[] table) {
+    int out = table[(a % 256) * 256 + (b % 256)];
+    out = out + table[((a / 256) % 256) * 256 + ((b / 256) % 256)] * 256;
+    out = out + table[((a / 65536) % 256) * 256 + ((b / 65536) % 256)] * 65536;
+    out = out + table[(a / 16777216) * 256 + (b / 16777216)] * 16777216;
     return out;
 }
 
@@ -35,16 +40,16 @@ int _shaNot(int x) {
     return 4294967295 - x;
 }
 
-// a + b = (a xor b) + 2 * (a and b)
-int _shaAnd(int a, int b) {
-    return (a + b - _shaXor(a, b)) / 2;
+int _shaAnd(int a, int b, byte[] table) {
+    return (a + b - _shaXor(a, b, table)) / 2;
 }
 
 int _shaRotr(int x, int div, int mul) {
-    return x / div + (x % div) * mul;
+    int q = x / div;
+    return q + (x - q * div) * mul;
 }
 
-void _shaBlock(List<int> data, int start, List<int> k, mut List<int> w, mut List<int> state) {
+void _shaBlock(List<int> data, int start, int[] k, mut int[] w, mut int[] state, byte[] table) {
     int i = 0;
     while (i < 16) {
         int at = start + i * 4;
@@ -54,9 +59,9 @@ void _shaBlock(List<int> data, int start, List<int> k, mut List<int> w, mut List
     }
     while (i < 64) {
         int x = w[i - 15];
-        int s0 = _shaXor(_shaXor(_shaRotr(x, 128, 33554432), _shaRotr(x, 262144, 16384)), x / 8);
+        int s0 = _shaXor(_shaXor(_shaRotr(x, 128, 33554432), _shaRotr(x, 262144, 16384), table), x / 8, table);
         int y = w[i - 2];
-        int s1 = _shaXor(_shaXor(_shaRotr(y, 131072, 32768), _shaRotr(y, 524288, 8192)), y / 1024);
+        int s1 = _shaXor(_shaXor(_shaRotr(y, 131072, 32768), _shaRotr(y, 524288, 8192), table), y / 1024, table);
         w[i] = _shaAdd(_shaAdd(w[i - 16], s0), _shaAdd(w[i - 7], s1));
         i = i + 1;
     }
@@ -70,11 +75,11 @@ void _shaBlock(List<int> data, int start, List<int> k, mut List<int> w, mut List
     int h = state[7];
     i = 0;
     while (i < 64) {
-        int s1 = _shaXor(_shaXor(_shaRotr(e, 64, 67108864), _shaRotr(e, 2048, 2097152)), _shaRotr(e, 33554432, 128));
-        int ch = _shaXor(_shaAnd(e, f), _shaAnd(_shaNot(e), g));
+        int s1 = _shaXor(_shaXor(_shaRotr(e, 64, 67108864), _shaRotr(e, 2048, 2097152), table), _shaRotr(e, 33554432, 128), table);
+        int ch = _shaXor(_shaAnd(e, f, table), _shaAnd(_shaNot(e), g, table), table);
         int t1 = _shaAdd(_shaAdd(_shaAdd(_shaAdd(h, s1), ch), k[i]), w[i]);
-        int s0 = _shaXor(_shaXor(_shaRotr(a, 4, 1073741824), _shaRotr(a, 8192, 524288)), _shaRotr(a, 4194304, 1024));
-        int maj = _shaXor(_shaAnd(a, b), _shaAnd(c, _shaXor(a, b)));
+        int s0 = _shaXor(_shaXor(_shaRotr(a, 4, 1073741824), _shaRotr(a, 8192, 524288), table), _shaRotr(a, 4194304, 1024), table);
+        int maj = _shaXor(_shaAnd(a, b, table), _shaAnd(c, _shaXor(a, b, table), table), table);
         int t2 = _shaAdd(s0, maj);
         h = g;
         g = f;
@@ -96,8 +101,8 @@ void _shaBlock(List<int> data, int start, List<int> k, mut List<int> w, mut List
     state[7] = _shaAdd(state[7], h);
 }
 
-List<int> sha256Range(List<int> data, int start, int length) {
-    List<int> k = [
+List<int> sha256RangeWithTable(List<int> data, int start, int length, byte[] table) {
+    int[] k = {
         1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
         3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
         3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
@@ -106,29 +111,36 @@ List<int> sha256Range(List<int> data, int start, int length) {
         2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
         430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
         1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
-    ];
-    List<int> state = [
-        1779033703, 3144134277, 1013904242, 2773480762,
-        1359893119, 2600822924, 528734635, 1541459225
-    ];
-    List<int> w = [];
+    };
+    int[] state = new int[8];
+    state[0] = 1779033703;
+    state[1] = 3144134277;
+    state[2] = 1013904242;
+    state[3] = 2773480762;
+    state[4] = 1359893119;
+    state[5] = 2600822924;
+    state[6] = 528734635;
+    state[7] = 1541459225;
+    int[] w = new int[64];
     int i = 0;
     while (i < 64) {
-        w.add(0);
+        w[i] = 0;
         i = i + 1;
     }
     int full = length / 64;
     i = 0;
     while (i < full) {
-        _shaBlock(data, start + i * 64, k, w, state);
+        _shaBlock(data, start + i * 64, k, w, state, table);
         i = i + 1;
     }
     int rem = length % 64;
     int padLen = 64;
     if (rem >= 56) { padLen = 128; }
     List<int> tail = [];
-    while (tail.length < padLen) {
+    int t = 0;
+    while (t < padLen) {
         tail.add(0);
+        t = t + 1;
     }
     i = 0;
     while (i < rem) {
@@ -143,9 +155,9 @@ List<int> sha256Range(List<int> data, int start, int length) {
         bits = bits / 256;
         i = i + 1;
     }
-    _shaBlock(tail, 0, k, w, state);
+    _shaBlock(tail, 0, k, w, state, table);
     if (padLen == 128) {
-        _shaBlock(tail, 64, k, w, state);
+        _shaBlock(tail, 64, k, w, state, table);
     }
     List<int> out = [];
     i = 0;
@@ -158,6 +170,12 @@ List<int> sha256Range(List<int> data, int start, int length) {
         i = i + 1;
     }
     return out;
+}
+
+List<int> sha256Range(List<int> data, int start, int length) {
+    byte[] table = new byte[65536];
+    sha256FillXorTable(table);
+    return sha256RangeWithTable(data, start, length, table);
 }
 
 List<int> sha256Bytes(List<int> data) {
