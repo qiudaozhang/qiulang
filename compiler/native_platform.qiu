@@ -298,11 +298,14 @@ void _emitNativeWrite(mut Asm a, NativeRuntime rt) {
     asmRet(a);
 }
 
-void _emitNativeWithFile(mut Asm a, NativeRuntime rt, int transfer, int payloadSize) {
+void _emitNativeWithFile(mut Asm a, NativeRuntime rt, int transfer, int payloadSize, bool logOutput) {
     // Scope at 0, guard at 24, callback arguments at 56. The first two
     // callback arguments are handle and mode, followed by the original
     // buffer descriptors and result pointer.
-    int saved = _alignNative16(72 + payloadSize);
+    // Log callbacks borrow a second scope for stdout. Only the input is closed.
+    int output = 72 + payloadSize;
+    int saved = _alignNative16(output);
+    if (logOutput) { saved = _alignNative16(output + 24); }
     int frame = saved + 48;
     List<int> regs = _regs5(19, saved, 20, saved + 8, 21, saved + 16, 22, saved + 24, 23, saved + 32);
     asmSaveFrame(a, frame, regs, saved + 40);
@@ -367,7 +370,16 @@ void _emitNativeWithFile(mut Asm a, NativeRuntime rt, int transfer, int payloadS
     asmBl(a, rt.pushGuard);
     asmAddImm(a, 0, regSP(), 0);
     asmStrImm(a, 0, regSP(), 56);
-    asmStrImm(a, 20, regSP(), 64);
+    if (logOutput) {
+        asmMovImm(a, 0, 1);
+        asmStrImm(a, 0, regSP(), output);
+        asmStrImm(a, 31, regSP(), output + 8);
+        asmStrImm(a, 31, regSP(), output + 16);
+        asmAddImmWide(a, 0, regSP(), output);
+        asmStrImm(a, 0, regSP(), 64);
+    } else {
+        asmStrImm(a, 20, regSP(), 64);
+    }
     int off = 0;
     while (off < payloadSize) {
         asmLdrImm(a, 0, 19, 32 + off);
@@ -414,18 +426,22 @@ String emitNativeDeclarations(mut Asm a, NativeRuntime rt, List<IrFunction> decl
                     if (name == "now") {
                         _emitNativeNow(a, rt);
                     } else {
-                        if (name == "@files_withFile" || name == "@files_withBytes") {
+                        if (name == "@files_withFile" || name == "@files_withBytes" || name == "@files_withLog") {
                             String callback = "@files_transfer";
                             int payload = 24 + 8; // String and result pointer
                             if (name == "@files_withBytes") {
                                 callback = "@files_transferBytes";
                                 payload = 2 * 24 + 8; // two byte slices and result pointer
                             }
+                            if (name == "@files_withLog") {
+                                callback = "@files_transferLog";
+                                payload = 8; // Result<bool> pointer
+                            }
                             if (!labels.containsKey(callback)) {
                                 return "native 回调目标 " + callback + " 不在可达函数中";
                             }
                             int transfer = labels[callback];
-                            _emitNativeWithFile(a, rt, transfer, payload);
+                            _emitNativeWithFile(a, rt, transfer, payload, name == "@files_withLog");
                         } else {
                             if (name == "@files_read") {
                                 _emitNativeRead(a, rt);

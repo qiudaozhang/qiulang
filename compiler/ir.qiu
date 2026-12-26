@@ -2619,6 +2619,8 @@ List<IrCallback> defaultIrCallbacks() {
     List<String> b = [];
     b.add("@files_transferBytes");
     out.add(IrCallback("@files_withBytes", b));
+    List<String> log = ["@files_transferLog"];
+    out.add(IrCallback("@files_withLog", log));
     return out;
 }
 

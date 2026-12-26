@@ -13,7 +13,8 @@
 采集新样本需要 Git 和 Python 3.9 以上的标准库。采集器仅供开发测量使用，构建、发布、自举和读取报告均可独立运行。请在同一机器、相同电源设置下串行对比，并记录系统版本。完整测量包含多轮编译器自编译，耗时较长。
 
 ```sh
-./ql build compiler/cli_dump.qiu -o ./ql-stage2
+./ql build compiler/bootstrap_tool.qiu -o ./ql-bootstrap
+./ql-bootstrap selfcheck --out ./ql-stage2
 python3 benchmarks/measure.py --compiler ./ql-stage2 > samples.csv
 ./ql run benchmarks/report.qiu -- samples.csv
 python3 -B benchmarks/test_measure.py
@@ -70,3 +71,40 @@ python3 -B benchmarks/test_measure.py
 - 入口读取一次、解析两次，前后相同。
 - 28 个依赖各从读取两次、解析两次变为读取一次、解析一次。总读取次数从 57 降至 29，总解析次数从 58 降至 30。
 - 去掉计数行后，两个版本输出的 7 个测试名称、顺序和汇总完全一致。
+
+## 失败日志内存
+
+在 macOS 26.7.3 arm64 上运行 `python3 -B benchmarks/logs.py <7.2编译器> <7.3编译器>`。两个编译器分别由 `a88017c` 和 7.3 工作树的 `selfcheck --out` 生成。每项运行一次，[原始数据](logs-darwin-arm64.csv) 包含可执行文件摘要和峰值字节数。
+
+| 失败测试的标准输出 | 7.2 峰值 RSS | 7.3 峰值 RSS |
+| --- | ---: | ---: |
+| 1 MiB | 36.4 MiB | 35.6 MiB |
+| 64 MiB | 99.4 MiB | 35.6 MiB |
+
+[测量脚本](logs.py) 生成临时测试文件，重复打印包含换行的 16 KiB 记录，以一次断言失败触发回放，再执行一个通过的测试。脚本使用 `wait4` 记录 `ql test` 的峰值 RSS，并逐条核对输出、缩进、标准错误、后续测试和退出码。磁盘上的临时文件仍随日志量增长。
+
+发布工具的精确比较另设每个输出流 64 KiB 的上限。用输出 1 MiB 和 64 MiB 的临时命令验证时，两次均明确报告超限和实际字节数。此上限不适用于直接运行 `ql test` 时的失败日志回放。
+
+## 分配统计
+
+用本地自检生成的开发版编译器采集。以下命令使用固定的 7.2 输入，省略 `--root` 则检查当前工作树。
+
+```sh
+src=$(mktemp -d)
+git archive a88017c compiler std runtime tests examples | tar -x -C "$src"
+python3 -B benchmarks/allocations.py /path/to/verified --root "$src"
+```
+
+脚本先编译 [buckets.qiu](buckets.qiu)，验证默认输出、原统计格式与区间边界，再分别采样三个命令各一次。单独诊断可用 `QIU_MEMORY_TEST=profile /path/to/verified check compiler/cli_dump.qiu`。只给被测命令设置该变量，自举工具要求干净环境。
+
+- `peak` 是同时存活的分配数峰值，`peak_bytes` 是同时存活的请求字节峰值。两者可能在不同时刻出现。请求字节不含分配器头部、取整和空闲缓存。
+- `b0_32` 至 `b1025_plus` 是五个互斥区间的累计成功分配次数，包含复用，总和应等于 `allocations`。次数占比不能直接解释为峰值内存占比。
+- `peak_rss_bytes` 来自系统的进程峰值常驻内存。统计模式增加运行开销，耗时仅供定位，正式性能比较继续用无统计模式的多轮基准。
+
+[macOS arm64 单次采样](allocations-darwin-arm64.csv) 使用上述固定输入。
+
+| 命令 | ≤64 字节的分配次数占比 | 存活请求峰值 MiB | 峰值 RSS MiB |
+| --- | ---: | ---: | ---: |
+| `check examples/hello.qiu` | 93.02% | 0.51 | 26.66 |
+| `check compiler/cli_dump.qiu` | 90.09% | 78.09 | 2540.25 |
+| `test compiler/cli_test.qiu` | 90.36% | 80.12 | 2360.86 |

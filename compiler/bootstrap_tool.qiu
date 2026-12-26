@@ -196,13 +196,18 @@ RunResult _run(mut Tool t, String program, List<String> commandArgs) {
     byte[] payload = new byte[hostArgsLength(commandArgs)];
     hostArgsFill(payload, commandArgs);
     int status = hostRun(program, payload, 1, outPath, errPath);
-    List<int> outData = _readFileList(outPath);
-    List<int> errData = _readFileList(errPath);
-    String out = "";
-    String err = "";
-    if (outData.length > 0) { out = _listText(outData); }
-    if (errData.length > 0) { err = _listText(errData); }
-    return RunResult(status, out, err);
+    // These are exact protocol comparisons. Never treat a partial capture as
+    // a match, even if the child exited with the expected failure status.
+    if (status < 0) { return RunResult(status, "", "cannot launch " + program); }
+    Result<String> out = readFileLimited(outPath, 65536);
+    Result<String> err = readFileLimited(errPath, 65536);
+    if (!out.ok || !err.ok) {
+        String detail = "capture failed (child status " + status + ")";
+        if (!out.ok) { detail = detail + "\nstdout: " + out.error; }
+        if (!err.ok) { detail = detail + "\nstderr: " + err.error; }
+        return RunResult(-1, out.value, detail);
+    }
+    return RunResult(status, out.value, err.value);
 }
 
 String _commandFailure(String label, RunResult r) {
@@ -461,13 +466,22 @@ class GenerationResult {
 // rebuilds it with stage 2 (stage 3). Both outputs stay in the work directory.
 GenerationResult _buildGenerations(mut Tool t, String compiler, String target, bool keepOutput) {
     List<int> none = [];
+    // The published compiler predates the log callback. Build a small driver
+    // that only reaches emit-exe, then compare two full compiler generations.
+    String seed = _workFile(t, "ql-seed");
+    List<String> seedArgs = ["emit-exe", "compiler/seed.qiu", "--target", target, "-o", seed];
+    RunResult bridge = _run(t, compiler, seedArgs);
+    if (bridge.status != 0 || bridge.out != "" || bridge.err != "") {
+        _fail(_commandFailure("build seed (" + compiler + ")", bridge));
+        return GenerationResult(false, "", "", "", 0, none);
+    }
     String stage2 = _workFile(t, "ql-stage2");
     String stage3 = _workFile(t, "ql-stage3");
     String source = "compiler/cli_dump.qiu";
     List<String> args2 = ["emit-exe", source, "--target", target, "-o", stage2];
-    RunResult r1 = _run(t, compiler, args2);
+    RunResult r1 = _run(t, seed, args2);
     if (r1.status != 0 || r1.out != "" || r1.err != "") {
-        _fail(_commandFailure("generation 2 (" + compiler + ")", r1));
+        _fail(_commandFailure("generation 2 (" + seed + ")", r1));
         return GenerationResult(false, "", "", "", 0, none);
     }
     List<String> args3 = ["emit-exe", source, "--target", target, "-o", stage3];
@@ -741,6 +755,28 @@ bool _checkTestModules(mut Tool t, String compiler) {
     return true;
 }
 
+bool _checkTestLogs(mut Tool t, String compiler) {
+    String path = _workFile(t, "log_test.qiu");
+    // First byte of 秋 at offset 16383. Follow it with a second long line.
+    String src = "import std.test;\nvoid testLog() {\n" +
+        "String x = \"x\"; while (x.byteLength < 16384) { x = x + x; }\n" +
+        "println(\"\\n\" + x.byteSlice(0, 16382) + \"秋浪\\n\\n\" + x + x + \"\\n\\n\");\n" +
+        "fail(\"stderr\\n\\n\"); }\nvoid testNext() {}\n";
+    Result<bool> wrote = writeFile(path, src);
+    if (!wrote.ok) { _fail("cannot write log fixture"); return false; }
+    String x = "x";
+    while (x.byteLength < 16384) { x = x + x; }
+    String expected = "FAIL testLog\n  \n  " + x.byteSlice(0, 16382) + "秋浪\n  \n  " +
+        x + x + "\n  stderr\nPASS testNext\n1 passed, 1 failed\n";
+    List<String> command = ["test", path];
+    RunResult r = _run(t, compiler, command);
+    if (r.status != 1 || r.out != expected || r.err != "") {
+        _fail(_commandFailure("streamed test output", r));
+        return false;
+    }
+    return true;
+}
+
 bool _runCLIChecks(mut Tool t, String compiler) {
     String allStd = _workFile(t, "all_std.qiu");
     String stdSource = "import std.args;\nimport std.arrays;\nimport std.diagnostics;\n" +
@@ -817,6 +853,8 @@ bool _runCLIChecks(mut Tool t, String compiler) {
     println("PASS test runner failures");
     if (!_checkTestModules(t, compiler)) { return false; }
     println("PASS test module order, private names and entry diagnostics");
+    if (!_checkTestLogs(t, compiler)) { return false; }
+    println("PASS streamed test logs");
     return true;
 }
 

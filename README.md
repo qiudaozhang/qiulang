@@ -34,18 +34,15 @@ cp bootstrap/ql-darwin-arm64 ./ql   # 按宿主选择已发布引导二进制
 
 `check` 执行词法、语法、类型与借用检查以及 IR 验证，不启动外部进程。`emit-ir` 输出已验证的中间表示。`emit-exe` 和 `build` 直接写出可执行文件：macOS arm64 为 Mach-O，Linux arm64 和 x86-64 为静态 ELF；`run` 生成临时可执行文件并执行。原生构建路径不调用 C 编译器、汇编器、系统链接器或签名工具。`build` 默认在当前目录生成同名可执行文件，成功后会替换已有的同名可执行文件。`--release` 仍被接受；原生后端目前不区分优化级别。分发时只需将产物复制到兼容架构和内核的机器；Linux 静态产物不依赖 libc 或动态加载器，无需安装 Go、JVM 或秋浪编译器。
 
-编译器和测试/发布驱动本身也已由秋浪实现。用引导编译器构建 [`bootstrap_tool.qiu`](compiler/bootstrap_tool.qiu) 后，可以校验发布校验值、自检当前源码、重建第二代/第三代并运行完整测试：
+仓库中的引导编译器早于流式日志接口。开发版通过 [seed.qiu](compiler/seed.qiu) 过渡，以下命令生成支持新接口的 `./ql-stage2` 并运行完整测试。
 
 ```sh
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify
-./ql-bootstrap selfcheck
-./ql-bootstrap rebuild
-./ql-bootstrap test
-./ql-bootstrap all
+./ql-bootstrap selfcheck --out ./ql-stage2
 ```
 
-`selfcheck` 用于日常开发：用上一版编译器（默认 `bootstrap/` 中当前宿主的引导编译器）编译当前源码，逐字节比较第二代与第三代并显示新摘要，再用第二代执行完整测试套件；它不要求与已发布的 `SHA256SUMS` 匹配，默认只写临时目录，`--out` 可在比较和测试都通过后保留第二代。`verify`、`rebuild` 和 `all` 仍保持发布复验语义：`rebuild` 额外要求重建结果与清单校验值一致，`all` 依次校验清单、重建并比较两代、用第二代运行完整测试。
+`selfcheck` 用于日常开发：用上一版编译器构建过渡工具，再由它编译当前源码，逐字节比较第二代与第三代并显示新摘要，再用第二代执行完整测试套件；它不要求与已发布的 `SHA256SUMS` 匹配，默认只写临时目录，`--out` 可在比较和测试都通过后保留第二代。`verify`、`rebuild` 和 `all` 仍保持发布复验语义：`rebuild` 额外要求重建结果与清单校验值一致，`all` 依次校验清单、重建并比较两代、用第二代运行完整测试。
 
 `emit-c`、磁盘缓存和 `cache` 子命令属于已归档的 Go 工具链。秋浪 CLI 为兼容仍解析 `--cache-dir`/`--cache-stats`，但每次执行完整检查，不读写缓存；`emit-c` 和 `cache` 子命令会报告当前不可用。
 
@@ -138,6 +135,8 @@ PASS testParseInt
 
 `ql test` 把按测试名分发的 `main` 追加在原源码末尾，原文件的行列和诊断不变；发现测试后，编译器只重新解析追加了入口函数的文件，复用本次加载的本地模块、标准库和集合运行时。整套测试编译一次，然后逐个执行。macOS arm64、Linux arm64 和 Linux x86-64 宿主直接使用原生后端生成临时可执行文件，不启动外部进程。`--release`、`--cache-dir` 和 `--cache-stats` 仍被参数解析器接受，但当前秋浪编译器不读写磁盘缓存。
 
+开发版逐块输出失败日志，保留超长行、跨块 UTF-8 和内部空行，去掉每个流末尾多余的换行。临时日志仍占用磁盘。发布工具检查子命令时，每个输出流最多接受 64 KiB；超限或读取失败会明确报错，避免把不完整的输出当作通过。
+
 ## 编译器重写
 
 编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成全部阶段，并提供秋浪实现的引导校验、发布清单生成和完整测试驱动；旧 Go 差分对照测试已归档，仅用于追溯实现来源。
@@ -148,7 +147,7 @@ PASS testParseInt
 
 [类型与借用检查器](compiler/checker.qiu) 消费已解析模块的扁平 AST。`checkModules` 检查模块列表，`checkSource`/`checkBytes` 词法、解析并检查单文件，返回 `CheckResult`；成功后 `CheckedProgram` 保存每个模块每个节点的表达式类型、解析目标、借用根和只读/共享/字节数组标志，以及已检查函数体顺序、具体类型定义顺序、受管类型和原生声明。检查覆盖类型模式与参数数量、值类型循环和展开限制、入口 `main`、缺失返回路径、类字段/构造、数组字面量与 `new`、`String()` 与字符串 UTF-8 字面量、整数范围、`shared` 仅类类型和只读别名、类/容器/数组的 `mut` 借用、调用期间持续到后续实参求值结束的根借用冲突及关联位置、集合字面量与下标/方法、`List`/`Map` 运行时泛型实例化和容器存储操作；没有加载集合运行时模块时仍检查调用方集合类型。与 Go 一致，泛型函数模板只在实例化时检查函数体，泛型类字段在具体类型使用时解析并检查。模块私有名称按 `ModuleInput.prefix` 限定，诊断按报告模块去除前缀并保留 `注：...` 关联位置。见[秋浪检查测试](compiler/checker_test.qiu)、[Go 差分测试](legacy/go/checker_rewrite_test.go) 和[差分输出工具](compiler/checker_dump.qiu)。为准确报告容器下标键错误，AST 的 `Index` 节点还保留右方括号的结束位置。
 
-[中间表示](compiler/ir.qiu) 消费 `CheckedProgram` 和每个检查函数体独立的节点类型/目标标注，构造结构化的 `IrProgram`、`IrFunction`、`IrInstr` 和 `IrClass`。构造过程按 Go 前端相同的求值顺序生成临时槽、受检算术、字符串/数组/类/集合/共享对象指令、清理栈和逐字段源码位置；为支持精确位置，[AST](compiler/ast.qiu) 节点额外记录结束 token、括号、条件右括号和 `else` 位置。模块私有名称在变量、参数、字段和函数名上按模块前缀限定。`buildIR` 为全部已检查函数（含不可达函数和具体泛型实例）生成 IR，并在返回前调用 `verifyProgramIR`；`verifyFunctionIR` 镜像 Go 校验器的槽位类型、借用冲突、临时值顺序、清理栈计数、数组下标来源、集合存储运算、字符串字面量与全部控制流规则。`reachableIR` 从入口沿 `call` 指令和显式原生回调表计算可达闭包并报告缺失声明、缺少函数体或回调来源错误；`defaultIrCallbacks` 保留 `@files_withFile -> @files_transfer` 和 `@files_withBytes -> @files_transferBytes`。`dumpIR` 输出与 `ql emit-ir` 逐字节一致的文本，包括原生声明和全部不可达函数。字符串字面量使用 Go 风格解码和规范化转义，Unicode 可打印判定使用由 Go 1.27.1 生成的区间表。见[秋浪中间表示测试](compiler/ir_test.qiu)、[Go 对照测试](legacy/go/ir_rewrite_test.go) 和[差分输出工具](compiler/ir_dump.qiu)（`--reach` 输出可达函数集合）。
+[中间表示](compiler/ir.qiu) 消费 `CheckedProgram` 和每个检查函数体独立的节点类型/目标标注，构造结构化的 `IrProgram`、`IrFunction`、`IrInstr` 和 `IrClass`。构造过程按 Go 前端相同的求值顺序生成临时槽、受检算术、字符串/数组/类/集合/共享对象指令、清理栈和逐字段源码位置；为支持精确位置，[AST](compiler/ast.qiu) 节点额外记录结束 token、括号、条件右括号和 `else` 位置。模块私有名称在变量、参数、字段和函数名上按模块前缀限定。`buildIR` 为全部已检查函数（含不可达函数和具体泛型实例）生成 IR，并在返回前调用 `verifyProgramIR`；`verifyFunctionIR` 镜像 Go 校验器的槽位类型、借用冲突、临时值顺序、清理栈计数、数组下标来源、集合存储运算、字符串字面量与全部控制流规则。`reachableIR` 从入口沿 `call` 指令和显式原生回调表计算可达闭包并报告缺失声明、缺少函数体或回调来源错误；`defaultIrCallbacks` 保留 `@files_withFile -> @files_transfer`、`@files_withBytes -> @files_transferBytes` 和 `@files_withLog -> @files_transferLog`。`dumpIR` 输出与 `ql emit-ir` 逐字节一致的文本，包括原生声明和全部不可达函数。字符串字面量使用 Go 风格解码和规范化转义，Unicode 可打印判定使用由 Go 1.27.1 生成的区间表。见[秋浪中间表示测试](compiler/ir_test.qiu)、[Go 对照测试](legacy/go/ir_rewrite_test.go) 和[差分输出工具](compiler/ir_dump.qiu)（`--reach` 输出可达函数集合）。
 
 [机器码生成](compiler/native_codegen.qiu) 消费已验证 `IrProgram` 并按 `main` 可达性裁剪（复用 `reachableIR` 与原生回调表），为 `darwin/arm64`、`linux/arm64` 和 `linux/amd64` 构造与 Go 后端逐字节一致的已解析机器码镜像。[native_state.qiu](compiler/native_state.qiu)、[native_asm.qiu](compiler/native_asm.qiu) 和 [native_x86.qiu](compiler/native_x86.qiu) 实现 AArch64 指令编码、分支与 ADRP/ADD 标签地址修正、字符串池与重定位记录，以及把同一 AArch64 形态降级翻译到 x86-64（内存寄存器文件、Linux 系统调用桥和物理入口）；[native_runtime.qiu](compiler/native_runtime.qiu)、[native_runtime_ops.qiu](compiler/native_runtime_ops.qiu) 和 [native_platform.qiu](compiler/native_platform.qiu) 生成系统调用、分配器、清理栈、统计、字符串、数组、哈希、环境变量以及文件/时钟/参数/诊断平台助手；共享分配器在运行时状态中维护 16 KiB 单页空闲链表，复用已释放的单页块并清零新分配的载荷，同时保持分配/保留/存活/峰值计数、测试限制和故障注入语义；[native_types.qiu](compiler/native_types.qiu) 计算类型布局并生成 keep/retain/drop/release 与集合清理助手；[native_lower.qiu](compiler/native_lower.qiu) 规划栈帧、参数区、临时清理槽与 scratch 区，并降低全部 IR 指令（受检算术、调用、控制流、字符串、数组、类、集合、`shared`、诊断和清理）。`native_dump` 差分工具输出目标、AArch64 字流或 x86-64 代码/只读数据、字符串符号与重定位、分支/字符串修正、函数符号地址和入口。见[秋浪机器码测试](compiler/native_test.qiu)、[Go 差分测试](legacy/go/native_rewrite_test.go) 和[差分输出工具](compiler/native_dump.qiu)。
 
@@ -162,10 +161,8 @@ PASS testParseInt
 cp bootstrap/ql-darwin-arm64 ./ql
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify
-./ql-bootstrap selfcheck
-./ql-bootstrap rebuild
-./ql-bootstrap test --compiler ./ql
-./ql-bootstrap all
+./ql-bootstrap selfcheck --out ./ql-stage2
+./ql-bootstrap test --compiler ./ql-stage2
 ```
 
 ## 查看编译过程
@@ -182,11 +179,11 @@ cp bootstrap/ql-darwin-arm64 ./ql
 
 用 `./ql emit-ir examples/memory.qiu` 查看[共享对象示例](examples/memory.qiu)。`shared.new` 把类值复制到带引用计数的共享盒，`shared.alias` 复用已有共享盒并增加引用，随后由 `shared.guard` 在当前作用域登记清理。来源表达式的临时值在登记前释放；共享绑定及其字段保持只读，可复制为普通值后修改。
 
-用 `./ql emit-ir examples/stdlib.qiu` 可以查看标准库的原生声明和调用。`native` 标出由原生平台层实现的 `_withFile`、`_withBytes`、`_read`、`_write`、`_writeBytes` 和 `now`；`call` 记录调用位置，原生调用携带源码行号参数用于运行时诊断，普通函数调用不追加。所有具有秋浪函数体的函数（包括调用这些原生声明的标准库包装函数）都生成 `func` 形式的 IR 并通过校验器，`emit-ir` 不再输出 `legacy`。
+用 `./ql emit-ir examples/stdlib.qiu` 可以查看标准库的原生声明和调用。`native` 标出由原生平台层实现的 `_withFile`、`_withBytes`、`_withLog`、`_read`、`_write`、`_writeBytes` 和 `now`；`call` 记录调用位置，原生调用携带源码行号参数用于运行时诊断，普通函数调用不追加。所有具有秋浪函数体的函数（包括调用这些原生声明的标准库包装函数）都生成 `func` 形式的 IR 并通过校验器，`emit-ir` 不再输出 `legacy`。
 
 编译器总是先为所有函数和泛型实例生成并验证 IR，因此不可达函数里的类型错误、非法借用、只读写入、shared 错误和泛型实例化错误仍会保留原有诊断及源码位置。验证完成后，从 `main` 沿 IR 中的 `call` 指令和显式记录的原生回调表计算可达闭包；每条调用边都会考虑，包括位于不会执行的分支中的调用。
 
-`emit-ir` 保留全部已验证的函数、具体泛型实例和已导入的原生声明，方便检查完整程序。原生后端只生成从 `main` 可达的秋浪函数及对应原生实现；未调用的普通函数、`@runtime_*` 泛型实例、标准库函数和原生模块不会进入最终镜像。`id<int>` 与 `id<String>` 按完整内部名称分别裁剪；原生文件适配层通过集中维护的回调表记录 `@files_withFile -> @files_transfer` 和 `@files_withBytes -> @files_transferBytes` 这两条在 IR 中不可见的同步调用，并继续遍历回调的全部传递依赖。`darwin/arm64`、`linux/arm64` 和 `linux/amd64` 的 `run`/`build` 都使用同一可达集合交给原生后端。旧 Go 工具链的 `emit-c` 差分输出和缓存实现已归档，当前工具链不生成 C。
+`emit-ir` 保留全部已验证的函数、具体泛型实例和已导入的原生声明，方便检查完整程序。原生后端只生成从 `main` 可达的秋浪函数及对应原生实现；未调用的普通函数、`@runtime_*` 泛型实例、标准库函数和原生模块不会进入最终镜像。`id<int>` 与 `id<String>` 按完整内部名称分别裁剪；原生文件适配层通过集中维护的回调表记录 `@files_withFile -> @files_transfer`、`@files_withBytes -> @files_transferBytes` 和 `@files_withLog -> @files_transferLog` 这三条在 IR 中不可见的同步调用，并继续遍历回调的全部传递依赖。`darwin/arm64`、`linux/arm64` 和 `linux/amd64` 的 `run`/`build` 都使用同一可达集合交给原生后端。旧 Go 工具链的 `emit-c` 差分输出和缓存实现已归档，当前工具链不生成 C。
 
 `emit-ir` 只输出检查结果，不启动系统编译器。`check`、`emit-ir` 和原生后端都使用同一条 IR 路径。当前工具链不提供 `emit-c`；相关旧生成器仅保留在归档的 Go 工具链中。
 
@@ -443,6 +440,8 @@ cp bootstrap/ql-darwin-arm64 ./ql
 
 ### 二进制文件
 
+开发版的 `readFileLimited(path, maxBytes)` 返回 `Result<String>`，按字节限制完整文本，超限、非法 UTF-8 和读取失败都会报告错误。`printIndentedFile(path)` 返回 `Result<bool>`，按原始字节分块缩进输出，成功时的布尔值表示是否实际输出了内容。
+
 导入 `std.files` 后，可以直接用 `byte[]` 读写包含 NUL、非法 UTF-8 或任意其他字节的文件。路径仍使用 `String`，不能为空或包含 NUL。
 
 | 调用 | 返回值 | 行为 |
@@ -522,15 +521,12 @@ void main() {
 cp bootstrap/ql-darwin-arm64 ./ql
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify
-./ql-bootstrap selfcheck
-./ql-bootstrap rebuild
-./ql-bootstrap test
-./ql-bootstrap all
+./ql-bootstrap selfcheck --out ./ql-stage2
 ```
 
-`selfcheck` 面向开发：用上一版编译器（默认 `bootstrap/` 中当前宿主的引导编译器）编译当前源码得到第二代，再用第二代编译得到第三代，逐字节比较并显示新摘要，然后用第二代执行完整测试套件。它不检查 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，所以修改源码导致产物摘要变化时仍能用于提交前验证。默认只在临时目录写出产物；`--out` 仅在两代比较和完整测试都通过后原子写出，并拒绝覆盖发布引导产物或正在使用的编译器。
+`selfcheck` 面向开发：用上一版编译器构建过渡工具，再由它编译当前源码得到第二代，再用第二代编译得到第三代，逐字节比较并显示新摘要，然后用第二代执行完整测试套件。它不检查 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，所以修改源码导致产物摘要变化时仍能用于提交前验证。默认只在临时目录写出产物；`--out` 仅在两代比较和完整测试都通过后原子写出，并拒绝覆盖发布引导产物或正在使用的编译器。
 
-`all` 用于发布复验：先核对清单，再用引导编译器生成第二代、第二代生成第三代，逐字节比较两者并确认与发布校验值一致，最后用第二代执行完整测试。两代构建固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>` 和干净环境；工具会拒绝在 `QIU_MEMORY_TEST`、`QIU_TEST_LIMIT` 或 `QIU_IO_FAULT` 存在时执行自检或重建。
+`all` 用于发布复验：先核对清单，再通过过渡工具生成第二代、第二代生成第三代，逐字节比较两者并确认与发布校验值一致，最后用第二代执行完整测试。两代构建固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>` 和干净环境；工具会拒绝在 `QIU_MEMORY_TEST`、`QIU_TEST_LIMIT` 或 `QIU_IO_FAULT` 存在时执行自检或重建。
 
 当前完整测试由 [`compiler/bootstrap_tool.qiu`](compiler/bootstrap_tool.qiu) 驱动：
 

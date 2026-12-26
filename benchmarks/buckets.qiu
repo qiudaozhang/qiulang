@@ -1,0 +1,15 @@
+void take(int n) {
+    int[] data = new int[n];
+    println(data.length);
+}
+void main() {
+    take(4);
+    take(5);
+    take(8);
+    take(9);
+    take(32);
+    take(33);
+    take(128);
+    take(129);
+    take(4096);
+}

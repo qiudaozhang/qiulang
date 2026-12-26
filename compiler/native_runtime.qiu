@@ -186,6 +186,47 @@ void _emitNativeSyscallHelpers(mut Asm a, NativeRuntime rt) {
     asmRet(a);
 }
 
+void _skipUnlessProfiling(mut Asm a, int skip) {
+    asmLdrImm(a, 6, 28, stateStats());
+    asmCmpImm(a, 6, 2);
+    asmBCond(a, condNE(), skip);
+}
+
+// x7 holds the unrounded request. Header word 1 is free-list linkage
+// only after deallocation, so profiling needs no extra object space.
+void _profileAllocation(mut Asm a) {
+    int skip = asmNewLabel(a);
+    _skipUnlessProfiling(a, skip);
+    asmSubImm(a, 6, 22, 8);
+    asmStrImm(a, 7, 6, 0);
+    asmLdrImm(a, 6, 28, stateRequested());
+    asmAddReg(a, 6, 6, 7);
+    asmStrImm(a, 6, 28, stateRequested());
+    asmLdrImm(a, 8, 28, statePeakRequested());
+    int count = asmNewLabel(a);
+    asmCmpReg(a, 6, 8);
+    asmBCond(a, condLS(), count);
+    asmStrImm(a, 6, 28, statePeakRequested());
+    asmBind(a, count);
+    List<int> limits = [32, 64, 256, 1024];
+    int i = 0;
+    while (i <= limits.length) {
+        int next = asmNewLabel(a);
+        if (i < limits.length) {
+            asmCmpImm(a, 7, limits[i]);
+            asmBCond(a, condHI(), next);
+        }
+        int offset = stateBuckets() + i * 8;
+        asmLdrImm(a, 6, 28, offset);
+        asmAddImm(a, 6, 6, 1);
+        asmStrImm(a, 6, 28, offset);
+        asmB(a, skip);
+        asmBind(a, next);
+        i = i + 1;
+    }
+    asmBind(a, skip);
+}
+
 void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     // alloc(x0=count, x1=size, x2=line) -> x0=zeroed pointer
     asmBind(a, rt.alloc);
@@ -244,6 +285,7 @@ void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     asmMovReg(a, 22, 0);
     asmBind(a, obtained);
     asmMulReg(a, 7, 19, 20);
+    _profileAllocation(a);
     asmAddImm(a, 7, 7, 7);
     asmLsrImm(a, 7, 7, 3);
     asmMovReg(a, 6, 22);
@@ -279,6 +321,13 @@ void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     int large = asmNewLabel(a);
     asmCbz(a, 0, done);
     asmSubImm(a, 3, 0, 16);
+    int normalFree = asmNewLabel(a);
+    _skipUnlessProfiling(a, normalFree);
+    asmLdrImm(a, 4, 3, 8);
+    asmLdrImm(a, 6, 28, stateRequested());
+    asmSubReg(a, 6, 6, 4);
+    asmStrImm(a, 6, 28, stateRequested());
+    asmBind(a, normalFree);
     asmLdrImm(a, 1, 3, 0);
     asmLdrImm(a, 2, 28, stateLive());
     asmSubImm(a, 2, 2, 1);
@@ -396,6 +445,16 @@ void _emitNativeStatsHelpers(mut Asm a, NativeRuntime rt) {
     _runtimeStatLabel(a, rt, " retains=", stateRetains());
     _runtimeStatLabel(a, rt, " live=", stateLive());
     _runtimeStatLabel(a, rt, " peak=", statePeak());
+    int newline = asmNewLabel(a);
+    _skipUnlessProfiling(a, newline);
+    _runtimeStatLabel(a, rt, " live_bytes=", stateRequested());
+    _runtimeStatLabel(a, rt, " peak_bytes=", statePeakRequested());
+    _runtimeStatLabel(a, rt, " b0_32=", stateBuckets());
+    _runtimeStatLabel(a, rt, " b33_64=", stateBuckets() + 8);
+    _runtimeStatLabel(a, rt, " b65_256=", stateBuckets() + 16);
+    _runtimeStatLabel(a, rt, " b257_1024=", stateBuckets() + 24);
+    _runtimeStatLabel(a, rt, " b1025_plus=", stateBuckets() + 32);
+    asmBind(a, newline);
     asmLeaString(a, 1, "\n");
     asmMovImm(a, 2, 1);
     asmMovImm(a, 0, 2);
@@ -465,7 +524,7 @@ void emitNativeEntry(mut Asm a, NativeRuntime rt, int mainLabel) {
     asmStrImm(a, 30, regSP(), stateSize() + 8);
     asmAddImm(a, 28, regSP(), 0);
     int off = 0;
-    while (off < stateArgc()) {
+    while (off < stateSize()) {
         asmStrImm(a, regXZR(), 28, off);
         off = off + 8;
     }
@@ -477,8 +536,6 @@ void emitNativeEntry(mut Asm a, NativeRuntime rt, int mainLabel) {
     asmStrImm(a, 0, 28, stateArgc());
     asmStrImm(a, 1, 28, stateArgv());
     asmStrImm(a, 2, 28, stateEnv());
-    asmStrImm(a, regXZR(), 28, stateFree());
-    asmStrImm(a, regXZR(), 28, stateExitCode());
     asmMovImm(a, 0, -1);
     asmStrImm(a, 0, 28, stateLimit());
     asmMovReg(a, 0, 2);

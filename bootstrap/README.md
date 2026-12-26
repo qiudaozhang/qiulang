@@ -14,7 +14,7 @@
 
 ## 来源与信任
 
-- 引导编译器由 `compiler/cli_dump.qiu` 编译，输入为秋浪词法、语法、类型/借用检查、IR、机器码、链接和 CLI 的当前源码；编译器源码不依赖旧 Go 工具链。
+- 引导编译器由 `compiler/cli_dump.qiu` 编译，输入为秋浪词法、语法、类型/借用检查、IR、机器码、链接和 CLI 的发布时源码；编译器源码不依赖旧 Go 工具链。
 - 首次生成使用最后一版 Go 编译器，其源码和全部差分测试已归档到 [`legacy/go`](../legacy/go/README.md)，对应提交 `63f60f4`、Go `1.27.1`（`darwin/arm64`）。复现引导产物的命令为：
 
   ```sh
@@ -36,13 +36,15 @@
 cp bootstrap/ql-darwin-arm64 ./ql          # 按宿主选择 darwin/arm64 二进制
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify                       # 核对 bootstrap/SHA256SUMS
-./ql-bootstrap selfcheck                    # 当前源码两代比较 + 用第二代跑完整测试
+./ql-bootstrap selfcheck --out ./ql-stage2  # 开发源码两代比较 + 完整测试
+./ql-bootstrap test --compiler ./ql-stage2  # 单独复验候选编译器
+
+# 仅在源码与发布清单对应时运行
 ./ql-bootstrap rebuild                      # 第二代生成第三代、逐字节比较并核对清单
-./ql-bootstrap test --compiler ./ql         # 完整测试套件
 ./ql-bootstrap all                          # verify + rebuild + 用第二代跑完整测试
 ```
 
-`all` 会先用引导编译器写出第二代，再由第二代写出第三代，确认两份字节相同且校验值与清单一致，然后用第二代执行完整测试。测试包括：
+`all` 会先用引导编译器构建过渡工具，由它写出第二代，再由第二代写出第三代，确认两份字节相同且校验值与清单一致，然后用第二代执行完整测试。测试包括：
 
 - 11 个秋浪测试文件、62 个测试函数：词法器、语法器、检查器、IR、机器码、链接、CLI、语言运行时、标准库和文件/宿主接口；
 - 13 个示例的构建和运行输出，包括跨模块、参数转发和任意字节文件复制；
@@ -60,6 +62,12 @@ cmp /tmp/ql-stage2 /tmp/ql-stage3
 
 重建前请清除 `QIU_MEMORY_TEST`、`QIU_TEST_LIMIT` 和 `QIU_IO_FAULT`；工具检测到这些变量会拒绝执行，以免改变编译器运行时行为。秋浪编译器的输出不依赖时钟、`TZ` 或 `SOURCE_DATE_EPOCH`。
 
+## 新旧编译器衔接
+
+当前引导二进制还不识别 `@files_withLog`。构建工具会先用指定的编译器构建 [seed.qiu](../compiler/seed.qiu)。它只支持带显式目标的 `emit-exe`，不调用测试运行器，旧编译器可以通过可达性裁剪省去新回调。过渡工具生成完整第二代，再由第二代生成完整第三代，两份完整产物仍须逐字节一致。过渡工具在临时目录中自动清理。
+
+日常开发运行 `selfcheck --out ./ql-stage2`，使用 `./ql-stage2` 验证新功能。直接用旧引导文件编译当前 `cli_dump.qiu` 会因缺少日志回调支持而失败。`rebuild` 和 `all` 只用于对应清单的发布源码。历史 Go 复现命令也需要使用对应的发布源码。
+
 ## 日常开发自检
 
 修改编译器源码后，用同一份引导编译器做两代构建、逐字节比较并运行完整测试套件：
@@ -68,7 +76,7 @@ cmp /tmp/ql-stage2 /tmp/ql-stage3
 ./ql-bootstrap selfcheck [--compiler 上一版编译器] [--out 输出路径]
 ```
 
-`selfcheck` 用上一版编译器（默认 `bootstrap/` 中当前宿主的引导二进制）编译当前源码得到第二代，再用第二代编译当前源码得到第三代；两份产物逐字节一致时输出新摘要，然后用第二代执行完整测试套件。它不读取 `bootstrap/SHA256SUMS`，因此源码改动导致产物摘要变化时仍能通过，适合提交前确认当前改动可以稳定自举且测试通过。默认只在临时目录写入产物；`--out` 可选保留第二代，且只有两代比较和完整测试都通过后才原子替换输出。自检不会修改 `bootstrap/` 下的发布产物；`verify`、`rebuild` 和 `all` 仍用于发布复验并强制核对 `SHA256SUMS`。
+`selfcheck` 通过过渡工具编译当前源码得到第二代，再用第二代编译当前源码得到第三代；两份产物逐字节一致时输出新摘要，然后用第二代执行完整测试套件。它不读取 `bootstrap/SHA256SUMS`，因此源码改动导致产物摘要变化时仍能通过，适合提交前确认当前改动可以稳定自举且测试通过。默认只在临时目录写入产物；`--out` 可选保留第二代，且只有两代比较和完整测试都通过后才原子替换输出。自检不会修改 `bootstrap/` 下的发布产物；`verify`、`rebuild` 和 `all` 仍用于发布复验并强制核对 `SHA256SUMS`。
 
 ### 仅用源码和外部编译器复验
 

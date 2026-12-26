@@ -876,7 +876,11 @@ void emitNativeEnvHelpers(mut Asm a, NativeRuntime rt) {
     asmMovReg(a, 2, 22);
     asmBl(a, prefix);
     asmCbz(a, 0, faultCheck);
-    asmMovImm(a, 0, 1);
+    asmAddImm(a, 0, 22, 16);
+    asmLeaString(a, 1, "profile");
+    asmMovImm(a, 2, 7);
+    asmBl(a, rt.envEq);
+    asmAddImm(a, 0, 0, 1);
     asmStrImm(a, 0, 28, stateStats());
     asmBind(a, faultCheck);
     asmLeaString(a, 0, "QIU_IO_FAULT=");

@@ -182,3 +182,99 @@ Result<bool> appendBytes(String path, byte[] data) {
     Result<int> result = _runBytes(path, 2, unused, data);
     return Result(result.ok, result.ok, result.error);
 }
+
+// Read text for callers that must compare the whole value. An oversized file
+// is an error, never a successful prefix. readBytes counts excess in chunks.
+Result<String> readFileLimited(String path, int limit) {
+    if (limit < 0) { return failure("", "invalid byte limit"); }
+    byte[] data = new byte[limit];
+    Result<int> read = readBytes(path, data);
+    if (!read.ok) {
+        if (read.error == "buffer too small") {
+            return failure("", "file exceeds " + limit + " bytes (" + read.value + " bytes)");
+        }
+        return failure("", read.error);
+    }
+    if (read.value == 0) { return success(""); }
+    if (!_valid(data, read.value)) { return failure("", "invalid UTF-8"); }
+    data.resize(read.value);
+    return success(String(data));
+}
+
+// The platform supplies a scoped input and borrowed stdout for this callback.
+// Preserve raw bytes, including UTF-8 sequences split across reads.
+int _withLog(String path, int mode, mut Result<bool> result);
+
+bool _flushLog(int output, byte[] data) {
+    int offset = 0;
+    while (offset < data.length) {
+        int n = _writeBytes(output, data, offset);
+        if (n <= 0) { return false; }
+        offset = offset + n;
+    }
+    return true;
+}
+
+void _transferLog(int input, int output, mut Result<bool> result) {
+    byte[] chunk = new byte[16384];
+    byte[] buffer = new byte[16384];
+    int used = 0;
+    int blanks = 0;
+    bool start = true;
+    bool wrote = false;
+    int n = _read(input, chunk, 0);
+    while (n > 0) {
+        int i = 0;
+        while (i < n) {
+            int c = chunk[i];
+            if (start && c == 10) {
+                // Delay blank lines until another nonempty line arrives.
+                blanks = blanks + 1;
+                i = i + 1;
+            } else {
+                if (start) {
+                    buffer[used] = 32;
+                    buffer[used + 1] = 32;
+                    used = used + 2;
+                    wrote = true;
+                }
+                if (blanks > 0) {
+                    // Emit one delayed line without consuming the next byte.
+                    c = 10;
+                    blanks = blanks - 1;
+                } else {
+                    i = i + 1;
+                }
+                buffer[used] = c;
+                used = used + 1;
+                start = c == 10;
+                // Reserve space for a possible indent and one payload byte.
+                if (used >= buffer.length - 2) {
+                    buffer.resize(used);
+                    if (!_flushLog(output, buffer)) { result = failure(false, "write failed"); return; }
+                    buffer.resize(16384);
+                    used = 0;
+                }
+            }
+        }
+        n = _read(input, chunk, 0);
+    }
+    if (n < 0) { result = failure(false, "read failed"); return; }
+    if (!start) {
+        buffer[used] = 10;
+        used = used + 1;
+    }
+    buffer.resize(used);
+    if (!_flushLog(output, buffer)) { result = failure(false, "write failed"); return; }
+    result = success(wrote);
+}
+
+// Indent nonempty and interior blank lines by two spaces. Return false for
+// empty or newline-only input and report open/read/write/close errors.
+Result<bool> printIndentedFile(String path) {
+    if (path.isEmpty() || path.contains("\x00")) { return failure(false, "cannot open file"); }
+    Result<bool> result = failure(false, "cannot open file");
+    int status = _withLog(path, 0, result);
+    if (status == -2 && result.ok) { return failure(false, "read failed"); }
+    return result;
+}

@@ -97,7 +97,10 @@ int stateArgv() { return 72; }
 int stateExitCode() { return 80; }
 int stateEnv() { return 88; }
 int stateFree() { return 96; }
-int stateSize() { return 112; }
+int stateRequested() { return 104; }
+int statePeakRequested() { return 112; }
+int stateBuckets() { return 120; } // Five disjoint request-size counters.
+int stateSize() { return 160; }
 int pointerLimit() { return 140737488355328; }
 
 int faultNone() { return 0; }

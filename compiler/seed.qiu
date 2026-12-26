@@ -1,0 +1,29 @@
+// Build-only bridge for bootstrap compilers predating @files_withLog.
+// Keep the test runner unreachable here so older backends can emit this tool.
+import std.args;
+import std.diagnostics;
+import std.files;
+import std.host;
+import local.cli;
+
+void main() {
+    CliPlan plan = cliParse(args());
+    if (!plan.ok || plan.mode != "emit-exe" || !cliValidTarget(plan.targetName)) {
+        reportError("", 0, 0, "expected emit-exe <source> --target <target> -o <output>");
+        return;
+    }
+    Result<String> src = readFile(plan.path);
+    if (!src.ok) {
+        reportError(plan.path, 0, 0, src.error);
+        return;
+    }
+    String text = src.value;
+    byte[] data = new byte[text.byteLength];
+    int i = 0;
+    while (i < data.length) {
+        data[i] = text.byteAt(i);
+        i = i + 1;
+    }
+    int code = cliEmit(plan, cliFindRoot(), plan.targetName, data);
+    if (code != 0) { hostSetExit(code); }
+}

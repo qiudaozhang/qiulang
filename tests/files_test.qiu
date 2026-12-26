@@ -60,8 +60,19 @@ void testTextFilesAndErrors() {
     Result<String> text = readFile(path);
     expect(text.ok, "readFile succeeds");
     expectString(text.value, "第一行\n第二行\n", "text file round trip");
+    Result<String> exact = readFileLimited(path, text.value.byteLength);
+    expect(exact.ok, "exact text limit");
+    expectString(exact.value, text.value, "limited text preserves UTF-8");
+    Result<String> short = readFileLimited(path, 1);
+    expect(!short.ok && short.value == "", "reject partial text");
+    expect(!readFileLimited(path, -1).ok, "reject invalid limit");
+    expect(writeFile(path, "").ok, "empty file");
+    Result<String> empty = readFileLimited(path, 0);
+    expect(empty.ok && empty.value == "", "empty capture");
+    expect(!readFileLimited(path + ".missing", 0).ok, "missing capture");
     byte[] invalid = {255, 0};
     expect(writeBytes(path, invalid).ok, "write invalid UTF-8 bytes");
+    expectString(readFileLimited(path, 2).error, "invalid UTF-8", "invalid limited text");
     Result<String> bad = readFile(path);
     expect(!bad.ok, "readFile rejects invalid UTF-8");
     expectString(bad.error, "invalid UTF-8", "invalid UTF-8 error");
@@ -84,6 +95,7 @@ void testLargeBinaryFile() {
         i = i + 1;
     }
     expect(writeBytes(path, data).ok, "write file across multiple 16 KiB buffers");
+    expectString(readFileLimited(path, 65536).error, "file exceeds 65536 bytes (70000 bytes)", "log limit");
     byte[] buffer = new byte[1024];
     Result<int> first = readBytes(path, buffer);
     expect(!first.ok, "large file exceeds buffer");

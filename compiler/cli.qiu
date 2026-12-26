@@ -588,54 +588,13 @@ int cliRunExeBytes(byte[] exe, List<String> programArgs) {
     return status;
 }
 
-String cliReadText(String path) {
-    byte[] data = new byte[256];
-    Result<int> read = readBytes(path, data);
-    while (!read.ok && read.error == "buffer too small") {
-        int need = read.value;
-        if (need < 1) { need = 1; }
-        data.resize(need);
-        read = readBytes(path, data);
+bool cliPrintLog(String path) {
+    Result<bool> printed = printIndentedFile(path);
+    if (!printed.ok) {
+        println("  cannot display " + cliBaseName(path) + ": " + printed.error);
+        return true;
     }
-    if (!read.ok) { return ""; }
-    data.resize(read.value);
-    if (data.length == 0) { return ""; }
-    return String(data);
-}
-
-// Prints captured test output with two-space indentation, preserving interior
-// and leading blank lines but omitting trailing blank lines.
-bool cliIndentLog(String log) {
-    bool wrote = false;
-    int blanks = 0;
-    int start = 0;
-    int i = 0;
-    while (i < log.byteLength) {
-        if (log.byteAt(i) == 10) {
-            String line = log.byteSlice(start, i);
-            if (line == "") {
-                blanks = blanks + 1;
-            } else {
-                while (blanks > 0) {
-                    println("  ");
-                    blanks = blanks - 1;
-                }
-                println("  " + line);
-                wrote = true;
-            }
-            start = i + 1;
-        }
-        i = i + 1;
-    }
-    if (start < log.byteLength) {
-        while (blanks > 0) {
-            println("  ");
-            blanks = blanks - 1;
-        }
-        println("  " + log.byteSlice(start, log.byteLength));
-        wrote = true;
-    }
-    return wrote;
+    return printed.value;
 }
 
 // Names starting with "test" are tests when the next rune (if any) is not a
@@ -827,11 +786,8 @@ int cliRunTests(String root, String mainPath, byte[] mainData, String hostTarget
             println("PASS " + name);
         } else {
             println("FAIL " + name);
-            bool any = false;
-            String outText = cliReadText(outLog);
-            if (cliIndentLog(outText)) { any = true; }
-            String errText = cliReadText(errLog);
-            if (cliIndentLog(errText)) { any = true; }
+            bool any = cliPrintLog(outLog);
+            if (cliPrintLog(errLog)) { any = true; }
             if (!any) { println("  exit status " + String(status)); }
             failed = failed + 1;
         }
@@ -843,6 +799,32 @@ int cliRunTests(String root, String mainPath, byte[] mainData, String hostTarget
     hostRmdir(dir);
     println(String(tests.length - failed) + " passed, " + String(failed) + " failed");
     if (failed > 0) { return 1; }
+    return 0;
+}
+
+int cliEmit(CliPlan plan, String root, String targetName, byte[] mainData) {
+    String mode = plan.mode;
+    CliCompiled compiled = cliCompile(root, plan.path, mainData);
+    if (!compiled.ok) { return 1; }
+    NativeResult nr = nativeImageForTarget(compiled.program, targetName);
+    if (!nr.ok) {
+        reportError("", 0, 0, nr.message);
+        return 1;
+    }
+    LinkResult lr = nativeLinkImage(nr.image, mode == "emit-obj");
+    if (!lr.ok) {
+        reportError("", 0, 0, lr.message);
+        return 1;
+    }
+    byte[] bytes = new byte[lr.data.length];
+    cliImageBytes(lr.data, bytes);
+    if (mode == "emit-obj") {
+        String bad = cliWriteFileMode(plan.out, bytes, false, 420);
+        if (bad != "") { reportError("", 0, 0, bad); return 1; }
+    } else {
+        String bad = cliWriteFileMode(plan.out, bytes, true, 493);
+        if (bad != "") { reportError("", 0, 0, bad); return 1; }
+    }
     return 0;
 }
 
@@ -892,28 +874,7 @@ int cliExecute(List<String> args, String root) {
         return cliRunTests(root, plan.path, mainData, host);
     }
     if (mode == "emit-obj" || mode == "emit-exe") {
-        CliCompiled compiled = cliCompile(root, plan.path, mainData);
-        if (!compiled.ok) { return 1; }
-        NativeResult nr = nativeImageForTarget(compiled.program, targetName);
-        if (!nr.ok) {
-            reportError("", 0, 0, nr.message);
-            return 1;
-        }
-        LinkResult lr = nativeLinkImage(nr.image, mode == "emit-obj");
-        if (!lr.ok) {
-            reportError("", 0, 0, lr.message);
-            return 1;
-        }
-        byte[] bytes = new byte[lr.data.length];
-        cliImageBytes(lr.data, bytes);
-        if (mode == "emit-obj") {
-            String bad = cliWriteFileMode(plan.out, bytes, false, 420);
-            if (bad != "") { reportError("", 0, 0, bad); return 1; }
-        } else {
-            String bad = cliWriteFileMode(plan.out, bytes, true, 493);
-            if (bad != "") { reportError("", 0, 0, bad); return 1; }
-        }
-        return 0;
+        return cliEmit(plan, root, targetName, mainData);
     }
     if (mode == "build" || mode == "run") {
         String host = cliTargetName(hostTarget());
