@@ -342,7 +342,7 @@ LinkResult _machObject(NativeImage img) {
     int sectionBase = off + segmentHeader;
     int textRelOff = 0;
     if (relocBytes > 0) { textRelOff = relocOffset; }
-    _machSection(out, sectionBase, "__text", "__TEXT", 0, text.length, textOffset, 2,
+    _machSection(out, sectionBase, "__text", "__TEXT", 0, text.length, textOffset, 12,
         textRelOff, relocs.length, 2147484672);
     _machSection(out, sectionBase + sectionSize, "__const", "__TEXT", text.length, cstring.length,
         cstringOffset, 0, 0, 0, 0);
@@ -417,7 +417,7 @@ LinkResult _machExecutable(NativeImage img) {
         return _linkFail("native 可执行文件缺少入口标签");
     }
     int headerSize = 32;
-    int textFileOff = 544;
+    int textFileOff = 4096;
     int cstringFileOff = textFileOff + img.words.length * 4;
     int linkeditFileOff = _alignUp(cstringFileOff + img.cstring.length, 16384);
     if (linkeditFileOff > 4294967295) { return _linkFail("native 可执行文件超出签名范围"); }
@@ -504,7 +504,7 @@ LinkResult _machExecutable(NativeImage img) {
     _put32le(out, off + 68, 0);
     int textSeg = off;
     _machSection(out, textSeg + 72, "__text", "__TEXT", 4294967296 + textFileOff,
-        text.length, textFileOff, 2, 0, 0, 2147484672);
+        text.length, textFileOff, 12, 0, 0, 2147484672);
     _machSection(out, textSeg + 152, "__const", "__TEXT", 4294967296 + cstringFileOff,
         cstring.length, cstringFileOff, 0, 0, 0, 0);
     off = off + 232;
@@ -564,7 +564,7 @@ LinkResult _machExecutable(NativeImage img) {
     _put32le(out, off + 8, linkeditFileOff);
     _put32le(out, off + 12, sigSize);
     off = off + 16;
-    if (off != textFileOff) { return _linkFail("native 可执行文件加载命令布局不一致"); }
+    if (off > textFileOff) { return _linkFail("native 可执行文件加载命令布局不一致"); }
 
     _copyList(out, textFileOff, text);
     _copyList(out, cstringFileOff, cstring);
@@ -696,7 +696,9 @@ LinkResult _elfExecutable(int machine, List<int> code, List<int> rodata, List<_L
     int base = 4194304;
     int align = 4096;
     if (machine == 183) { align = 65536; }
-    int textOff = _alignUp(64 + 2 * 56, 16);
+    int textAlign = 16;
+    if (machine == 183) { textAlign = 4096; }
+    int textOff = _alignUp(64 + 2 * 56, textAlign);
     int rodataOff = _alignUp(textOff + code.length, 16);
     int loadEnd = rodataOff + rodata.length;
     List<int> shstr = _stringBytes("\x00.text\x00.rodata\x00.shstrtab\x00");
@@ -742,7 +744,7 @@ LinkResult _elfExecutable(int machine, List<int> code, List<int> rodata, List<_L
     }
     _copyList(out, shstrOff, shstr);
 
-    _elfSection(out, shoff + 64, 1, 1, 6, base + textOff, textOff, code.length, 0, 0, 16, 0);
+    _elfSection(out, shoff + 64, 1, 1, 6, base + textOff, textOff, code.length, 0, 0, textAlign, 0);
     _elfSection(out, shoff + 128, 7, 1, 2, base + rodataOff, rodataOff, rodata.length, 0, 0, 16, 0);
     _elfSection(out, shoff + 192, 15, 3, 0, 0, shstrOff, shstr.length, 0, 0, 1, 0);
     return _linkOk(out);
@@ -762,6 +764,8 @@ LinkResult _elfObject(int machine, List<int> code, List<int> rodata, mut List<_L
     }
     List<int> shstr = _stringBytes("\x00.text\x00.rodata\x00.rela.text\x00.symtab\x00.strtab\x00.note.GNU-stack\x00.shstrtab\x00");
     List<int> strtab = [0, 95, 115, 116, 97, 114, 116, 0];
+    int textAlign = 16;
+    if (machine == 183) { textAlign = 4096; }
     int textOff = _alignUp(64, 16);
     int rodataOff = _alignUp(textOff + code.length, 16);
     int relaOff = _alignUp(rodataOff + rodata.length, 8);
@@ -796,7 +800,7 @@ LinkResult _elfObject(int machine, List<int> code, List<int> rodata, mut List<_L
     _copyList(out, strOff, strtab);
     _copyList(out, shstrOff, shstr);
 
-    _elfSection(out, shoff + 64, 1, 1, 6, 0, textOff, code.length, 0, 0, 16, 0);
+    _elfSection(out, shoff + 64, 1, 1, 6, 0, textOff, code.length, 0, 0, textAlign, 0);
     _elfSection(out, shoff + 128, 7, 1, 2, 0, rodataOff, rodata.length, 0, 0, 16, 0);
     _elfSection(out, shoff + 192, 15, 4, 64, 0, relaOff, relaSize, 4, 1, 8, 24);
     _elfSection(out, shoff + 256, 26, 2, 0, 0, symOff, symSize, 5, 3, 8, 24);

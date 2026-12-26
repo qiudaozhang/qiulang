@@ -26,7 +26,8 @@ int fixBranchLink() { return 1; }
 int fixCond() { return 2; }
 int fixCBZ() { return 3; }
 int fixCBNZ() { return 4; }
-int fixADR() { return 5; }
+int fixADRPage() { return 5; }
+int fixADRLow() { return 6; }
 
 int darwinExit() { return 1; }
 int darwinRead() { return 3; }
@@ -95,7 +96,8 @@ int stateArgc() { return 64; }
 int stateArgv() { return 72; }
 int stateExitCode() { return 80; }
 int stateEnv() { return 88; }
-int stateSize() { return 96; }
+int stateFree() { return 96; }
+int stateSize() { return 112; }
 int pointerLimit() { return 140737488355328; }
 
 int faultNone() { return 0; }

@@ -30,7 +30,8 @@ const (
 	fixCond
 	fixCBZ
 	fixCBNZ
-	fixADR
+	fixADRPage
+	fixADRLow
 )
 
 type arm64Fixup struct {
@@ -220,10 +221,15 @@ func (a *arm64Asm) csel(rd, rn, rm, cond uint32) {
 func (a *arm64Asm) br(rn uint32)  { a.emit(0xD61F0000 | rn<<5) }
 func (a *arm64Asm) blr(rn uint32) { a.emit(0xD63F0000 | rn<<5) }
 
-// leaLabel loads the PC-relative address of an internal text label.
+// leaLabel loads the address of an internal text label with an ADRP/ADD pair.
+// ADR only reaches ±1 MiB, which is too small for the self-hosted compiler's
+// combined text section; the page-relative pair reaches ±4 GiB while staying
+// entirely within the text section.
 func (a *arm64Asm) leaLabel(rd uint32, label int) {
-	at := a.emit(0x10000000 | rd)
-	a.fixups = append(a.fixups, arm64Fixup{word: at, target: label, kind: fixADR})
+	page := a.emit(0x90000000 | rd)
+	a.fixups = append(a.fixups, arm64Fixup{word: page, target: label, kind: fixADRPage})
+	low := a.emit(0x91000000 | rd<<5 | rd)
+	a.fixups = append(a.fixups, arm64Fixup{word: low, target: label, kind: fixADRLow})
 }
 
 func (a *arm64Asm) platform() int {
@@ -286,13 +292,16 @@ func (a *arm64Asm) resolve() error {
 				return fmt.Errorf("native 条件分支超出范围")
 			}
 			a.words[f.word] |= (uint32(delta) & 0x7FFFF) << 5
-		case fixADR:
-			bytes := delta * 4
-			if bytes < -(1<<20) || bytes >= 1<<20 {
-				return fmt.Errorf("native adr 超出范围")
+		case fixADRPage:
+			pages := (target >> 10) - (f.word >> 10)
+			if pages < -(1<<20) || pages >= 1<<20 {
+				return fmt.Errorf("native 地址超出 ADRP 范围")
 			}
-			a.words[f.word] |= (uint32(bytes) & 3) << 29
-			a.words[f.word] |= ((uint32(bytes) >> 2) & 0x7FFFF) << 5
+			imm := uint32(pages) & 0x1fffff
+			a.words[f.word] = 0x90000000 | (imm&3)<<29 | (imm>>2)<<5 | a.words[f.word]&31
+		case fixADRLow:
+			low := uint32(target*4) & 0xfff
+			a.words[f.word] = a.words[f.word]&^uint32(0xfff<<10) | low<<10
 		default:
 			return fmt.Errorf("native 未知分支类型 %d", f.kind)
 		}

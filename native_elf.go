@@ -161,7 +161,12 @@ func (a elfImage) executable() ([]byte, error) {
 		align = 65536
 	}
 	const phnum = 2
-	textOff := alignUp(elfHeaderSize+phnum*elfProgramSize, 16)
+	textAlign := 16
+	if a.machine == elfMachineARM64 {
+		// Internal ADRP/ADD label references assume a page-aligned text base.
+		textAlign = 4096
+	}
+	textOff := alignUp(elfHeaderSize+phnum*elfProgramSize, textAlign)
 	rodataOff := alignUp(textOff+len(a.code), 16)
 	loadEnd := rodataOff + len(a.rodata)
 	shstr, names := elfSectionNameTable(".text", ".rodata", ".shstrtab")
@@ -204,7 +209,7 @@ func (a elfImage) executable() ([]byte, error) {
 
 	textAddr := uint64(elfBaseAddress + textOff)
 	rodataAddr := uint64(elfBaseAddress + rodataOff)
-	putELFSectionHeader(out, shoff+1*elfSectionSize, names[0], elfSHTProgBits, elfSHFAlloc|elfSHFExecInstr, textAddr, uint64(textOff), uint64(len(a.code)), 0, 0, 16, 0)
+	putELFSectionHeader(out, shoff+1*elfSectionSize, names[0], elfSHTProgBits, elfSHFAlloc|elfSHFExecInstr, textAddr, uint64(textOff), uint64(len(a.code)), 0, 0, uint64(textAlign), 0)
 	putELFSectionHeader(out, shoff+2*elfSectionSize, names[1], elfSHTProgBits, elfSHFAlloc, rodataAddr, uint64(rodataOff), uint64(len(a.rodata)), 0, 0, 16, 0)
 	putELFSectionHeader(out, shoff+3*elfSectionSize, names[2], elfSHTStrtab, 0, 0, uint64(shstrOff), uint64(len(shstr)), 0, 0, 1, 0)
 	return out, nil
@@ -221,6 +226,10 @@ func (a elfImage) object() ([]byte, error) {
 
 	relocs := a.relocs
 	sort.SliceStable(relocs, func(i, j int) bool { return relocs[i].at < relocs[j].at })
+	textAlign := uint64(16)
+	if a.machine == elfMachineARM64 {
+		textAlign = 4096
+	}
 	textOff := alignUp(elfHeaderSize, 16)
 	rodataOff := alignUp(textOff+len(a.code), 16)
 	relaOff := alignUp(rodataOff+len(a.rodata), 8)
@@ -267,7 +276,7 @@ func (a elfImage) object() ([]byte, error) {
 		secGNUStack = 6
 		secShstr    = 7
 	)
-	putELFSectionHeader(out, shoff+secText*elfSectionSize, names[0], elfSHTProgBits, elfSHFAlloc|elfSHFExecInstr, 0, uint64(textOff), uint64(len(a.code)), 0, 0, 16, 0)
+	putELFSectionHeader(out, shoff+secText*elfSectionSize, names[0], elfSHTProgBits, elfSHFAlloc|elfSHFExecInstr, 0, uint64(textOff), uint64(len(a.code)), 0, 0, textAlign, 0)
 	putELFSectionHeader(out, shoff+secRodata*elfSectionSize, names[1], elfSHTProgBits, elfSHFAlloc, 0, uint64(rodataOff), uint64(len(a.rodata)), 0, 0, 16, 0)
 	putELFSectionHeader(out, shoff+secRela*elfSectionSize, names[2], elfSHTRela, elfSHFInfoLink, 0, uint64(relaOff), uint64(relaSize), secSymtab, secText, 8, elfRelaSize)
 	putELFSectionHeader(out, shoff+secSymtab*elfSectionSize, names[3], elfSHTSymtab, 0, 0, uint64(symOff), uint64(symSize), secStrtab, 3, 8, elfSymbolSize)

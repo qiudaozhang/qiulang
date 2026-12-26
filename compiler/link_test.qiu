@@ -136,9 +136,9 @@ void testMachImages() {
     expect(exe.ok, "mach executable links");
     expectInt(_le32(exe.data, 0), 4277009103, "mach magic");
     expectInt(_le32(exe.data, 12), 2, "mach executable type");
-    expectInt(_le32(exe.data, 544), 3596551104, "mach text word");
+    expectInt(_le32(exe.data, 4096), 3596551104, "mach text word");
     expectInt(_be32(exe.data, 16384), 4208856256, "mach signature magic");
-    List<int> digest = sha256Range(exe.data, 544, 5);
+    List<int> digest = sha256Range(exe.data, 4096, 5);
     int i = 0;
     while (i < 16) {
         int want = digest[i];

@@ -21,37 +21,17 @@ var (
 	cliDumpErr  error
 )
 
-// Build the Qiu CLI through the C transition backend for the same reason as
-// the native and link differential harnesses: the combined Qiu frontend,
-// codegen, linker and CLI exceed the Go bootstrap compiler's AArch64 ADR
-// range. The generated objects/executables themselves are produced by Qiu.
+// Build the Qiu CLI through the Go native backend. The combined compiler and
+// CLI now fit the ADRP/ADD text addressing range, so the differential harness
+// exercises the same bootstrap path used to generate the first-stage compiler.
 func buildQiuCLI() (string, error) {
 	dir, err := os.MkdirTemp("", "qiu-cli-")
 	if err != nil {
 		return "", err
 	}
 	bin := filepath.Join(dir, "ql-qiu")
-	src, err := os.ReadFile("compiler/cli_dump.qiu")
-	if err != nil {
-		return "", err
-	}
-	c, err := translate("compiler/cli_dump.qiu", string(src), outputC)
-	if err != nil {
-		return "", err
-	}
-	cpath := filepath.Join(dir, "cli.c")
-	if err := os.WriteFile(cpath, []byte(c), 0644); err != nil {
-		return "", err
-	}
-	cc := os.Getenv("CC")
-	if cc == "" {
-		cc = "cc"
-	}
-	cmd := exec.Command(cc, "-O0", "-std=c11", "-o", bin, cpath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("compile cli_dump C: %v\n%s", err, stderr.String())
+	if err := cli([]string{"build", "compiler/cli_dump.qiu", "-o", bin}); err != nil {
+		return "", fmt.Errorf("build cli_dump: %w", err)
 	}
 	return bin, nil
 }

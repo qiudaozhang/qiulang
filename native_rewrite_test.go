@@ -20,38 +20,17 @@ var (
 	nativeDumpErr  error
 )
 
-// buildQiuNativeDump compiles compiler/native_dump.qiu. The helper is built
-// through the C backend because the complete Qiu frontend plus machine-code
-// generator is larger than the current AArch64 ADR range used by the Go
-// self-host bootstrap; the generated image itself is independent of how the
-// harness binary was built.
+// buildQiuNativeDump compiles compiler/native_dump.qiu through the Go native
+// backend; the generated image is independent of how the harness binary was
+// built.
 func buildQiuNativeDump() (string, error) {
 	dir, err := os.MkdirTemp("", "qiu-native-dump-")
 	if err != nil {
 		return "", err
 	}
 	bin := filepath.Join(dir, "native-dump")
-	src, err := os.ReadFile("compiler/native_dump.qiu")
-	if err != nil {
-		return "", err
-	}
-	c, err := translate("compiler/native_dump.qiu", string(src), outputC)
-	if err != nil {
-		return "", err
-	}
-	cpath := filepath.Join(dir, "native_dump.c")
-	if err := os.WriteFile(cpath, []byte(c), 0644); err != nil {
-		return "", err
-	}
-	cc := os.Getenv("CC")
-	if cc == "" {
-		cc = "cc"
-	}
-	cmd := exec.Command(cc, "-O0", "-std=c11", "-o", bin, cpath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("compile native_dump C: %v\n%s", err, stderr.String())
+	if err := cli([]string{"build", "compiler/native_dump.qiu", "-o", bin}); err != nil {
+		return "", fmt.Errorf("build native_dump: %w", err)
 	}
 	return bin, nil
 }

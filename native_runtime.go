@@ -16,7 +16,8 @@ const (
 	nativeStateArgv     = 72
 	nativeStateExitCode = 80
 	nativeStateEnv      = 88
-	nativeStateSize     = 96
+	nativeStateFree     = 96
+	nativeStateSize     = 112
 
 	nativePointerLimit = uint64(1) << 47
 )
@@ -249,6 +250,10 @@ func emitNativeAllocator(a nativeAsm, rt nativeRuntime) {
 	outOfMemory := a.newLabel()
 	limitOK := a.newLabel()
 	skipInject := a.newLabel()
+	fromMmap := a.newLabel()
+	obtained := a.newLabel()
+	zeroLoop := a.newLabel()
+	zeroDone := a.newLabel()
 	// Compute a conservative upper bound without overflowing.
 	a.movImm(3, nativePointerLimit)
 	a.cbz(20, tooLarge)
@@ -272,6 +277,18 @@ func emitNativeAllocator(a nativeAsm, rt nativeRuntime) {
 	a.lsrImm(1, 1, 14)
 	a.lslImm(1, 1, 14)
 	a.movReg(22, 1)
+	// Reuse a freed single-page block before mapping new memory.
+	a.movImm(4, 16384)
+	a.cmpReg(22, 4)
+	a.bCond(condNE, fromMmap)
+	a.ldrImm(0, 28, nativeStateFree)
+	a.cbz(0, fromMmap)
+	a.ldrImm(4, 0, 8)
+	a.strImm(4, 28, nativeStateFree)
+	a.strImm(22, 0, 0)
+	a.addImm(22, 0, 16)
+	a.b(obtained)
+	a.bind(fromMmap)
 	a.addImm(0, regSP, 0)
 	a.movImm(2, 3) // PROT_READ|PROT_WRITE
 	a.movImm(3, 0x1002)
@@ -282,6 +299,19 @@ func emitNativeAllocator(a nativeAsm, rt nativeRuntime) {
 	a.strImm(22, 0, 0)
 	a.addImm(0, 0, 16)
 	a.movReg(22, 0)
+	a.bind(obtained)
+	// Fresh mappings are zeroed by the kernel; reused blocks need clearing.
+	a.mulReg(7, 19, 20)
+	a.addImm(7, 7, 7)
+	a.lsrImm(7, 7, 3)
+	a.movReg(6, 22)
+	a.cbz(7, zeroDone)
+	a.bind(zeroLoop)
+	a.strImm(regXZR, 6, 0)
+	a.addImm(6, 6, 8)
+	a.subImm(7, 7, 1)
+	a.cbnz(7, zeroLoop)
+	a.bind(zeroDone)
 	a.ldrImm(6, 28, nativeStateLive)
 	a.addImm(6, 6, 1)
 	a.strImm(6, 28, nativeStateLive)
@@ -304,12 +334,21 @@ func emitNativeAllocator(a nativeAsm, rt nativeRuntime) {
 	// dealloc(x0=pointer)
 	a.bind(rt.dealloc)
 	done := a.newLabel()
+	large := a.newLabel()
 	a.cbz(0, done)
 	a.subImm(3, 0, 16)
 	a.ldrImm(1, 3, 0)
 	a.ldrImm(2, 28, nativeStateLive)
 	a.subImm(2, 2, 1)
 	a.strImm(2, 28, nativeStateLive)
+	a.movImm(4, 16384)
+	a.cmpReg(1, 4)
+	a.bCond(condNE, large)
+	a.ldrImm(4, 28, nativeStateFree)
+	a.strImm(4, 3, 8)
+	a.strImm(3, 28, nativeStateFree)
+	a.b(done)
+	a.bind(large)
 	a.movReg(0, 3)
 	a.syscall(darwinMunmap)
 	a.bind(done)
@@ -497,6 +536,7 @@ func emitNativeEntry(a nativeAsm, rt nativeRuntime, mainLabel int) {
 	a.strImm(0, 28, nativeStateArgc)
 	a.strImm(1, 28, nativeStateArgv)
 	a.strImm(2, 28, nativeStateEnv)
+	a.strImm(regXZR, 28, nativeStateFree)
 	a.strImm(regXZR, 28, nativeStateExitCode)
 	a.movImm(0, ^uint64(0))
 	a.strImm(0, 28, nativeStateLimit)

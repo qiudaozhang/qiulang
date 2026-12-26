@@ -21,37 +21,16 @@ var (
 	linkDumpErr  error
 )
 
-// buildQiuLinkDump compiles compiler/link_dump.qiu through the C backend for
-// the same reason as the native codegen harness: the combined Qiu frontend,
-// codegen and linker exceed the Go AArch64 ADR range used by the bootstrap
-// compiler. The linked images themselves are produced by the Qiu linker.
+// buildQiuLinkDump compiles compiler/link_dump.qiu through the Go native
+// backend; the linked images themselves are produced by the Qiu linker.
 func buildQiuLinkDump() (string, error) {
 	dir, err := os.MkdirTemp("", "qiu-link-dump-")
 	if err != nil {
 		return "", err
 	}
 	bin := filepath.Join(dir, "link-dump")
-	src, err := os.ReadFile("compiler/link_dump.qiu")
-	if err != nil {
-		return "", err
-	}
-	c, err := translate("compiler/link_dump.qiu", string(src), outputC)
-	if err != nil {
-		return "", err
-	}
-	cpath := filepath.Join(dir, "link_dump.c")
-	if err := os.WriteFile(cpath, []byte(c), 0644); err != nil {
-		return "", err
-	}
-	cc := os.Getenv("CC")
-	if cc == "" {
-		cc = "cc"
-	}
-	cmd := exec.Command(cc, "-O0", "-std=c11", "-o", bin, cpath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("compile link_dump C: %v\n%s", err, stderr.String())
+	if err := cli([]string{"build", "compiler/link_dump.qiu", "-o", bin}); err != nil {
+		return "", fmt.Errorf("build link_dump: %w", err)
 	}
 	return bin, nil
 }

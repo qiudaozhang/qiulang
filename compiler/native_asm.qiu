@@ -289,10 +289,15 @@ void _armBlr(mut Asm a, int rn) {
     a.words.add(word);
 }
 
+// ADR reaches only ±1 MiB; use an ADRP/ADD pair so internal text labels
+// remain reachable in the self-hosted compiler's combined text section.
 void _armLeaLabel(mut Asm a, int rd, int label) {
-    int at = a.words.length;
-    a.words.add(bor(268435456, rd));
-    _armFixup(a, at, label, fixADR());
+    int page = a.words.length;
+    a.words.add(bor(2415919104, rd));
+    _armFixup(a, page, label, fixADRPage());
+    int low = a.words.length;
+    a.words.add(bor(2432696320, bor(shl(rd, 5), rd)));
+    _armFixup(a, low, label, fixADRLow());
 }
 
 void _armRet(mut Asm a) {
@@ -476,16 +481,21 @@ String _armResolve(mut Asm a) {
                 }
                 a.words[at] = bor(a.words[at], shl(lowBits(delta, 19), 5));
             } else {
-                if (kind == fixADR()) {
-                    int bytes = delta * 4;
-                    if (bytes < -1048576 || bytes >= 1048576) {
-                        return "native adr 超出范围";
+                if (kind == fixADRPage()) {
+                    int pages = target / 1024 - at / 1024;
+                    if (pages < -1048576 || pages >= 1048576) {
+                        return "native 地址超出 ADRP 范围";
                     }
-                    int word = bor(a.words[at], shl(lowBits(bytes, 2), 29));
-                    word = bor(word, shl(shr(lowBits(bytes, 21), 2), 5));
-                    a.words[at] = word;
+                    int word = bor(2415919104, shl(lowBits(pages, 2), 29));
+                    word = bor(word, shl(shr(lowBits(pages, 21), 2), 5));
+                    a.words[at] = bor(word, band(a.words[at], 31));
                 } else {
-                    return "native 未知分支类型 " + String(kind);
+                    if (kind == fixADRLow()) {
+                        int low = lowBits(target * 4, 12);
+                        a.words[at] = bor(a.words[at], shl(low, 10));
+                    } else {
+                        return "native 未知分支类型 " + String(kind);
+                    }
                 }
             }
         }

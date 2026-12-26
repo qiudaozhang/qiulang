@@ -193,7 +193,9 @@ func encodeMachOObject(text, cstring []byte, symbols []machoSymbol, relocs []mac
 	if relocBytes > 0 {
 		textRelOff = uint32(relocOffset)
 	}
-	writeSection(sectionBase, "__text", "__TEXT", 0, uint64(len(text)), uint32(textOffset), 2,
+	// 4 KiB alignment keeps ADRP/ADD page arithmetic for internal text labels
+	// valid after linking, independent of the linked section base.
+	writeSection(sectionBase, "__text", "__TEXT", 0, uint64(len(text)), uint32(textOffset), 12,
 		textRelOff, uint32(len(relocs)), machoSectPureInstructions|machoSectSomeInstructions)
 	writeSection(sectionBase+machoSection64Size, "__const", "__TEXT", uint64(len(text)), uint64(len(cstring)),
 		uint32(cstringOffset), 0, 0, 0, machoSectRegular)
@@ -323,7 +325,7 @@ func encodeMachOExecutable(a *arm64Asm, entryWord int) ([]byte, error) {
 	)
 	cmdsSize := pagezeroCmdSize + textCmdSize + linkeditCmdSize + dylinkerCmdSize +
 		mainCmdSize + buildCommandSize + uuidCmdSize + sourceCmdSize + codesigCmdSize
-	textFileOff := alignUp(machoHeaderSize+cmdsSize, 16)
+	textFileOff := alignUp(machoHeaderSize+cmdsSize, machoCodePageSize)
 	cstringFileOff := textFileOff + 4*len(a.words)
 	linkeditFileOff := alignUp(cstringFileOff+len(a.cstring), machoImagePageSize)
 
@@ -398,7 +400,7 @@ func encodeMachOExecutable(a *arm64Asm, entryWord int) ([]byte, error) {
 	writeSegment("__PAGEZERO", pagezeroCmdSize, 0, machoVMBase, 0, 0, 0, 0, 0, 0)
 	textSeg := writeSegment("__TEXT", textCmdSize, machoVMBase, uint64(linkeditFileOff), 0, uint64(linkeditFileOff), 5, 5, 2, 0)
 	writeSection(textSeg+72, "__text", "__TEXT", uint64(machoVMBase)+uint64(textFileOff), uint64(len(text)),
-		uint32(textFileOff), 2, machoSectionTextFlags)
+		uint32(textFileOff), 12, machoSectionTextFlags)
 	writeSection(textSeg+72+machoSection64Size, "__const", "__TEXT", uint64(machoVMBase)+uint64(cstringFileOff), uint64(len(a.cstring)),
 		uint32(cstringFileOff), 0, machoSectRegular)
 	writeSegment("__LINKEDIT", linkeditCmdSize, linkeditVM, linkeditVMSize, uint64(linkeditFileOff), uint64(sigSize), 1, 1, 0, 0)
@@ -448,7 +450,7 @@ func encodeMachOExecutable(a *arm64Asm, entryWord int) ([]byte, error) {
 	put32(off+8, uint32(linkeditFileOff))
 	put32(off+12, uint32(sigSize))
 	off += codesigCmdSize
-	if off != textFileOff {
+	if off > textFileOff {
 		return nil, fmt.Errorf("native 可执行文件加载命令布局不一致")
 	}
 
