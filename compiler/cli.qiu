@@ -517,6 +517,11 @@ IrProgram cliEmptyProgram() {
 
 CliCompiled cliCompile(String root, String mainPath, byte[] data) {
     LoadResult ld = loadProgram(root, mainPath, data);
+    return _compileLoaded(root, ld, data);
+}
+
+CliCompiled _compileLoaded(String root, LoadResult ld, byte[] data) {
+    String mainPath = ld.mainFile;
     if (!ld.ok) {
         cliPrintDiagnostic(ld.file, ld.line, ld.column, ld.message,
             false, "", 0, 0, "", root, mainPath, data, true);
@@ -775,7 +780,8 @@ int cliRunTests(String root, String mainPath, byte[] mainData, String hostTarget
         harness[hi + tj] = tail.byteAt(tj);
         tj = tj + 1;
     }
-    CliCompiled compiled = cliCompile(root, mainPath, harness);
+    LoadResult suite = withTestHarness(ld, harness);
+    CliCompiled compiled = _compileLoaded(root, suite, harness);
     if (!compiled.ok) { return 1; }
     if (hostTargetName == "") {
         reportError("", 0, 0, "当前宿主没有可用的原生后端");

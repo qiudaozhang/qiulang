@@ -322,3 +322,19 @@ LoadResult loadProgram(String root, String mainPath, byte[] mainData) {
     ld.modules.add(rmod);
     return LoadResult(true, "", 0, 0, 0, "", ld.modules, mainPath);
 }
+
+// Test discovery has already loaded every import. The generated main only
+// appends a declaration, so the entry keeps its module identity and prefix.
+LoadResult withTestHarness(LoadResult loaded, byte[] harness) {
+    if (!loaded.ok) { return loaded; }
+    String path = loaded.mainFile;
+    List<ModuleInput> modules = loaded.modules;
+    _LoadedParse pr = _parseModuleData(path, harness, false);
+    if (!pr.ok) {
+        return LoadResult(false, pr.file, pr.line, pr.column, pr.offset, pr.message, modules, path);
+    }
+    ModuleInput entry = modules[0];
+    modules[0] = ModuleInput(entry.id, entry.kind, entry.file, entry.prefix, pr.program,
+        pr.eofLine, pr.eofColumn, pr.eofOffset);
+    return LoadResult(true, "", 0, 0, 0, "", modules, path);
+}

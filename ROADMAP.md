@@ -2,7 +2,7 @@
 
 目标是在没有 Go、C 编译器和 C 开发包的机器上，用已发布的 `ql` 编译秋浪应用、标准库和下一版 `ql`。优先保留简单语法、无追踪式 GC、快速构建和可预测的资源开销。以下阶段按验收结果推进，暂不承诺日期。
 
-阶段 1–6 已完成首次独立自举、日常开发自检、发布工具回归测试和三平台复验。[阶段 7](#7-构建性能与资源开销) 已建立 macOS arm64 基准，下一步测量并减少测试编译中的重复解析。未勾选的命令和功能尚未实现。
+阶段 1–6 已完成首次独立自举、日常开发自检、发布工具回归测试和三平台复验。[阶段 7](#7-构建性能与资源开销) 已建立 macOS arm64 基准并消除测试编译中的重复依赖解析，下一步控制日志内存。未勾选的命令和功能尚未实现。
 
 ## 当前进度
 
@@ -138,11 +138,18 @@
 - 场景 3（两代不同）：用临时伪编译器使两代返回不同字节，`selfcheck`、`rebuild`、`all` 均以状态 1 失败并报告 `gen2=1e0f477820f5c0283dd8d2d8e56a23f5bb03c1717b437fd5e0c159528d97b5bb gen3=11f999e7bfd273c894cea803746a68e3f4d99b121b9bc29b12fed30b2598e616`；`selfcheck` 和 `rebuild` 的原有 `--out` 内容保持不变，`all` 在清单校验后失败。
 - 场景 4（两代与清单一致、套件失败）：在独立临时工作树中临时改错 `tests/language_test.qiu` 一个断言，`selfcheck` 与 `all` 均完成两代比较并通过发布清单校验，随后在 `tests/language_test.qiu` 报告 `FAIL testArithmeticAndControl`（`intentional suite failure`）并以状态 1 失败；`selfcheck --out` 保留原有输出。验证后已清理临时工作树并恢复源码。
 
+### 待解决的平台兼容性问题
+
+- [ ] **macOS 15 arm64**　[首次 CI 日志](https://github.com/qiudaozhang/qiulang/actions/runs/51898971178/job/160457703581) 显示三份引导文件的校验值均匹配，随后运行 `./bootstrap/ql-darwin-arm64 build compiler/bootstrap_tool.qiu -o ./ql-bootstrap` 时发生段错误，退出码 139。[macOS 26 同一流程通过](https://github.com/qiudaozhang/qiulang/actions/runs/51899228223)，15 上的根因尚未确定。
+  - 在 macOS 15 arm64 记录系统版本、引导文件摘要和崩溃位置，依次运行 `--help`、`check examples/hello.qiu` 和上述构建命令，定位首次失败的步骤。
+  - 验收时在 15 和 26 上分别从干净检出构建工具并通过 `selfcheck`，记录两代摘要与完整测试结果，再将 15 加入持续验证。
+
 ## 7. 构建性能与资源开销
 
 - [x] **7.1 建立秋浪基准**　固定小程序 `examples/hello.qiu`、多模块程序 `examples/modules/main.qiu` 和编译器 `compiler/cli_dump.qiu`。同机同目标分别测量 `check`、`emit-ir`、`emit-exe`，另测 `test compiler/cli_test.qiu`。记录版本、首次耗时、预热后至少五次的中位数、峰值内存和产物大小。旧 Go 基准仅作历史参考。见[采集方法、两轮原始数据和报告](benchmarks/README.md)。
   - 基准发现 `dumpIR` 反复复制已生成文本。改为按行构造并统一合并后，编译器源码的 `emit-ir` 从首轮超过 300 秒未完成，变为预热后中位数 33.48 秒。多模块示例的 IR 输出中位数从 86.0 ms 降至 35.9 ms。
-- [ ] **7.2 减少重复解析**　[测试入口](compiler/cli.qiu) 在发现测试和编译分发入口时各加载一次模块图。先统计每个模块的读取、解析次数，再尝试复用未改变的依赖，只重新解析追加了 `main` 的入口。
+- [x] **7.2 减少重复解析**　[测试入口](compiler/cli.qiu) 复用发现阶段加载的模块图。[加载器](compiler/loader.qiu) 仅重新解析追加了 `main` 的入口，保留私有名称前缀和依赖顺序，更新入口语法树和文件结束位置。
+  - macOS arm64 的 `selfcheck` 通过，包含多模块测试顺序、同名私有函数和源码诊断回归检查。`compiler/cli_test.qiu` 的 28 个依赖各解析一次，预热后耗时中位数从 32.245 秒降至 30.576 秒。见[逐模块计数和同机测量](benchmarks/README.md#测试编译中的模块复用)。
 - [ ] **7.3 控制日志内存**　`cliReadText` 会一次读入失败日志，发布工具的 `_run` 还会复制为 `List<int>`。先为 [std.files](std/files.qiu) 设计分块读取接口，再让两个调用方逐块处理，区分空日志与读取失败。
 
 **验收**　提交同机优化前后数据。每次测试编译中，未改变的依赖只解析一次，测试顺序和源码诊断保持一致。用跨块 UTF-8、超长单行和连续空行核对日志格式，比较 1 MiB 与 64 MiB 日志的峰值内存。所有改动通过阶段 6 的开发自检。

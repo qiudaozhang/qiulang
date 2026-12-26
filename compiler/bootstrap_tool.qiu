@@ -705,6 +705,42 @@ bool _runExamples(mut Tool t, String compiler) {
     return true;
 }
 
+bool _checkTestModules(mut Tool t, String compiler) {
+    String helper = _workFile(t, "helper.qiu");
+    String entry = _workFile(t, "suite.qiu");
+    String imports = "import std.test;\nimport local.helper;\n";
+    Result<bool> localFile = writeFile(helper, "import std.test;\n" +
+        "int _value() { return 2; }\n" +
+        "void testLocal() { expectInt(_value(), 2, \"local\"); }\n");
+    // No trailing newline: the generated main must start on its own line.
+    Result<bool> suite = writeFile(entry, imports + "int _value() { return 1; }\n" +
+        "void testEntry() { expectInt(_value(), 1, \"entry\"); }");
+    if (!localFile.ok || !suite.ok) {
+        _fail("cannot write multi-module test fixtures");
+        return false;
+    }
+    List<String> command = ["test", entry];
+    RunResult ok = _run(t, compiler, command);
+    if (ok.status != 0 || ok.err != "" ||
+        ok.out != "PASS testEntry\nPASS testLocal\n2 passed, 0 failed\n") {
+        _fail(_commandFailure("test module order and private names", ok));
+        return false;
+    }
+    Result<bool> bad = writeFile(entry, imports + "void testEntry() { int x = true; }");
+    if (!bad.ok) {
+        _fail("cannot write test diagnostic fixture");
+        return false;
+    }
+    RunResult diag = _run(t, compiler, command);
+    if (diag.status != 1 || diag.out != "" ||
+        !diag.err.contains(entry + ":3:24: 需要 int，得到 bool") ||
+        !diag.err.contains("3 | void testEntry() { int x = true; }")) {
+        _fail(_commandFailure("test entry diagnostic", diag));
+        return false;
+    }
+    return true;
+}
+
 bool _runCLIChecks(mut Tool t, String compiler) {
     String allStd = _workFile(t, "all_std.qiu");
     String stdSource = "import std.args;\nimport std.arrays;\nimport std.diagnostics;\n" +
@@ -779,6 +815,8 @@ bool _runCLIChecks(mut Tool t, String compiler) {
         return false;
     }
     println("PASS test runner failures");
+    if (!_checkTestModules(t, compiler)) { return false; }
+    println("PASS test module order, private names and entry diagnostics");
     return true;
 }
 
