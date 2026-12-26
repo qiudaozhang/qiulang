@@ -375,6 +375,18 @@ func emitNativeDeclarations(a nativeAsm, rt nativeRuntime, decls []*decl, labels
 			emitNativeRead(a, rt)
 		case "@files_write", "@files_writeBytes": // String and byte[] share data/length offsets.
 			emitNativeWrite(a, rt)
+		case "@host_string":
+			emitNativeHostString(a, rt)
+		case "@host_info":
+			emitNativeHostInfo(a, rt)
+		case "@host_fileKind":
+			emitNativeHostFileKind(a, rt)
+		case "@host_sameFile":
+			emitNativeHostSameFile(a, rt)
+		case "@host_fs":
+			emitNativeHostFs(a, rt)
+		case "@host_run":
+			emitNativeHostRun(a, rt)
 		default:
 			return fmt.Errorf("native 后端暂不支持原生函数 %s", name)
 		}

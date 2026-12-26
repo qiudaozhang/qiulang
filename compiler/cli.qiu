@@ -1,0 +1,986 @@
+// Qiu implementation of the ql command-line driver. It mirrors the Go CLI's
+// argument validation, output policy, native build/run commands, test runner
+// and diagnostic formatting. Cache persistence and the transition C emitter
+// remain with the Go bootstrap compiler.
+
+import std.args;
+import std.diagnostics;
+import std.files;
+import std.strings;
+import std.host;
+import local.ast;
+import local.lexer;
+import local.parser;
+import local.checker;
+import local.ir;
+import local.native_state;
+import local.native_codegen;
+import local.native_link;
+import local.loader;
+
+String cliUsage() {
+    return "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql test 文件.qiu [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql run 文件.qiu [ 编译选项 ] [ -- 程序参数... ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录";
+}
+
+class CliPlan {
+    bool ok;
+    String kind;
+    String mode;
+    String path;
+    String out;
+    String targetName;
+    String cacheDir;
+    bool stats;
+    bool release;
+    List<String> programArgs;
+    List<String> cacheArgs;
+}
+
+CliPlan cliInvalid() {
+    List<String> noArgs = [];
+    List<String> noCache = [];
+    return CliPlan(false, "", "", "", "", "", "", false, false, noArgs, noCache);
+}
+
+String cliBaseName(String path) {
+    int slash = -1;
+    int i = 0;
+    while (i < path.byteLength) {
+        if (path.byteAt(i) == 47) { slash = i; }
+        i = i + 1;
+    }
+    if (slash < 0) { return path; }
+    return path.byteSlice(slash + 1, path.byteLength);
+}
+
+String cliDirName(String path) {
+    int slash = -1;
+    int i = 0;
+    while (i < path.byteLength) {
+        if (path.byteAt(i) == 47) { slash = i; }
+        i = i + 1;
+    }
+    if (slash < 0) { return "."; }
+    if (slash == 0) { return "/"; }
+    return path.byteSlice(0, slash);
+}
+
+String cliJoin(String dir, String rel) {
+    if (dir == "." || dir == "") { return rel; }
+    if (dir.byteAt(dir.byteLength - 1) == 47) { return dir + rel; }
+    return dir + "/" + rel;
+}
+
+bool cliIsMode(String mode) {
+    if (mode == "check" || mode == "emit-ir" || mode == "emit-c") { return true; }
+    if (mode == "emit-obj" || mode == "emit-exe" || mode == "build") { return true; }
+    if (mode == "run" || mode == "test") { return true; }
+    return false;
+}
+
+CliPlan cliParse(List<String> args) {
+    int n = args.length;
+    if (n > 0 && args[0] == "cache") {
+        List<String> ca = [];
+        int ci = 1;
+        while (ci < n) {
+            ca.add(args[ci]);
+            ci = ci + 1;
+        }
+        bool clean = ca.length == 2 && ca[0] == "clean";
+        bool stored = ca.length == 3 && (ca[0] == "store" || ca[0] == "verify") && endsWith(ca[2], ".qiu");
+        if (!clean && !stored) { return cliInvalid(); }
+        List<String> none = [];
+        return CliPlan(true, "cache", "", "", "", "", "", false, false, none, ca);
+    }
+    if (n == 1 && (args[0] == "--help" || args[0] == "-h")) {
+        List<String> none = [];
+        List<String> noCache = [];
+        return CliPlan(true, "help", "", "", "", "", "", false, false, none, noCache);
+    }
+    if (n < 2 || !endsWith(args[1], ".qiu")) { return cliInvalid(); }
+    String mode = args[0];
+    if (!cliIsMode(mode)) { return cliInvalid(); }
+    String path = args[1];
+    String base = cliBaseName(path);
+    String out = base.byteSlice(0, base.byteLength - 4);
+    if (mode == "emit-obj") { out = out + ".o"; }
+    List<String> programArgs = [];
+    int limit = n;
+    if (mode == "run") {
+        bool found = false;
+        int j = 2;
+        while (j < n && !found) {
+            if (args[j] == "--") {
+                found = true;
+                limit = j;
+                int k = j + 1;
+                while (k < n) {
+                    programArgs.add(args[k]);
+                    k = k + 1;
+                }
+            }
+            j = j + 1;
+        }
+    }
+    String cacheDir = "";
+    String targetName = "";
+    bool stats = false;
+    bool release = false;
+    int i = 2;
+    bool bad = false;
+    while (i < limit && !bad) {
+        String a = args[i];
+        if (a == "--cache-dir" && i + 1 < limit && args[i + 1] != "" && cacheDir == "") {
+            i = i + 1;
+            cacheDir = args[i];
+        } else {
+            if (a == "--cache-stats") {
+                stats = true;
+            } else {
+                if (a == "--target" && (mode == "emit-obj" || mode == "emit-exe") && i + 1 < limit && targetName == "") {
+                    i = i + 1;
+                    targetName = args[i];
+                } else {
+                    if (a == "--release" && (mode == "build" || mode == "run" || mode == "emit-exe" || mode == "test")) {
+                        release = true;
+                    } else {
+                        if (a == "-o" && (mode == "build" || mode == "emit-obj" || mode == "emit-exe") && i + 1 < limit) {
+                            i = i + 1;
+                            out = args[i];
+                        } else {
+                            bad = true;
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (bad) { return cliInvalid(); }
+    if (stats && cacheDir == "") { return cliInvalid(); }
+    List<String> noCache = [];
+    return CliPlan(true, "compile", mode, path, out, targetName, cacheDir, stats, release, programArgs, noCache);
+}
+
+bool cliValidTarget(String name) {
+    return name == "darwin/arm64" || name == "linux/arm64" || name == "linux/amd64";
+}
+
+String cliTargetName(int code) {
+    if (code == 0) { return "darwin/arm64"; }
+    if (code == 1) { return "linux/arm64"; }
+    if (code == 2) { return "linux/amd64"; }
+    return "";
+}
+
+String cliDefaultTargetName() {
+    String host = cliTargetName(hostTarget());
+    if (host == "") { return "darwin/arm64"; }
+    return host;
+}
+
+// Go strconv.Quote for the path characters used in error messages.
+String cliQuote(String text) {
+    String out = "\"";
+    int i = 0;
+    while (i < text.byteLength) {
+        int c = text.byteAt(i);
+        if (c == 34) {
+            out = out + "\\\"";
+        } else {
+            if (c == 92) {
+                out = out + "\\\\";
+            } else {
+                if (c == 10) {
+                    out = out + "\\n";
+                } else {
+                    if (c == 9) {
+                        out = out + "\\t";
+                    } else {
+                        if (c == 13) {
+                            out = out + "\\r";
+                        } else {
+                            if (c < 32 || c == 127) {
+                                String hex = "0123456789abcdef";
+                                out = out + "\\x" + hex.byteSlice(c / 16, c / 16 + 1) + hex.byteSlice(c % 16, c % 16 + 1);
+                            } else {
+                                out = out + text.byteSlice(i, i + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+String cliSpaces(int count) {
+    if (count <= 0) { return ""; }
+    byte[] out = new byte[count];
+    int i = 0;
+    while (i < count) {
+        out[i] = 32;
+        i = i + 1;
+    }
+    return String(out);
+}
+
+class CliRune {
+    int code;
+    int next;
+}
+
+CliRune cliDecode(byte[] src, int pos, int end) {
+    int b0 = src[pos];
+    if (b0 < 128) { return CliRune(b0, pos + 1); }
+    if (b0 < 194) { return CliRune(65533, pos + 1); }
+    if (b0 < 224) {
+        if (pos + 1 >= end) { return CliRune(65533, pos + 1); }
+        int b1 = src[pos + 1];
+        if (b1 < 128 || b1 >= 192) { return CliRune(65533, pos + 1); }
+        return CliRune((b0 - 192) * 64 + (b1 - 128), pos + 2);
+    }
+    if (b0 < 240) {
+        if (pos + 2 >= end) { return CliRune(65533, pos + 1); }
+        int b1 = src[pos + 1];
+        int b2 = src[pos + 2];
+        if (b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192) { return CliRune(65533, pos + 1); }
+        if ((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160)) { return CliRune(65533, pos + 1); }
+        return CliRune((b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128), pos + 3);
+    }
+    if (b0 < 245) {
+        if (pos + 3 >= end) { return CliRune(65533, pos + 1); }
+        int b1 = src[pos + 1];
+        int b2 = src[pos + 2];
+        int b3 = src[pos + 3];
+        if (b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192 || b3 < 128 || b3 >= 192) {
+            return CliRune(65533, pos + 1);
+        }
+        if ((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144)) { return CliRune(65533, pos + 1); }
+        return CliRune((b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128), pos + 4);
+    }
+    return CliRune(65533, pos + 1);
+}
+
+bool cliIsControl(int r) {
+    return r < 32 || (r >= 127 && r <= 159);
+}
+
+bool cliIsCombining(int r) {
+    if (r >= 768 && r <= 879) { return true; }
+    if (r >= 1155 && r <= 1161) { return true; }
+    if (r >= 1425 && r <= 1469) { return true; }
+    if (r >= 1536 && r <= 1541) { return true; }
+    if (r >= 1611 && r <= 1618) { return true; }
+    if (r >= 1750 && r <= 1757) { return true; }
+    if (r >= 2276 && r <= 2303) { return true; }
+    if (r >= 7616 && r <= 7679) { return true; }
+    if (r >= 8203 && r <= 8207) { return true; }
+    if (r == 8208 || r == 8209 || r >= 8210 && r <= 8214) { return true; }
+    if (r >= 8234 && r <= 8238) { return true; }
+    if (r >= 8298 && r <= 8303) { return true; }
+    if (r >= 8400 && r <= 8432) { return true; }
+    if (r >= 65024 && r <= 65039) { return true; }
+    if (r >= 917760 && r <= 917999) { return true; }
+    return false;
+}
+
+bool cliIsWide(int r) {
+    if (r >= 4352 && r <= 4447) { return true; }
+    if (r >= 11904 && r <= 42191) { return true; }
+    if (r >= 44032 && r <= 55203) { return true; }
+    if (r >= 12288 && r <= 12351) { return true; }
+    if (r >= 65281 && r <= 65376) { return true; }
+    if (r >= 127744 && r <= 129791) { return true; }
+    return false;
+}
+
+class CliDiagLine {
+    bool found;
+    String text;
+    int caret;
+}
+
+CliDiagLine cliDiagnosticLine(byte[] src, int lineNo, int column) {
+    if (lineNo < 1) { return CliDiagLine(false, "", 0); }
+    int n = src.length;
+    int cur = 1;
+    int pos = 0;
+    while (cur < lineNo && pos < n) {
+        if (src[pos] == 10) { cur = cur + 1; }
+        pos = pos + 1;
+    }
+    if (cur != lineNo) { return CliDiagLine(false, "", 0); }
+    if (pos >= n) { return CliDiagLine(false, "", 0); }
+    int start = pos;
+    while (pos < n && src[pos] != 10) { pos = pos + 1; }
+    int end = pos;
+    if (end > start && src[end - 1] == 13) { end = end - 1; }
+    byte[] out = new byte[(end - start) * 4 + 64];
+    int used = 0;
+    int width = 0;
+    int caret = 0;
+    int col = column;
+    int i = start;
+    while (i < end) {
+        CliRune r = cliDecode(src, i, end);
+        int code = r.code;
+        if (code == 9) {
+            int spaces = 4 - width % 4;
+            int s = 0;
+            while (s < spaces) {
+                out[used] = 32;
+                used = used + 1;
+                s = s + 1;
+            }
+            width = width + spaces;
+        } else {
+            if (cliIsControl(code)) {
+                out[used] = 239;
+                out[used + 1] = 191;
+                out[used + 2] = 189;
+                used = used + 3;
+                width = width + 1;
+            } else {
+                if (code == 65533 || r.next - i > 1 || code >= 128) {
+                    if (code == 65533) {
+                        out[used] = 239;
+                        out[used + 1] = 191;
+                        out[used + 2] = 189;
+                        used = used + 3;
+                    } else {
+                        int k = i;
+                        while (k < r.next) {
+                            out[used] = src[k];
+                            used = used + 1;
+                            k = k + 1;
+                        }
+                    }
+                } else {
+                    out[used] = src[i];
+                    used = used + 1;
+                }
+                if (!cliIsCombining(code)) {
+                    if (cliIsWide(code)) {
+                        width = width + 2;
+                    } else {
+                        width = width + 1;
+                    }
+                }
+            }
+        }
+        col = col - 1;
+        if (col > 0) { caret = width; }
+        i = r.next;
+    }
+    out.resize(used);
+    return CliDiagLine(true, String(out), caret);
+}
+
+void cliPrintExcerptBytes(byte[] src, int line, int column) {
+    CliDiagLine info = cliDiagnosticLine(src, line, column);
+    if (!info.found) { return; }
+    String label = String(line);
+    reportError("", 0, 0, " " + label + " | " + info.text);
+    reportError("", 0, 0, " " + cliSpaces(label.byteLength) + " | " + cliSpaces(info.caret) + "^");
+}
+
+void cliPrintExcerptFile(String actual, int line, int column) {
+    byte[] data = new byte[256];
+    Result<int> read = readBytes(actual, data);
+    while (!read.ok && read.error == "buffer too small") {
+        int need = read.value;
+        if (need < 1) { need = 1; }
+        data.resize(need);
+        read = readBytes(actual, data);
+    }
+    if (!read.ok) { return; }
+    data.resize(read.value);
+    cliPrintExcerptBytes(data, line, column);
+}
+
+void cliDiagHead(String file, int line, int column, String message) {
+    String location = file;
+    if (file != "" && line > 0) {
+        location = location + ":" + String(line);
+        if (column > 0) { location = location + ":" + String(column); }
+    }
+    if (location != "") { location = location + ": "; }
+    reportError("", 0, 0, location + message);
+}
+
+String cliActualSourcePath(String file, String root, String mainPath) {
+    if (startsWith(file, "std/")) { return cliJoin(root, file); }
+    if (file == "runtime/collections.qiu") { return cliJoin(root, file); }
+    return file;
+}
+
+void cliPrintDiagnostic(String file, int line, int column, String message,
+                        bool hasRelated, String relFile, int relLine, int relColumn, String relMessage,
+                        String root, String mainPath, byte[] mainData, bool useMain) {
+    cliDiagHead(file, line, column, message);
+    if (useMain && file == mainPath) {
+        cliPrintExcerptBytes(mainData, line, column);
+    } else {
+        cliPrintExcerptFile(cliActualSourcePath(file, root, mainPath), line, column);
+    }
+    if (hasRelated) {
+        cliDiagHead(relFile, relLine, relColumn, relMessage);
+        if (useMain && relFile == mainPath) {
+            cliPrintExcerptBytes(mainData, relLine, relColumn);
+        } else {
+            cliPrintExcerptFile(cliActualSourcePath(relFile, root, mainPath), relLine, relColumn);
+        }
+    }
+}
+
+String cliCheckOutput(String out, bool executable) {
+    if (out == "" || endsWith(toLower(out), ".qiu")) {
+        return "无效输出路径 " + cliQuote(out);
+    }
+    int kind = hostFileKind(out);
+    if (kind > 0) {
+        bool allowed = (kind == 1 && !executable) || (kind == 2 && executable);
+        if (!allowed) { return "拒绝覆盖 " + out; }
+        String self = hostSelf();
+        if (hostSameFile(out, self) != 0) { return "拒绝覆盖 " + out; }
+    } else {
+        if (kind < 0) { return "无法检查输出路径 " + out; }
+    }
+    return "";
+}
+
+String cliTempBase() {
+    String dir = hostEnv("TMPDIR");
+    if (dir == "") { dir = "/tmp"; }
+    while (dir.byteLength > 1 && dir.byteAt(dir.byteLength - 1) == 47) {
+        dir = dir.byteSlice(0, dir.byteLength - 1);
+    }
+    return dir;
+}
+
+String cliMkdirUnique(String base, String prefix) {
+    String pid = String(hostPid());
+    int n = 0;
+    while (n < 256) {
+        String path = cliJoin(base, prefix + pid + "-" + String(n));
+        if (hostMkdir(path, 448) == 0) { return path; }
+        n = n + 1;
+    }
+    return "";
+}
+
+String cliWriteFileMode(String out, byte[] data, bool executable, int mode) {
+    String bad = cliCheckOutput(out, executable);
+    if (bad != "") { return bad; }
+    String dir = cliDirName(out);
+    String tmp = cliMkdirUnique(dir, ".qiu-");
+    if (tmp == "") { return "创建临时文件失败"; }
+    String bin = cliJoin(tmp, "program");
+    Result<bool> wrote = writeBytes(bin, data);
+    if (!wrote.ok) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        return "写入输出失败";
+    }
+    if (hostChmod(bin, mode) != 0) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        return "写入输出失败";
+    }
+    if (hostRename(bin, out) != 0) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        return "写入输出失败";
+    }
+    hostRmdir(tmp);
+    return "";
+}
+
+class CliCompiled {
+    bool ok;
+    IrProgram program;
+}
+
+IrProgram cliEmptyProgram() {
+    List<IrFunction> functions = [];
+    List<IrFunction> natives = [];
+    List<IrFunction> all = [];
+    List<IrClass> classes = [];
+    List<String> managed = [];
+    List<String> defined = [];
+    return IrProgram(functions, natives, all, classes, managed, defined);
+}
+
+CliCompiled cliCompile(String root, String mainPath, byte[] data) {
+    LoadResult ld = loadProgram(root, mainPath, data);
+    if (!ld.ok) {
+        cliPrintDiagnostic(ld.file, ld.line, ld.column, ld.message,
+            false, "", 0, 0, "", root, mainPath, data, true);
+        return CliCompiled(false, cliEmptyProgram());
+    }
+    CheckResult checked = checkModules(ld.modules);
+    if (!checked.ok) {
+        cliPrintDiagnostic(checked.file, checked.line, checked.column, checked.message,
+            checked.hasRelated, checked.relatedFile, checked.relatedLine, checked.relatedColumn,
+            checked.relatedMessage, root, mainPath, data, true);
+        return CliCompiled(false, cliEmptyProgram());
+    }
+    IrResult ir = buildIR(checked.program);
+    if (!ir.ok) {
+        reportError("", 0, 0, ir.message);
+        return CliCompiled(false, cliEmptyProgram());
+    }
+    return CliCompiled(true, ir.program);
+}
+
+// Copies a native linked image list into a caller-provided byte array.
+void cliImageBytes(List<int> data, mut byte[] out) {
+    int i = 0;
+    while (i < data.length) {
+        out[i] = data[i];
+        i = i + 1;
+    }
+}
+
+int cliRunProgram(String exePath, List<String> programArgs) {
+    byte[] payload = new byte[hostArgsLength(programArgs)];
+    hostArgsFill(payload, programArgs);
+    return hostRun(exePath, payload, 0, "", "");
+}
+
+int cliRunExeBytes(byte[] exe, List<String> programArgs) {
+    String base = cliTempBase();
+    String tmp = cliMkdirUnique(base, ".qiu-");
+    if (tmp == "") {
+        reportError("", 0, 0, "创建临时目录失败");
+        return 1;
+    }
+    String bin = cliJoin(tmp, "program");
+    Result<bool> wrote = writeBytes(bin, exe);
+    if (!wrote.ok) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        reportError("", 0, 0, "写入临时程序失败");
+        return 1;
+    }
+    if (hostChmod(bin, 493) != 0) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        reportError("", 0, 0, "写入临时程序失败");
+        return 1;
+    }
+    int status = cliRunProgram(bin, programArgs);
+    hostUnlink(bin);
+    hostRmdir(tmp);
+    if (status < 0) {
+        reportError("", 0, 0, "启动程序失败");
+        return 1;
+    }
+    return status;
+}
+
+String cliReadText(String path) {
+    byte[] data = new byte[256];
+    Result<int> read = readBytes(path, data);
+    while (!read.ok && read.error == "buffer too small") {
+        int need = read.value;
+        if (need < 1) { need = 1; }
+        data.resize(need);
+        read = readBytes(path, data);
+    }
+    if (!read.ok) { return ""; }
+    data.resize(read.value);
+    if (data.length == 0) { return ""; }
+    return String(data);
+}
+
+// Prints captured test output with two-space indentation, preserving interior
+// and leading blank lines but omitting trailing blank lines.
+bool cliIndentLog(String log) {
+    bool wrote = false;
+    int blanks = 0;
+    int start = 0;
+    int i = 0;
+    while (i < log.byteLength) {
+        if (log.byteAt(i) == 10) {
+            String line = log.byteSlice(start, i);
+            if (line == "") {
+                blanks = blanks + 1;
+            } else {
+                while (blanks > 0) {
+                    println("  ");
+                    blanks = blanks - 1;
+                }
+                println("  " + line);
+                wrote = true;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if (start < log.byteLength) {
+        while (blanks > 0) {
+            println("  ");
+            blanks = blanks - 1;
+        }
+        println("  " + log.byteSlice(start, log.byteLength));
+        wrote = true;
+    }
+    return wrote;
+}
+
+bool cliIsLowerRune(int r) {
+    if (r >= 97 && r <= 122) { return true; }
+    if (r >= 223 && r <= 246 && r != 247) { return true; }
+    if (r >= 248 && r <= 255) { return true; }
+    if (r >= 945 && r <= 969) { return true; }
+    if (r >= 1072 && r <= 1103) { return true; }
+    if (r >= 1104 && r <= 1119) { return true; }
+    return false;
+}
+
+// Names starting with "test" are tests when the next rune (if any) is not a
+// Unicode lowercase letter.
+bool cliIsTestName(String name) {
+    if (!startsWith(name, "test")) { return false; }
+    if (name.byteLength == 4) { return true; }
+    byte[] bytes = new byte[name.byteLength - 4];
+    int i = 4;
+    while (i < name.byteLength) {
+        bytes[i - 4] = name.byteAt(i);
+        i = i + 1;
+    }
+    CliRune r = cliDecode(bytes, 0, bytes.length);
+    return !cliIsLowerRune(r.code);
+}
+
+String cliBuildTestTail(bool needsNewline, List<String> tests) {
+    String out = "";
+    if (needsNewline) { out = "\n"; }
+    out = out + "void main() {\n";
+    out = out + "\tif (argCount() != 1) { fail(\"ql test: missing test selector\"); }\n";
+    out = out + "\tString selector = arg(0);\n";
+    int i = 0;
+    while (i < tests.length) {
+        String name = tests[i];
+        out = out + "\tif (selector == \"" + name + "\") { " + name + "(); return; }\n";
+        i = i + 1;
+    }
+    out = out + "\tfail(\"ql test: unknown test \" + selector);\n";
+    out = out + "}\n";
+    return out;
+}
+
+int cliRunTests(String root, String mainPath, byte[] mainData, String hostTargetName) {
+    LoadResult ld = loadProgram(root, mainPath, mainData);
+    if (!ld.ok) {
+        cliPrintDiagnostic(ld.file, ld.line, ld.column, ld.message,
+            false, "", 0, 0, "", root, mainPath, mainData, true);
+        return 1;
+    }
+    bool hasTestStd = false;
+    int mi = 0;
+    while (mi < ld.modules.length) {
+        if (ld.modules[mi].id == "std.test") { hasTestStd = true; }
+        mi = mi + 1;
+    }
+    if (!hasTestStd) {
+        cliPrintDiagnostic(mainPath, 1, 1, "测试文件需要 import std.test;",
+            false, "", 0, 0, "", root, mainPath, mainData, true);
+        return 1;
+    }
+    // Declaration collection rejects main outside the entry module before
+    // test discovery examines any candidate function.
+    mi = 0;
+    while (mi < ld.modules.length) {
+        ModuleInput checkMod = ld.modules[mi];
+        if (checkMod.kind == "local") {
+            Program cp = checkMod.program;
+            if (cp.root >= 0) {
+                Node croot = cp.nodes[cp.root];
+                List<int> ctop = croot.children;
+                int ci = 0;
+                while (ci < ctop.length) {
+                    Node cn = cp.nodes[ctop[ci]];
+                    if (cn.kind == "FuncDecl" && cn.text == "main") {
+                        cliPrintDiagnostic(cn.file, cn.line, cn.column, "入口 main 只能定义在入口文件中",
+                            false, "", 0, 0, "", root, mainPath, mainData, true);
+                        return 1;
+                    }
+                    ci = ci + 1;
+                }
+            }
+        }
+        mi = mi + 1;
+    }
+    List<String> tests = [];
+    mi = 0;
+    while (mi < ld.modules.length) {
+        ModuleInput mod = ld.modules[mi];
+        if (mod.kind == "main" || mod.kind == "local") {
+            Program p = mod.program;
+            if (p.root >= 0) {
+                Node rootNode = p.nodes[p.root];
+                List<int> top = rootNode.children;
+                int ti = 0;
+                while (ti < top.length) {
+                    Node n = p.nodes[top[ti]];
+                    if (n.kind == "FuncDecl") {
+                        String name = n.text;
+                        if (name == "main") {
+                            cliPrintDiagnostic(n.file, n.line, n.column, "测试文件不能定义 main()",
+                                false, "", 0, 0, "", root, mainPath, mainData, true);
+                            return 1;
+                        }
+                        if (cliIsTestName(name)) {
+                            List<int> kids = n.children;
+                            int typeParams = 0;
+                            int params = 0;
+                            int ki = 0;
+                            while (ki < kids.length) {
+                                String kind = p.nodes[kids[ki]].kind;
+                                if (kind == "TypeParam") { typeParams = typeParams + 1; }
+                                if (kind == "Param") { params = params + 1; }
+                                ki = ki + 1;
+                            }
+                            String retType = "";
+                            if (typeParams < kids.length) {
+                                retType = p.nodes[kids[typeParams]].text;
+                            }
+                            if (typeParams != 0 || params != 0 || retType != "void") {
+                                cliPrintDiagnostic(n.file, n.line, n.column,
+                                    "测试函数 " + name + " 必须是无参数、非泛型的 void 函数",
+                                    false, "", 0, 0, "", root, mainPath, mainData, true);
+                                return 1;
+                            }
+                            tests.add(name);
+                        }
+                    }
+                    ti = ti + 1;
+                }
+            }
+        }
+        mi = mi + 1;
+    }
+    if (tests.length == 0) {
+        reportError("", 0, 0, mainPath + ": 没有找到测试函数");
+        return 1;
+    }
+    bool needsNewline = mainData.length > 0 && mainData[mainData.length - 1] != 10;
+    String tail = cliBuildTestTail(needsNewline, tests);
+    byte[] harness = new byte[mainData.length + tail.byteLength];
+    int hi = 0;
+    while (hi < mainData.length) {
+        harness[hi] = mainData[hi];
+        hi = hi + 1;
+    }
+    int tj = 0;
+    while (tj < tail.byteLength) {
+        harness[hi + tj] = tail.byteAt(tj);
+        tj = tj + 1;
+    }
+    CliCompiled compiled = cliCompile(root, mainPath, harness);
+    if (!compiled.ok) { return 1; }
+    if (hostTargetName == "") {
+        reportError("", 0, 0, "当前宿主没有可用的原生后端");
+        return 1;
+    }
+    NativeResult nr = nativeImageForTarget(compiled.program, hostTargetName);
+    if (!nr.ok) {
+        reportError("", 0, 0, nr.message);
+        return 1;
+    }
+    LinkResult lr = nativeLinkImage(nr.image, false);
+    if (!lr.ok) {
+        reportError("", 0, 0, lr.message);
+        return 1;
+    }
+    byte[] exe = new byte[lr.data.length];
+    cliImageBytes(lr.data, exe);
+    String base = cliTempBase();
+    String dir = cliMkdirUnique(base, ".qiu-test-");
+    if (dir == "") {
+        reportError("", 0, 0, "创建临时目录失败");
+        return 1;
+    }
+    String bin = cliJoin(dir, "program");
+    String outLog = cliJoin(dir, "stdout.log");
+    String errLog = cliJoin(dir, "stderr.log");
+    Result<bool> wrote = writeBytes(bin, exe);
+    if (!wrote.ok || hostChmod(bin, 493) != 0) {
+        hostUnlink(bin);
+        hostRmdir(dir);
+        reportError("", 0, 0, "写入临时程序失败");
+        return 1;
+    }
+    int failed = 0;
+    int i = 0;
+    while (i < tests.length) {
+        String name = tests[i];
+        List<String> one = [name];
+        byte[] payload = new byte[hostArgsLength(one)];
+        hostArgsFill(payload, one);
+        int status = hostRun(bin, payload, 1, outLog, errLog);
+        if (status == 0) {
+            println("PASS " + name);
+        } else {
+            println("FAIL " + name);
+            bool any = false;
+            String outText = cliReadText(outLog);
+            if (cliIndentLog(outText)) { any = true; }
+            String errText = cliReadText(errLog);
+            if (cliIndentLog(errText)) { any = true; }
+            if (!any) { println("  exit status " + String(status)); }
+            failed = failed + 1;
+        }
+        i = i + 1;
+    }
+    hostUnlink(outLog);
+    hostUnlink(errLog);
+    hostUnlink(bin);
+    hostRmdir(dir);
+    println(String(tests.length - failed) + " passed, " + String(failed) + " failed");
+    if (failed > 0) { return 1; }
+    return 0;
+}
+
+int cliExecute(List<String> args, String root) {
+    CliPlan plan = cliParse(args);
+    if (!plan.ok) {
+        reportError("", 0, 0, cliUsage());
+        return 1;
+    }
+    if (plan.kind == "help") {
+        println(cliUsage());
+        return 0;
+    }
+    if (plan.kind == "cache") {
+        reportError("", 0, 0, "缓存命令暂由 Go 引导编译器提供");
+        return 1;
+    }
+    String mode = plan.mode;
+    String targetName = "";
+    if (mode == "emit-obj" || mode == "emit-exe") {
+        targetName = plan.targetName;
+        if (targetName == "") { targetName = cliDefaultTargetName(); }
+        if (!cliValidTarget(targetName)) {
+            reportError("", 0, 0, "不支持的原生目标 " + cliQuote(targetName));
+            return 1;
+        }
+    }
+    byte[] mainData = new byte[256];
+    Result<int> mainRead = readBytes(plan.path, mainData);
+    while (!mainRead.ok && mainRead.error == "buffer too small") {
+        int need = mainRead.value;
+        if (need < 1) { need = 1; }
+        mainData.resize(need);
+        mainRead = readBytes(plan.path, mainData);
+    }
+    if (!mainRead.ok) {
+        if (hostFileKind(plan.path) == 0) {
+            reportError("", 0, 0, "open " + plan.path + ": no such file or directory");
+        } else {
+            reportError("", 0, 0, "读取文件失败: " + plan.path);
+        }
+        return 1;
+    }
+    mainData.resize(mainRead.value);
+    if (mode == "test") {
+        String host = cliTargetName(hostTarget());
+        return cliRunTests(root, plan.path, mainData, host);
+    }
+    if (mode == "emit-obj" || mode == "emit-exe") {
+        CliCompiled compiled = cliCompile(root, plan.path, mainData);
+        if (!compiled.ok) { return 1; }
+        NativeResult nr = nativeImageForTarget(compiled.program, targetName);
+        if (!nr.ok) {
+            reportError("", 0, 0, nr.message);
+            return 1;
+        }
+        LinkResult lr = nativeLinkImage(nr.image, mode == "emit-obj");
+        if (!lr.ok) {
+            reportError("", 0, 0, lr.message);
+            return 1;
+        }
+        byte[] bytes = new byte[lr.data.length];
+        cliImageBytes(lr.data, bytes);
+        if (mode == "emit-obj") {
+            String bad = cliWriteFileMode(plan.out, bytes, false, 420);
+            if (bad != "") { reportError("", 0, 0, bad); return 1; }
+        } else {
+            String bad = cliWriteFileMode(plan.out, bytes, true, 493);
+            if (bad != "") { reportError("", 0, 0, bad); return 1; }
+        }
+        return 0;
+    }
+    if (mode == "build" || mode == "run") {
+        String host = cliTargetName(hostTarget());
+        if (host == "") {
+            reportError("", 0, 0, "当前宿主没有可用的原生后端");
+            return 1;
+        }
+        CliCompiled compiled = cliCompile(root, plan.path, mainData);
+        if (!compiled.ok) { return 1; }
+        NativeResult nr = nativeImageForTarget(compiled.program, host);
+        if (!nr.ok) {
+            reportError("", 0, 0, nr.message);
+            return 1;
+        }
+        LinkResult lr = nativeLinkImage(nr.image, false);
+        if (!lr.ok) {
+            reportError("", 0, 0, lr.message);
+            return 1;
+        }
+        byte[] exe = new byte[lr.data.length];
+        cliImageBytes(lr.data, exe);
+        if (mode == "build") {
+            String bad = cliWriteFileMode(plan.out, exe, true, 493);
+            if (bad != "") { reportError("", 0, 0, bad); return 1; }
+            return 0;
+        }
+        return cliRunExeBytes(exe, plan.programArgs);
+    }
+    CliCompiled compiled = cliCompile(root, plan.path, mainData);
+    if (!compiled.ok) { return 1; }
+    if (mode == "check") { return 0; }
+    if (mode == "emit-ir") {
+        String out = dumpIR(compiled.program);
+        if (out.byteLength > 0 && out.byteAt(out.byteLength - 1) == 10) {
+            out = out.byteSlice(0, out.byteLength - 1);
+        }
+        println(out);
+        return 0;
+    }
+    reportError("", 0, 0, "emit-c 仍由 Go 引导编译器提供");
+    return 1;
+}
+
+String cliFindRoot() {
+    if (hostFileKind("std/args.qiu") == 1) { return "."; }
+    String self = hostSelf();
+    if (self != "") {
+        String dir = cliDirName(self);
+        int depth = 0;
+        while (depth < 8) {
+            if (hostFileKind(cliJoin(dir, "std/args.qiu")) == 1) { return dir; }
+            if (dir == "." || dir == "/" || dir == "") {
+                depth = 8;
+            } else {
+                dir = cliDirName(dir);
+                depth = depth + 1;
+            }
+        }
+    }
+    return ".";
+}
+
+void cliMain() {
+    List<String> argv = args();
+    String root = cliFindRoot();
+    int code = cliExecute(argv, root);
+    if (code != 0) { hostSetExit(code); }
+}

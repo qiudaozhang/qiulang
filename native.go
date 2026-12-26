@@ -15,6 +15,12 @@ var nativePlatformDecls = map[string]bool{
 	"@files_writeBytes":   true,
 	"@files_read":         true,
 	"@files_write":        true,
+	"@host_string":        true,
+	"@host_info":          true,
+	"@host_fileKind":      true,
+	"@host_sameFile":      true,
+	"@host_fs":            true,
+	"@host_run":           true,
 }
 
 const (

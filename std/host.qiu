@@ -1,0 +1,107 @@
+// Host platform interface for the compiler CLI. The native declarations only
+// wrap operating-system facilities that have no portable Qiu equivalent:
+// executable path lookup, environment lookup, host identity, file-system
+// metadata/operations, and spawning a child process.
+
+String _string(int op, String arg);
+int _info(int op, int arg);
+int _fileKind(String path);
+int _sameFile(String a, String b);
+int _fs(int op, String a, String b, int mode);
+int _run(String program, byte[] args, int redirect, String outPath, String errPath);
+
+// op 0 returns an owned copy of the running executable path.
+// op 1 returns the value of an environment variable, borrowed or empty.
+String hostSelf() {
+    return _string(0, "");
+}
+
+String hostEnv(String name) {
+    return _string(1, name);
+}
+
+// 0 darwin/arm64, 1 linux/arm64, 2 linux/amd64, 3 any other host.
+int hostTarget() {
+    return _info(0, 0);
+}
+
+int hostPid() {
+    return _info(1, 0);
+}
+
+// Sets the process exit status for nonzero results without a diagnostic.
+void hostSetExit(int code) {
+    int status = _info(2, code);
+}
+
+// 0 missing or lstat error other than absence (-1) is not distinguished here;
+// callers treat any non-positive result as absent. 1 regular without execute
+// bits, 2 regular with execute bits, 3 directory, 4 any other file type.
+int hostFileKind(String path) {
+    return _fileKind(path);
+}
+
+int hostSameFile(String a, String b) {
+    return _sameFile(a, b);
+}
+
+// fs operations: 0 mkdir(a, mode), 1 chmod(a, mode), 2 rename(a, b),
+// 3 unlink(a), 4 rmdir(a). Returns 0 on success and -1 on failure.
+int hostFs(int op, String a, String b, int mode) {
+    return _fs(op, a, b, mode);
+}
+
+int hostMkdir(String path, int mode) {
+    return _fs(0, path, "", mode);
+}
+
+int hostChmod(String path, int mode) {
+    return _fs(1, path, "", mode);
+}
+
+int hostRename(String from, String to) {
+    return _fs(2, from, to, 0);
+}
+
+int hostUnlink(String path) {
+    return _fs(3, path, "", 0);
+}
+
+int hostRmdir(String path) {
+    return _fs(4, path, "", 0);
+}
+
+// Each argument is encoded as its UTF-8 bytes followed by one zero byte.
+int hostArgsLength(List<String> items) {
+    int total = 0;
+    int i = 0;
+    while (i < items.length) {
+        total = total + items[i].byteLength + 1;
+        i = i + 1;
+    }
+    return total;
+}
+
+void hostArgsFill(mut byte[] out, List<String> items) {
+    int pos = 0;
+    int i = 0;
+    while (i < items.length) {
+        String item = items[i];
+        int j = 0;
+        while (j < item.byteLength) {
+            out[pos] = item.byteAt(j);
+            pos = pos + 1;
+            j = j + 1;
+        }
+        out[pos] = 0;
+        pos = pos + 1;
+        i = i + 1;
+    }
+}
+
+// Spawns program with encoded arguments. redirect 0 inherits stdin/stdout/
+// stderr; redirect 1 uses /dev/null for stdin and writes stdout/stderr to the
+// given paths. Returns the exit status, or -1 when the process could not run.
+int hostRun(String program, byte[] args, int redirect, String outPath, String errPath) {
+    return _run(program, args, redirect, outPath, errPath);
+}

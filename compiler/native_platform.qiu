@@ -4,6 +4,7 @@
 
 import local.native_state;
 import local.native_asm;
+import local.native_host;
 import local.ir;
 
 List<int> _regs1(int r0, int o0) {
@@ -432,7 +433,31 @@ String emitNativeDeclarations(mut Asm a, NativeRuntime rt, List<IrFunction> decl
                                 if (name == "@files_write" || name == "@files_writeBytes") {
                                     _emitNativeWrite(a, rt);
                                 } else {
-                                    return "native 后端暂不支持原生函数 " + name;
+                                    if (name == "@host_string") {
+                                        emitNativeHostString(a, rt);
+                                    } else {
+                                        if (name == "@host_info") {
+                                            emitNativeHostInfo(a, rt);
+                                        } else {
+                                            if (name == "@host_fileKind") {
+                                                emitNativeHostFileKind(a, rt);
+                                            } else {
+                                                if (name == "@host_sameFile") {
+                                                    emitNativeHostSameFile(a, rt);
+                                                } else {
+                                                    if (name == "@host_fs") {
+                                                        emitNativeHostFs(a, rt);
+                                                    } else {
+                                                        if (name == "@host_run") {
+                                                            emitNativeHostRun(a, rt);
+                                                        } else {
+                                                            return "native 后端暂不支持原生函数 " + name;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

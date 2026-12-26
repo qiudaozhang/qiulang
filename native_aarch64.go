@@ -226,6 +226,13 @@ func (a *arm64Asm) leaLabel(rd uint32, label int) {
 	a.fixups = append(a.fixups, arm64Fixup{word: at, target: label, kind: fixADR})
 }
 
+func (a *arm64Asm) platform() int {
+	if a.linux {
+		return 1
+	}
+	return 0
+}
+
 func (a *arm64Asm) syscall(number uint64) {
 	if a.linux {
 		a.linuxSyscall(number)

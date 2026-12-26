@@ -411,6 +411,8 @@ func (e *x86EmuAsm) blr(rn uint32) {
 	e.a.callReg(RAX)
 }
 
+func (e *x86EmuAsm) platform() int { return 2 }
+
 func (e *x86EmuAsm) syscall(number uint64) {
 	e.movImm(16, number)
 	e.a.call(e.bridgeLabel)
@@ -477,6 +479,19 @@ func (e *x86EmuAsm) emitSyscallBridge() {
 	mmapL := a.newLabel()
 	munmapL := a.newLabel()
 	gettimeofdayL := a.newLabel()
+	forkL := a.newLabel()
+	execveL := a.newLabel()
+	wait4L := a.newLabel()
+	getpidL := a.newLabel()
+	dup2L := a.newLabel()
+	unlinkL := a.newLabel()
+	rmdirL := a.newLabel()
+	chmodL := a.newLabel()
+	renameL := a.newLabel()
+	mkdirL := a.newLabel()
+	lstatL := a.newLabel()
+	statL := a.newLabel()
+	readlinkL := a.newLabel()
 	defL := a.newLabel()
 	afterL := a.newLabel()
 	failL := a.newLabel()
@@ -495,6 +510,19 @@ func (e *x86EmuAsm) emitSyscallBridge() {
 		{darwinMmap, mmapL},
 		{darwinMunmap, munmapL},
 		{darwinGettimeofday, gettimeofdayL},
+		{darwinFork, forkL},
+		{darwinExecve, execveL},
+		{darwinWait4, wait4L},
+		{darwinGetpid, getpidL},
+		{darwinDup2, dup2L},
+		{darwinUnlink, unlinkL},
+		{darwinRmdir, rmdirL},
+		{darwinChmod, chmodL},
+		{darwinRename, renameL},
+		{darwinMkdir, mkdirL},
+		{darwinLstat64, lstatL},
+		{darwinStat64, statL},
+		{darwinReadlink, readlinkL},
 	} {
 		a.cmpImm(R11, int32(d.num))
 		a.jcc(ccEqual, d.lbl)
@@ -571,6 +599,108 @@ func (e *x86EmuAsm) emitSyscallBridge() {
 	e.loadV(0, RDI)
 	e.loadV(1, RSI)
 	a.movRegImm(RAX, 96)
+	a.syscall()
+	a.jmp(afterL)
+
+	// fork()
+	a.bind(forkL)
+	a.movRegImm(RAX, 57)
+	a.syscall()
+	a.jmp(afterL)
+
+	// execve(path, argv, envp)
+	a.bind(execveL)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	e.loadV(2, RDX)
+	a.movRegImm(RAX, 59)
+	a.syscall()
+	a.jmp(afterL)
+
+	// wait4(pid, status, options, rusage)
+	a.bind(wait4L)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	e.loadV(2, RDX)
+	e.loadV(3, R10)
+	a.movRegImm(RAX, 61)
+	a.syscall()
+	a.jmp(afterL)
+
+	// getpid()
+	a.bind(getpidL)
+	a.movRegImm(RAX, 39)
+	a.syscall()
+	a.jmp(afterL)
+
+	// dup2(oldfd, newfd)
+	a.bind(dup2L)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	a.movRegImm(RAX, 33)
+	a.syscall()
+	a.jmp(afterL)
+
+	// unlink(path)
+	a.bind(unlinkL)
+	e.loadV(0, RDI)
+	a.movRegImm(RAX, 87)
+	a.syscall()
+	a.jmp(afterL)
+
+	// rmdir(path)
+	a.bind(rmdirL)
+	e.loadV(0, RDI)
+	a.movRegImm(RAX, 84)
+	a.syscall()
+	a.jmp(afterL)
+
+	// chmod(path, mode)
+	a.bind(chmodL)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	a.movRegImm(RAX, 90)
+	a.syscall()
+	a.jmp(afterL)
+
+	// rename(old, new)
+	a.bind(renameL)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	a.movRegImm(RAX, 82)
+	a.syscall()
+	a.jmp(afterL)
+
+	// mkdir(path, mode)
+	a.bind(mkdirL)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	a.movRegImm(RAX, 83)
+	a.syscall()
+	a.jmp(afterL)
+
+	// lstat(path, buf)
+	a.bind(lstatL)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	a.movRegImm(RAX, 6)
+	a.syscall()
+	a.jmp(afterL)
+
+	// stat(path, buf)
+	a.bind(statL)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	a.movRegImm(RAX, 4)
+	a.syscall()
+	a.jmp(afterL)
+
+	// readlink(path, buf, size)
+	a.bind(readlinkL)
+	e.loadV(0, RDI)
+	e.loadV(1, RSI)
+	e.loadV(2, RDX)
+	a.movRegImm(RAX, 89)
 	a.syscall()
 	a.jmp(afterL)
 

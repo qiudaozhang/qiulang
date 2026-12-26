@@ -119,7 +119,7 @@ PASS testParseInt
 
 ## 编译器重写
 
-编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成词法分析器、语法分析器、类型与借用检查器、中间表示、机器码生成和链接。
+编译器自举按词法、语法、类型与借用检查、中间表示、机器码、链接和 CLI 的顺序迁移到秋浪。当前已完成词法分析器、语法分析器、类型与借用检查器、中间表示、机器码生成、链接和 CLI。
 
 [词法分析器](compiler/lexer.qiu) 的 `Token` 保留文件名、行列、字节偏移和原始文本，`LexResult` 同时返回 token 列表或首个错误的位置与消息。`lexBytes` 接受任意字节输入，按源码位置报告非法 UTF-8、NUL、未终止字符串或注释以及非法转义；`lexSource` 接受 UTF-8 `String`。行为与 Go 前端使用的 `text/scanner` 配置一致：Unicode 标识符规则、Go 风格字符串转义、跳过的 `//` 与 `/* */` 注释、合并连续十进制数字、`==`/`!=`/`<=`/`>=`/`&&`/`||` 双字符运算符、首字符 BOM、CRLF、制表符和按码点计数的列。字母与数字分类使用由 Go 1.27.1（Unicode 17.0.0）生成并内嵌的完整区间表。见[秋浪词法测试](compiler/lexer_test.qiu)、[Go 对照测试](lexer_rewrite_test.go) 和[差分输出工具](compiler/lexer_dump.qiu)。
 
@@ -133,7 +133,9 @@ PASS testParseInt
 
 [链接](compiler/native_link.qiu) 消费 `NativeImage`，在秋浪中完成 Mach-O/ELF 布局、符号与重定位表、ADRP/ADD 与 PC 相对地址修补、节区/段/加载命令写出以及 macOS ad-hoc 签名。[sha256.qiu](compiler/sha256.qiu) 用纯秋浪实现 SHA-256（以 32 位算术和半字节查表轮函数适配无位运算的整数模型），用于可执行文件 UUID 和按 4 KiB 页的 CodeDirectory 摘要。[native_link.qiu](compiler/native_link.qiu) 覆盖 `darwin/arm64` 目标文件与可执行文件（`__PAGEZERO`/`__TEXT`/`__LINKEDIT`、`LC_MAIN`、`LC_LOAD_DYLINKER`、`LC_UUID`、`LC_CODE_SIGNATURE` 与 SuperBlob）以及 `linux/arm64`/`linux/amd64` 静态 ELF 可执行文件与可重定位目标文件（程序头/节头、`.rela.text` 重定位、符号表、GNU 栈标记与字符串地址修补）。`link_dump` 差分工具加载、检查、构建 IR 和机器码镜像后直接写出二进制产物。见[秋浪链接测试](compiler/link_test.qiu)、[Go 差分测试](link_rewrite_test.go) 和[差分输出工具](compiler/link_dump.qiu)。
 
-Go 前端、正式编译路径和 Mach-O/ELF 写出目前仍使用 Go 实现；秋浪机器码生成与链接独立验证，产出与 Go 后端逐字节一致的已解析镜像及 Mach-O/ELF 文件，供后续 CLI 自举使用。
+[CLI](compiler/cli.qiu) 复用已验证的词法、语法、检查、IR、机器码和链接模块，提供与 Go 命令行一致的用法与选项校验、`check`、`emit-ir`、`emit-obj`、`emit-exe`、`build`、`run` 和 `test` 驱动、输出路径保护与临时文件原子替换、带源码摘录和关联位置的诊断输出，以及测试发现/分发、独立测试进程、日志缩进和汇总。[loader.qiu](compiler/loader.qiu) 复用统一加载规则（入口、本地模块、标准库隐式依赖、集合运行时、私有名称限定与 EOF 位置）。CLI 运行所需的宿主设施集中在 [std/host.qiu](std/host.qiu)：可执行文件路径与环境变量查询、宿主目标/进程号/退出状态、文件类型与同文件判断、目录/权限/重命名/删除操作，以及带参数和可选重定向的子进程启动与等待；[std/host.h](std/host.h) 为过渡 C 后端提供等价实现，Go 与秋浪三个原生目标直接生成对应系统调用序列（macOS arm64 的 `proc_info`/`lstat64`/`fork` 约定，Linux arm64 的 `clone`/`newfstatat`/`*at` 映射，以及 x86-64 系统调用桥扩展），镜像继续逐字节一致。`cli_dump` 以 C 过渡后端构建（与机器码/链接差分工具相同，组合后的编译器和 CLI 超过 Go 引导编译器的 AArch64 ADR 范围），其产出的对象和可执行文件仍由秋浪链接器直接写出。`--cache-dir`/`--cache-stats`、`cache` 子命令和过渡 `emit-c` 仍由 Go 引导编译器负责；秋浪 CLI 对缓存选项只做参数校验并执行完整检查，不读写缓存，也不生成 C。完整测试见[秋浪 CLI 单元测试](compiler/cli_test.qiu)、[Go 差分测试](cli_rewrite_test.go) 和[宿主接口原生测试](native_host_test.go)。
+
+Go 前端、正式编译路径、缓存持久化和 Mach-O/ELF 写出目前仍使用 Go 实现；秋浪从词法到 CLI 的完整前端、机器码生成、链接和命令驱动独立验证，产出与 Go 后端逐字节一致的已解析镜像、Mach-O/ELF 文件以及命令输出，供后续生成第一代秋浪编译器使用。
 
 ```sh
 ./ql test compiler/lexer_test.qiu
@@ -148,6 +150,9 @@ go test -count=1 -run '^TestIRRewrite' ./...
 go test -count=1 -run '^TestNativeRewrite' ./...
 ./ql test compiler/link_test.qiu
 go test -count=1 -run '^TestLinkRewrite' ./...
+./ql test compiler/cli_test.qiu
+go test -count=1 -run '^TestCliRewrite' ./...
+go test -count=1 -run '^TestNativeHost' ./...
 ```
 
 ## 查看编译过程
@@ -517,6 +522,7 @@ void main() {
 | [std.time](std/time.qiu) | `now()` 和 `parseTime(text)` 返回 Unix 秒数 `Result<int>`。接受 UTC 的 `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM:SSZ`，日期默认午夜。`formatTime(seconds)` 返回完整 UTC 时间 `Result<String>`。年份范围 0001 至 9999。另有 `isLeapYear(year)`。 |
 | [std.math](std/math.qiu) | `min(a,b)`、`max(a,b)` 直接返回整数。`abs(n)`、`clamp(n,low,high)`、`pow(base,exponent)`、`sqrt(n)` 返回 `Result<int>`，可处理溢出和无效输入。指数须非负，零次幂为 1，平方根向下取整。 |
 | [std.test](std/test.qiu) | 供[测试运行器](#测试运行器)使用的断言：`expect`、`expectInt`、`expectBool`、`expectString` 和 `fail`。失败经 `std.diagnostics` 报告，不新增原生声明。 |
+| [std.host](std/host.qiu) | 编译器 CLI 使用的宿主平台接口：`hostSelf`、`hostEnv`、`hostTarget`、`hostPid`、`hostSetExit`、`hostFileKind`、`hostSameFile`、`hostMkdir`/`hostChmod`/`hostRename`/`hostUnlink`/`hostRmdir` 和 `hostRun`/`hostArgsLength`/`hostArgsFill`。作为平台依赖单列，不作为普通应用 API。 |
 
 `split("a,,b,", ",")` 保留空项，空分隔符按 Unicode 码点拆分。用 `join(parts, "-")` 拼接。`replace(text, before, after)` 从左到右替换所有不重叠匹配，空搜索串保持原文。分割和裁剪的结果可能持有原串存储。
 
@@ -644,6 +650,8 @@ python3 bench_cache.py --cases points --modes check build --runs 2
 [中间表示重写测试](ir_rewrite_test.go) 编译并运行[秋浪中间表示差分工具](compiler/ir_dump.qiu)，对全部示例、跨模块标准库、本地模块、原生与平台声明、泛型实例、集合、共享对象、字符串转义和不可达函数逐字节比较秋浪 `buildIR`/`dumpIR` 与 Go `emit-ir`，并比较两侧可达集合；同时覆盖十多次重复构建的确定性输出、输入错误的首个诊断位置和消息，以及无效 IR 校验拒绝。[秋浪中间表示测试](compiler/ir_test.qiu) 直接验证 IR 构造与文本、规范化字符串转义、清理与借用规则拒绝、可达性回调及其错误诊断、泛型实例和重复构建稳定性。
 
 [机器码生成重写测试](native_rewrite_test.go) 编译并运行[秋浪机器码差分工具](compiler/native_dump.qiu)，对全部示例、跨模块标准库、本地模块、平台与文件声明、泛型实例、类、字符串/字节数组、集合、`shared`、算术与边界诊断、未使用原生声明裁剪以及 `darwin/arm64`、`linux/arm64`、`linux/amd64` 三个目标，逐字节比较秋浪镜像与 Go `nativeImage`/`amd64Image` 的字流/代码、只读字符串、符号地址、字符串修正和入口，并覆盖 20 次重复生成的确定性、错误诊断和未知原生声明拒绝；[秋浪机器码测试](compiler/native_test.qiu) 直接验证位运算辅助、AArch64/x86-64 编码、分支解析、字符串驻留与 Linux 系统调用桥生成。
+
+[CLI 差分测试](cli_rewrite_test.go) 以 C 过渡后端构建并运行[秋浪 CLI 入口](compiler/cli_dump.qiu)，在独立工作目录中对照 Go `cli` 的参数/用法错误矩阵、输出路径拒绝策略、全部源码/检查/关联/非法 UTF-8 诊断摘录、`check`/`emit-ir` 输出、三个目标的 `emit-obj`/`emit-exe` 字节与权限、默认输出名、`build` 重复覆盖、`run` 的 UTF-8/空参数/`--` 转发和退出码（含任意非零状态与运行时错误）、`test` 的发现诊断、本地模块、通过/失败/崩溃/日志缩进/退出状态和汇总，以及仓库示例的 `check`/`emit-ir`；[秋浪 CLI 单元测试](compiler/cli_test.qiu) 覆盖参数计划、缓存子命令校验、路径与引号、测试名规则、分发 `main` 文本和诊断行宽/制表符/CRLF 计算；[宿主接口测试](native_host_test.go) 在原生与 C 后端执行可执行路径、环境、宿主目标、进程号、文件类型/同文件、目录权限重命名删除、子进程参数/重定向/退出码，并逐字节比较三个原生目标的宿主助手镜像。
 
 [链接重写测试](link_rewrite_test.go) 编译并运行[秋浪链接差分工具](compiler/link_dump.qiu)，对全部示例、跨模块标准库、本地模块、复杂程序与超长字符串，在 `darwin/arm64`、`linux/arm64`、`linux/amd64` 的目标文件和可执行文件六种产物上逐字节比较秋浪与 Go `ObjectForTarget`/`ExecutableForTarget` 的 Mach-O/ELF 输出，并用 Go 标准库解析检查 Mach-O 对象、带 SHA-256 签名的 Mach-O 可执行文件、Linux 静态 ELF 可执行文件与 ELF 对象；覆盖 5 次重复生成的确定性、错误目标、源码诊断和缺失模块，并在 macOS arm64 运行秋浪直接生成的可执行文件以及用系统链接器链接秋浪生成的 Mach-O 对象；[秋浪链接测试](compiler/link_test.qiu) 验证 SHA-256 向量与切片、ADRP/页偏移修补、函数符号命名、ELF/Mach-O 头部与布局、负值重定位加数和畸形镜像错误。
 

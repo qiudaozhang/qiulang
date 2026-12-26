@@ -21,6 +21,8 @@ bool nativePlatformSupported(String name) {
     if (name == "argCount" || name == "arg" || name == "now") { return true; }
     if (name == "@files_withFile" || name == "@files_withBytes") { return true; }
     if (name == "@files_writeBytes" || name == "@files_read" || name == "@files_write") { return true; }
+    if (name == "@host_string" || name == "@host_info" || name == "@host_fileKind") { return true; }
+    if (name == "@host_sameFile" || name == "@host_fs" || name == "@host_run") { return true; }
     return false;
 }
 

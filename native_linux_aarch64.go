@@ -36,6 +36,79 @@ func (a *arm64Asm) linuxSyscall(call uint64) {
 		a.bind(ready)
 		a.movReg(1, 0)
 		a.movImm(0, ^uint64(99))
+	case darwinFork:
+		number = 220 // clone(SIGCHLD, 0, 0, 0, 0)
+		a.movImm(0, 17)
+		a.movImm(1, 0)
+		a.movImm(2, 0)
+		a.movImm(3, 0)
+		a.movImm(4, 0)
+	case darwinExecve:
+		number = 221
+	case darwinWait4:
+		number = 260
+	case darwinGetpid:
+		number = 172
+	case darwinDup2:
+		number = 24 // dup3(old, new, 0)
+		a.movImm(2, 0)
+	case darwinUnlink:
+		number = 35 // unlinkat(AT_FDCWD, path, 0)
+		a.movReg(9, 0)
+		a.movImm(0, ^uint64(99))
+		a.movReg(1, 9)
+		a.movImm(2, 0)
+	case darwinRmdir:
+		number = 35 // unlinkat(AT_FDCWD, path, AT_REMOVEDIR)
+		a.movReg(9, 0)
+		a.movImm(0, ^uint64(99))
+		a.movReg(1, 9)
+		a.movImm(2, 0x200)
+	case darwinChmod:
+		number = 53 // fchmodat(AT_FDCWD, path, mode)
+		a.movReg(2, 1)
+		a.movReg(1, 0)
+		a.movImm(0, ^uint64(99))
+	case darwinRename:
+		number = 38 // renameat(AT_FDCWD, old, AT_FDCWD, new)
+		a.movReg(9, 0)
+		a.movReg(10, 1)
+		a.movImm(0, ^uint64(99))
+		a.movReg(1, 9)
+		a.movImm(2, ^uint64(99))
+		a.movReg(3, 10)
+	case darwinMkdir:
+		number = 34 // mkdirat(AT_FDCWD, path, mode)
+		a.movReg(9, 0)
+		a.movReg(10, 1)
+		a.movImm(0, ^uint64(99))
+		a.movReg(1, 9)
+		a.movReg(2, 10)
+	case darwinLstat64:
+		number = 79 // newfstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW)
+		a.movReg(9, 0)
+		a.movReg(10, 1)
+		a.movImm(0, ^uint64(99))
+		a.movReg(1, 9)
+		a.movReg(2, 10)
+		a.movImm(3, 0x100)
+	case darwinStat64:
+		number = 79 // newfstatat(AT_FDCWD, path, buf, 0)
+		a.movReg(9, 0)
+		a.movReg(10, 1)
+		a.movImm(0, ^uint64(99))
+		a.movReg(1, 9)
+		a.movReg(2, 10)
+		a.movImm(3, 0)
+	case darwinReadlink:
+		number = 78 // readlinkat(AT_FDCWD, path, buf, size)
+		a.movReg(9, 0)
+		a.movReg(10, 1)
+		a.movReg(11, 2)
+		a.movImm(0, ^uint64(99))
+		a.movReg(1, 9)
+		a.movReg(2, 10)
+		a.movReg(3, 11)
 	default:
 		panic("unknown native runtime syscall")
 	}

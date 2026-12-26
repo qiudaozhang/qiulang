@@ -706,13 +706,26 @@ void _x86EmitSyscallBridge(mut Asm a) {
     int mmapL = nextLabel(a);
     int munmapL = nextLabel(a);
     int gettimeofdayL = nextLabel(a);
+    int forkL = nextLabel(a);
+    int execveL = nextLabel(a);
+    int wait4L = nextLabel(a);
+    int getpidL = nextLabel(a);
+    int dup2L = nextLabel(a);
+    int unlinkL = nextLabel(a);
+    int rmdirL = nextLabel(a);
+    int chmodL = nextLabel(a);
+    int renameL = nextLabel(a);
+    int mkdirL = nextLabel(a);
+    int lstatL = nextLabel(a);
+    int statL = nextLabel(a);
+    int readlinkL = nextLabel(a);
     int defL = nextLabel(a);
     int afterL = nextLabel(a);
     int failL = nextLabel(a);
     int successL = nextLabel(a);
 
     _x86LoadV(a, 16, R11());
-    int nums = 8;
+    int nums = 21;
     int i = 0;
     while (i < nums) {
         int num = 0;
@@ -725,6 +738,19 @@ void _x86EmitSyscallBridge(mut Asm a) {
         if (i == 5) { num = darwinMmap(); lbl = mmapL; }
         if (i == 6) { num = darwinMunmap(); lbl = munmapL; }
         if (i == 7) { num = darwinGettimeofday(); lbl = gettimeofdayL; }
+        if (i == 8) { num = darwinFork(); lbl = forkL; }
+        if (i == 9) { num = darwinExecve(); lbl = execveL; }
+        if (i == 10) { num = darwinWait4(); lbl = wait4L; }
+        if (i == 11) { num = darwinGetpid(); lbl = getpidL; }
+        if (i == 12) { num = darwinDup2(); lbl = dup2L; }
+        if (i == 13) { num = darwinUnlink(); lbl = unlinkL; }
+        if (i == 14) { num = darwinRmdir(); lbl = rmdirL; }
+        if (i == 15) { num = darwinChmod(); lbl = chmodL; }
+        if (i == 16) { num = darwinRename(); lbl = renameL; }
+        if (i == 17) { num = darwinMkdir(); lbl = mkdirL; }
+        if (i == 18) { num = darwinLstat64(); lbl = lstatL; }
+        if (i == 19) { num = darwinStat64(); lbl = statL; }
+        if (i == 20) { num = darwinReadlink(); lbl = readlinkL; }
         _amdCmpImm(a, R11(), num);
         _amdJcc(a, ccEqual(), lbl);
         i = i + 1;
@@ -800,6 +826,108 @@ void _x86EmitSyscallBridge(mut Asm a) {
     _x86LoadV(a, 0, RDI());
     _x86LoadV(a, 1, RSI());
     _amdMovRegImm(a, RAX(), 96);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // fork()
+    bindLabel(a, forkL);
+    _amdMovRegImm(a, RAX(), 57);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // execve(path, argv, envp)
+    bindLabel(a, execveL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _x86LoadV(a, 2, RDX());
+    _amdMovRegImm(a, RAX(), 59);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // wait4(pid, status, options, rusage)
+    bindLabel(a, wait4L);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _x86LoadV(a, 2, RDX());
+    _x86LoadV(a, 3, R10());
+    _amdMovRegImm(a, RAX(), 61);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // getpid()
+    bindLabel(a, getpidL);
+    _amdMovRegImm(a, RAX(), 39);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // dup2(oldfd, newfd)
+    bindLabel(a, dup2L);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 33);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // unlink(path)
+    bindLabel(a, unlinkL);
+    _x86LoadV(a, 0, RDI());
+    _amdMovRegImm(a, RAX(), 87);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // rmdir(path)
+    bindLabel(a, rmdirL);
+    _x86LoadV(a, 0, RDI());
+    _amdMovRegImm(a, RAX(), 84);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // chmod(path, mode)
+    bindLabel(a, chmodL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 90);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // rename(old, new)
+    bindLabel(a, renameL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 82);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // mkdir(path, mode)
+    bindLabel(a, mkdirL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 83);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // lstat(path, buf)
+    bindLabel(a, lstatL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 6);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // stat(path, buf)
+    bindLabel(a, statL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _amdMovRegImm(a, RAX(), 4);
+    _amdSyscallInstr(a);
+    _amdJmp(a, afterL);
+
+    // readlink(path, buf, size)
+    bindLabel(a, readlinkL);
+    _x86LoadV(a, 0, RDI());
+    _x86LoadV(a, 1, RSI());
+    _x86LoadV(a, 2, RDX());
+    _amdMovRegImm(a, RAX(), 89);
     _amdSyscallInstr(a);
     _amdJmp(a, afterL);
 

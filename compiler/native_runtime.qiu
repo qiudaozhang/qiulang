@@ -440,6 +440,7 @@ void emitNativeEntry(mut Asm a, NativeRuntime rt, int mainLabel) {
     asmBind(a, empty);
     asmStrImm(a, 0, 28, stateArgc());
     asmStrImm(a, 1, 28, stateArgv());
+    asmStrImm(a, 2, 28, stateEnv());
     asmStrImm(a, regXZR(), 28, stateExitCode());
     asmMovImm(a, 0, -1);
     asmStrImm(a, 0, 28, stateLimit());

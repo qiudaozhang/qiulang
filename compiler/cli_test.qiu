@@ -1,0 +1,166 @@
+import std.test;
+import std.strings;
+import local.cli;
+
+void _expectLine(String src, int line, int column, String wantText, int wantCaret) {
+    byte[] bytes = new byte[src.byteLength];
+    int i = 0;
+    while (i < bytes.length) {
+        bytes[i] = src.byteAt(i);
+        i = i + 1;
+    }
+    CliDiagLine info = cliDiagnosticLine(bytes, line, column);
+    expect(info.found, "line found");
+    expectString(info.text, wantText, "expanded line");
+    expectInt(info.caret, wantCaret, "caret column");
+}
+
+void testUsageAndParse() {
+    expect(startsWith(cliUsage(), "用法: ql check|emit-ir|emit-c"), "usage prefix");
+
+    List<String> help = ["--help"];
+    CliPlan h = cliParse(help);
+    expect(h.ok && h.kind == "help", "help plan");
+    List<String> shortHelp = ["-h"];
+    expect(cliParse(shortHelp).kind == "help", "short help");
+
+    List<String> none = [];
+    expect(!cliParse(none).ok, "empty args usage");
+    List<String> badSuffix = ["check", "hello.txt"];
+    expect(!cliParse(badSuffix).ok, "source suffix required");
+    List<String> badMode = ["bad-mode", "a.qiu"];
+    expect(!cliParse(badMode).ok, "unknown mode");
+    List<String> shortPath = ["check", "a.qiu"];
+    CliPlan check = cliParse(shortPath);
+    expect(check.ok && check.mode == "check" && check.out == "a" && check.targetName == "", "check plan");
+    List<String> objPath = ["emit-obj", "dir/points.qiu", "--target", "linux/amd64"];
+    CliPlan obj = cliParse(objPath);
+    expect(obj.ok && obj.out == "points.o" && obj.targetName == "linux/amd64", "emit-obj plan");
+
+    List<String> release = ["emit-exe", "秋.qiu", "--release", "-o", "out"];
+    CliPlan exe = cliParse(release);
+    expect(exe.ok && exe.release && exe.out == "out", "emit-exe flags");
+    List<String> noRelease = ["check", "a.qiu", "--release"];
+    expect(!cliParse(noRelease).ok, "check rejects release");
+    List<String> targetOnCheck = ["check", "a.qiu", "--target", "linux/amd64"];
+    expect(!cliParse(targetOnCheck).ok, "check rejects target");
+    List<String> targetOnBuild = ["build", "a.qiu", "--target", "linux/amd64"];
+    expect(!cliParse(targetOnBuild).ok, "build rejects target");
+    List<String> outOnRun = ["run", "a.qiu", "-o", "out"];
+    expect(!cliParse(outOnRun).ok, "run rejects -o");
+    List<String> statsOnly = ["check", "a.qiu", "--cache-stats"];
+    expect(!cliParse(statsOnly).ok, "cache-stats needs cache-dir");
+    List<String> emptyCache = ["check", "a.qiu", "--cache-dir", ""];
+    expect(!cliParse(emptyCache).ok, "empty cache dir rejected");
+    List<String> dupCache = ["check", "a.qiu", "--cache-dir", "a", "--cache-dir", "b"];
+    expect(!cliParse(dupCache).ok, "duplicate cache-dir rejected");
+    List<String> missingOut = ["build", "a.qiu", "-o"];
+    expect(!cliParse(missingOut).ok, "missing -o value");
+    List<String> emptyOut = ["build", "a.qiu", "-o", ""];
+    CliPlan eo = cliParse(emptyOut);
+    expect(eo.ok && eo.out == "", "empty output path reaches output policy");
+    List<String> missingCacheValue = ["check", "a.qiu", "--cache-dir"];
+    expect(!cliParse(missingCacheValue).ok, "missing cache-dir value");
+}
+
+void testRunArguments() {
+    List<String> args = ["run", "a.qiu", "--release", "--cache-dir", "cache", "--cache-stats", "--", "--release", "", "-o", "x"];
+    CliPlan p = cliParse(args);
+    expect(p.ok && p.release && p.cacheDir == "cache" && p.stats, "run options");
+    expectInt(p.programArgs.length, 4, "program arg count");
+    expectString(p.programArgs[0], "--release", "first program arg");
+    expectString(p.programArgs[1], "", "empty program arg");
+    expectString(p.programArgs[2], "-o", "third program arg");
+    List<String> doubleDash = ["run", "a.qiu", "--", "--"];
+    CliPlan dd = cliParse(doubleDash);
+    expect(dd.ok && dd.programArgs.length == 1 && dd.programArgs[0] == "--", "second -- is a program arg");
+    List<String> danglingCache = ["run", "a.qiu", "--cache-dir", "--", "x"];
+    expect(!cliParse(danglingCache).ok, "cache-dir before -- is dangling");
+    List<String> testDash = ["test", "a.qiu", "--", "arg"];
+    expect(!cliParse(testDash).ok, "test rejects --");
+    List<String> after = ["run", "a.qiu", "--target", "linux/amd64", "--", "x"];
+    expect(!cliParse(after).ok, "run rejects target before --");
+    List<String> checkDash = ["check", "a.qiu", "--"];
+    expect(!cliParse(checkDash).ok, "check rejects --");
+}
+
+void testCacheCommands() {
+    List<String> clean = ["cache", "clean", "dir"];
+    CliPlan c = cliParse(clean);
+    expect(c.ok && c.kind == "cache" && c.cacheArgs.length == 2 && c.cacheArgs[0] == "clean", "cache clean");
+    List<String> store = ["cache", "store", "dir", "a.qiu"];
+    CliPlan s = cliParse(store);
+    expect(s.ok && s.cacheArgs.length == 3 && s.cacheArgs[0] == "store", "cache store");
+    List<String> verify = ["cache", "verify", "dir", "a.qiu"];
+    expect(cliParse(verify).ok, "cache verify");
+    List<String> badSuffix = ["cache", "store", "dir", "a.txt"];
+    expect(!cliParse(badSuffix).ok, "cache source suffix");
+    List<String> badAction = ["cache", "drop", "dir", "a.qiu"];
+    expect(!cliParse(badAction).ok, "unknown cache action");
+    List<String> badArity = ["cache", "clean"];
+    expect(!cliParse(badArity).ok, "cache clean arity");
+    List<String> extra = ["cache", "clean", "dir", "extra"];
+    expect(!cliParse(extra).ok, "cache clean extra arg");
+}
+
+void testPathsAndQuotes() {
+    expectString(cliBaseName("examples/hello.qiu"), "hello.qiu", "base name");
+    expectString(cliBaseName("plain.qiu"), "plain.qiu", "base name without dir");
+    expectString(cliDirName("examples/hello.qiu"), "examples", "dir name");
+    expectString(cliDirName("plain.qiu"), ".", "dir name dot");
+    expectString(cliDirName("/x"), "/", "dir name root");
+    expectString(cliJoin(".", "std/a.qiu"), "std/a.qiu", "join dot");
+    expectString(cliJoin("/tmp/x", "a"), "/tmp/x/a", "join absolute");
+    expectString(cliJoin("/tmp/x/", "a"), "/tmp/x/a", "join trailing slash");
+    expect(cliValidTarget("darwin/arm64") && cliValidTarget("linux/amd64") && cliValidTarget("linux/arm64"), "valid targets");
+    expect(!cliValidTarget("linux/riscv64") && !cliValidTarget(""), "invalid targets");
+    expectString(cliTargetName(0), "darwin/arm64", "target code darwin");
+    expectString(cliTargetName(1), "linux/arm64", "target code arm64");
+    expectString(cliTargetName(2), "linux/amd64", "target code amd64");
+    expectString(cliTargetName(3), "", "unknown target code");
+    expectString(cliQuote("a"), "\"a\"", "quote plain");
+    expectString(cliQuote("a\"b\\c"), "\"a\\\"b\\\\c\"", "quote escapes");
+    expectString(cliQuote("a\nb\tc"), "\"a\\nb\\tc\"", "quote controls");
+    expectString(cliSpaces(3), "   ", "spaces");
+    expectString(cliSpaces(0), "", "empty spaces");
+}
+
+void testTestNames() {
+    expect(cliIsTestName("test"), "bare test");
+    expect(cliIsTestName("testFirst"), "uppercase suffix");
+    expect(cliIsTestName("test_split"), "underscore suffix");
+    expect(cliIsTestName("test解析"), "CJK suffix");
+    expect(cliIsTestName("test1"), "digit suffix");
+    expect(!cliIsTestName("testing"), "lowercase g");
+    expect(!cliIsTestName("tester"), "lowercase r");
+    expect(!cliIsTestName("testé"), "Latin lowercase");
+    expect(!cliIsTestName("TestFirst"), "prefix is case-sensitive");
+}
+
+void testBuildTestTail() {
+    List<String> tests = ["testA", "test_解析"];
+    String tail = cliBuildTestTail(false, tests);
+    String want = "void main() {\n\tif (argCount() != 1) { fail(\"ql test: missing test selector\"); }\n\tString selector = arg(0);\n\tif (selector == \"testA\") { testA(); return; }\n\tif (selector == \"test_解析\") { test_解析(); return; }\n\tfail(\"ql test: unknown test \" + selector);\n}\n";
+    expectString(tail, want, "dispatch tail");
+    List<String> single = ["testA"];
+    String withNewline = cliBuildTestTail(true, single);
+    expect(startsWith(withNewline, "\nvoid main() {\n"), "leading newline");
+    List<String> none = [];
+    String empty = cliBuildTestTail(false, none);
+    expect(empty.contains("fail(\"ql test: unknown test \" + selector);"), "empty dispatch");
+}
+
+void testDiagnosticLines() {
+    _expectLine("abc\nsecond", 1, 2, "abc", 1);
+    _expectLine("abc\nsecond", 2, 3, "second", 2);
+    _expectLine("void main(){\r\n\tint 中文 = 1; bad();\r\n}", 2, 14, "    int 中文 = 1; bad();", 18);
+    _expectLine("a\tb", 1, 3, "a   b", 4);
+    _expectLine("a\x01b", 1, 2, "a\uFFFDb", 1);
+    _expectLine("秋浪", 1, 2, "秋浪", 2);
+    byte[] bytes = new byte[3];
+    bytes[0] = 97;
+    bytes[1] = 98;
+    bytes[2] = 99;
+    CliDiagLine missing = cliDiagnosticLine(bytes, 0, 1);
+    expect(!missing.found, "line zero missing");
+}

@@ -45,6 +45,7 @@ type nativeAsm interface {
 	leaString(rd uint32, s string) string
 	copyWords(dst, src uint32, size int)
 	syscall(number uint64)
+	platform() int
 	blr(rn uint32)
 	ret()
 	resolve() error
@@ -64,4 +65,18 @@ const (
 	darwinGettimeofday = 116
 	darwinMmap         = 197
 	darwinMunmap       = 73
+	darwinFork         = 2
+	darwinWait4        = 7
+	darwinUnlink       = 10
+	darwinChmod        = 15
+	darwinGetpid       = 20
+	darwinReadlink     = 58
+	darwinExecve       = 59
+	darwinDup2         = 90
+	darwinRename       = 128
+	darwinMkdir        = 136
+	darwinRmdir        = 137
+	darwinProcInfo     = 336
+	darwinStat64       = 338
+	darwinLstat64      = 340
 )

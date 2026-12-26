@@ -357,6 +357,86 @@ void _armLinuxSyscall(mut Asm a, int call) {
         _armMovReg(a, 1, 0);
         _armMovImm(a, 0, -100);
     }
+    if (call == darwinFork()) {
+        number = 220;
+        _armMovImm(a, 0, 17);
+        _armMovImm(a, 1, 0);
+        _armMovImm(a, 2, 0);
+        _armMovImm(a, 3, 0);
+        _armMovImm(a, 4, 0);
+    }
+    if (call == darwinExecve()) { number = 221; }
+    if (call == darwinWait4()) { number = 260; }
+    if (call == darwinGetpid()) { number = 172; }
+    if (call == darwinDup2()) {
+        number = 24;
+        _armMovImm(a, 2, 0);
+    }
+    if (call == darwinUnlink()) {
+        number = 35;
+        _armMovReg(a, 9, 0);
+        _armMovImm(a, 0, -100);
+        _armMovReg(a, 1, 9);
+        _armMovImm(a, 2, 0);
+    }
+    if (call == darwinRmdir()) {
+        number = 35;
+        _armMovReg(a, 9, 0);
+        _armMovImm(a, 0, -100);
+        _armMovReg(a, 1, 9);
+        _armMovImm(a, 2, 512);
+    }
+    if (call == darwinChmod()) {
+        number = 53;
+        _armMovReg(a, 2, 1);
+        _armMovReg(a, 1, 0);
+        _armMovImm(a, 0, -100);
+    }
+    if (call == darwinRename()) {
+        number = 38;
+        _armMovReg(a, 9, 0);
+        _armMovReg(a, 10, 1);
+        _armMovImm(a, 0, -100);
+        _armMovReg(a, 1, 9);
+        _armMovImm(a, 2, -100);
+        _armMovReg(a, 3, 10);
+    }
+    if (call == darwinMkdir()) {
+        number = 34;
+        _armMovReg(a, 9, 0);
+        _armMovReg(a, 10, 1);
+        _armMovImm(a, 0, -100);
+        _armMovReg(a, 1, 9);
+        _armMovReg(a, 2, 10);
+    }
+    if (call == darwinLstat64()) {
+        number = 79;
+        _armMovReg(a, 9, 0);
+        _armMovReg(a, 10, 1);
+        _armMovImm(a, 0, -100);
+        _armMovReg(a, 1, 9);
+        _armMovReg(a, 2, 10);
+        _armMovImm(a, 3, 256);
+    }
+    if (call == darwinStat64()) {
+        number = 79;
+        _armMovReg(a, 9, 0);
+        _armMovReg(a, 10, 1);
+        _armMovImm(a, 0, -100);
+        _armMovReg(a, 1, 9);
+        _armMovReg(a, 2, 10);
+        _armMovImm(a, 3, 0);
+    }
+    if (call == darwinReadlink()) {
+        number = 78;
+        _armMovReg(a, 9, 0);
+        _armMovReg(a, 10, 1);
+        _armMovReg(a, 11, 2);
+        _armMovImm(a, 0, -100);
+        _armMovReg(a, 1, 9);
+        _armMovReg(a, 2, 10);
+        _armMovReg(a, 3, 11);
+    }
     _armMovReg(a, 16, 8);
     _armMovImm(a, 8, number);
     a.words.add(3556769793);

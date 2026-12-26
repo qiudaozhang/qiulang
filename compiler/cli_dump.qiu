@@ -1,0 +1,8 @@
+// Qiu compiler CLI entry used by the differential harness. It is the
+// self-hosted command driver: argument validation, native build/run commands,
+// diagnostics rendering and the test runner.
+import local.cli;
+
+void main() {
+    cliMain();
+}
