@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selfcheck:
+    if: github.event.repository.private == false
+    name: selfcheck (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            host: linux-amd64
+          - runner: ubuntu-24.04-arm
+            host: linux-arm64
+          - runner: macos-15
+            host: darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      QL: ./bootstrap/ql-${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check bootstrap binaries
+        working-directory: bootstrap
+        run: shasum -a 256 -c SHA256SUMS
+      - name: Build bootstrap tool
+        run: '"$QL" build compiler/bootstrap_tool.qiu -o ./ql-bootstrap'
+      - name: Compare generations and test the rebuilt compiler
+        run: ./ql-bootstrap selfcheck --compiler "$QL"
+      - name: Check that bootstrap files are unchanged
+        run: git diff --exit-code HEAD -- bootstrap/

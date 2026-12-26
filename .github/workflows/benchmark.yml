@@ -1,0 +1,33 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check bootstrap binaries
+        working-directory: bootstrap
+        run: shasum -a 256 -c SHA256SUMS
+      - name: Build the current compiler
+        run: ./bootstrap/ql-linux-amd64 build compiler/cli_dump.qiu -o ./ql-stage2
+      - name: Test benchmark tools
+        run: python3 -B benchmarks/test_measure.py
+      - name: Measure and summarize
+        run: |
+          python3 benchmarks/measure.py --compiler ./ql-stage2 --timeout 900 > samples.csv
+          cat samples.csv
+          ./ql-stage2 run benchmarks/report.qiu -- samples.csv >> "$GITHUB_STEP_SUMMARY"

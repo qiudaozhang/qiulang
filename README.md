@@ -1,5 +1,9 @@
 # 秋浪 QiuLang
 
+[![CI](https://github.com/qiudaozhang/qiulang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/qiudaozhang/qiulang/actions/workflows/ci.yml) · [MIT 许可证](LICENSE)
+
+> 秋浪处于实验阶段，尚未发布正式版本。语法、标准库 API 和编译器行为都可能发生不兼容变化。
+
 秋浪是一个静态类型、编译为原生程序的语言原型。源码后缀为 `.qiu`，编译器命令为 `ql`。目前以单文件小程序为目标。
 
 [独立工具链路线图](ROADMAP.md) 记录了从标准库迁移、原生代码生成到编译器自举的阶段和验收条件。整数数学、字符串处理、JSON、UTC 日期算法、文件读写的可移植部分和集合算法已用秋浪实现。
@@ -507,6 +511,10 @@ void main() {
 生成的程序没有语言级 GC。局部值和定长数组字面量使用自动存储期，字符串字面量使用静态数据。动态数组、共享对象、拼接产生的字符串和集合的底层存储使用受管堆，macOS arm64、Linux arm64 和 Linux x86-64 原生后端分别通过 Darwin/Linux `mmap`/`munmap` 和自维护的引用计数清理。List 使用可扩容连续数组，Map 使用开放寻址哈希表。大对象复制会增加开销，过深递归或过大局部数组可能耗尽栈。支持本地多文件模块，尚无语言级并发。当前适合验证语法与执行模型。
 
 ## 验证与测试
+
+推送到 `main` 或向 `main` 提交 PR 时，[CI](.github/workflows/ci.yml) 在 Linux amd64、Linux arm64 和 macOS arm64 上分别校验引导文件、构建工具并运行 `selfcheck`。开发中的源码允许生成与引导版本不同的编译器，但第二代和第三代必须逐字节一致。
+
+[Benchmark](.github/workflows/benchmark.yml) 仅手动运行，使用 Linux amd64 上从当前源码构建的编译器。原始数据写入运行日志，汇总表显示在任务摘要中。两个工作流只在公开仓库中运行，不创建版本或上传构建产物。
 
 所有当前验证都只需要已发布的秋浪引导编译器和项目源码，不需要 Go、C 编译器或 C 开发包。引导工具把校验、自检、重建和完整测试串在一起：
 
