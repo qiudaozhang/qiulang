@@ -18,6 +18,7 @@ void _expectLine(String src, int line, int column, String wantText, int wantCare
 
 void testUsageAndParse() {
     expect(startsWith(cliUsage(), "用法: ql check|emit-ir|emit-c"), "usage prefix");
+    expect(cliUsage().contains("磁盘缓存未启用"), "usage explains cache compatibility");
 
     List<String> help = ["--help"];
     CliPlan h = cliParse(help);

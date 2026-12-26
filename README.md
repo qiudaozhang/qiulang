@@ -400,8 +400,10 @@ cp bootstrap/ql-darwin-arm64 ./ql
 
 - 只有入口文件可以定义 `void main()`。所有加载的文件共享公开名称，函数和类直接按名称引用。公开名称重复会报错。
 - 多文件程序中，以 `_` 开头的标识符只在本文件可见。不同模块可以使用同名的私有函数、类型和字段。
-- 每个文件只能导入同一模块一次。多个文件导入同一模块时只加载一份。导入环会报告依赖链，源码错误保留各文件的路径和行列。
-- `check`、`emit-*`、`build`、`run` 和 `test` 都只需指定入口文件。编译时要保留被导入的源码文件；当前秋浪编译器每次完整加载和检查，不保留磁盘缓存。
+- 每个文件只能导入同一模块一次。多个文件导入同一模块时只加载一份。导入环会报告依赖链和导入语句的位置，源码错误保留各文件的路径、行列和字节偏移。
+- 以 [成绩报告示例](examples/modules/main.qiu) 为例，入口依次导入 `local.report.summary` 和 `local.report.title`，加载顺序为 `main` → `local.report.summary` → `local.report.format` → `local.report.title` → `std.errors` → `std.strings` → `runtime.collections`；`summary` 与 `title` 中同名的私有 `_label` 各自保留独立前缀，共用的 `format` 只加载一次。循环依赖的诊断指向导入语句所在模块的路径和行列，消息列出完整依赖链。
+- `check`、`emit-*`、`build`、`run` 和 `test` 都只需指定入口文件，接受 `./`、`../` 等不同拼写的入口路径并把本地模块解析到入口目录。`ql test` 发现入口及加载的本地模块中的测试函数，按模块加载顺序和声明顺序执行，不扫描标准库或集合运行时；[跨模块测试示例](examples/modules/tests.qiu) 输出 `PASS testReport`、`PASS testEmptySummary`。见[加载器测试](compiler/loader_test.qiu)。
+- 编译时要保留被导入的源码文件；当前秋浪编译器每次完整加载和检查，不保留磁盘缓存。
 
 ## 标准库
 
@@ -413,7 +415,7 @@ cp bootstrap/ql-darwin-arm64 ./ql
 
 ### 旧 Go 工具链的缓存与增量构建（已归档）
 
-磁盘缓存、检查结果序列化、缓存键、符号依赖图和 `cache` 子命令属于旧 Go 工具链，相关实现、测试和基准已归档到 [legacy/go](legacy/go/README.md) 与 [legacy/benchmarks](legacy/benchmarks/README.md)。当前秋浪编译器解析并接受 `--cache-dir`/`--cache-stats`，但每次仍执行完整的前端检查，不读写磁盘缓存；`cache` 子命令返回不可用错误。`emit-c` 同样只保留在归档的 Go 实现中。
+磁盘缓存、检查结果序列化、缓存键、符号依赖图和 `cache` 子命令属于旧 Go 工具链，相关实现、测试和基准已归档到 [legacy/go](legacy/go/README.md) 与 [legacy/benchmarks](legacy/benchmarks/README.md)。8.2 分阶段测量显示读取、词法、语法阶段约 95 ms，只占 `check` 约 18%、macOS `emit-exe` 约 1%，因此暂不启用磁盘缓存；当前秋浪编译器解析并接受 `--cache-dir`/`--cache-stats`，但不创建缓存目录、始终执行完整检查，`cache` 子命令返回明确的不可用错误。`emit-c` 同样只保留在归档的 Go 实现中。见[分阶段耗时与缓存评估](benchmarks/README.md#分阶段耗时与缓存评估)。
 
 ### 常用函数
 
@@ -536,7 +538,8 @@ cp bootstrap/ql-darwin-arm64 ./ql
 
 当前完整测试由 [`compiler/bootstrap_tool.qiu`](compiler/bootstrap_tool.qiu) 驱动：
 
-- 11 个秋浪测试文件、62 个测试函数：[lexer_test.qiu](compiler/lexer_test.qiu)、[parser_test.qiu](compiler/parser_test.qiu)、[checker_test.qiu](compiler/checker_test.qiu)、[ir_test.qiu](compiler/ir_test.qiu)、[native_test.qiu](compiler/native_test.qiu)、[link_test.qiu](compiler/link_test.qiu)、[cli_test.qiu](compiler/cli_test.qiu)、[tests/language_test.qiu](tests/language_test.qiu)、[tests/stdlib_test.qiu](tests/stdlib_test.qiu)、[tests/files_test.qiu](tests/files_test.qiu) 和 [examples/tests/strings_test.qiu](examples/tests/strings_test.qiu)。
+- 13 个秋浪测试文件、69 个测试函数：[lexer_test.qiu](compiler/lexer_test.qiu)、[parser_test.qiu](compiler/parser_test.qiu)、[checker_test.qiu](compiler/checker_test.qiu)、[ir_test.qiu](compiler/ir_test.qiu)、[native_test.qiu](compiler/native_test.qiu)、[link_test.qiu](compiler/link_test.qiu)、[cli_test.qiu](compiler/cli_test.qiu)、[loader_test.qiu](compiler/loader_test.qiu)、[tests/language_test.qiu](tests/language_test.qiu)、[tests/stdlib_test.qiu](tests/stdlib_test.qiu)、[tests/files_test.qiu](tests/files_test.qiu)、[examples/tests/strings_test.qiu](examples/tests/strings_test.qiu) 和 [examples/modules/tests.qiu](examples/modules/tests.qiu)。
+- 加载器测试覆盖共享依赖模块只加载一次、循环导入依赖链与错误行列偏移、跨模块私有同名符号、规范化入口路径和测试分发复用已加载模块；跨模块测试示例验证测试发现范围。
 - [语言测试](tests/language_test.qiu)覆盖算术与短路、受检边界、递归、数组与字节、字符串/UTF-8、类复制、泛型、List/Map 写时复制和 `shared` 引用语义；[标准库测试](tests/stdlib_test.qiu)覆盖数组、数学、`Result`、JSON 边界与代理对、UTC 日期和系统时钟；[文件测试](tests/files_test.qiu)覆盖任意字节读写、缓冲区扩容、追加、大文件、非法 UTF-8、错误路径、目录/重命名/删除和宿主接口。
 - 13 个示例的构建和运行输出，包括本地跨模块、参数转发（含 UTF-8、空参数和 `--`）和任意字节文件复制。
 - 标准库全量导入检查、编译器诊断摘录、输出路径保护，以及失败测试运行器的 `PASS`/`FAIL` 汇总检查。

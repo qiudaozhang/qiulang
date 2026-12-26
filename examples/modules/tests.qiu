@@ -1,0 +1,9 @@
+import std.test;
+import local.report.summary;
+import local.report.title;
+import local.report.tests;
+
+void testReport() {
+    List<int> scores = [82, 96, 91];
+    expectString(title("  秋浪  ") + summary(scores), "课程：秋浪，最高分：96", "report modules");
+}

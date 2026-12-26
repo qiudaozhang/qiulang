@@ -1,0 +1,7 @@
+import std.test;
+import local.report.summary;
+
+void testEmptySummary() {
+    List<int> scores = [];
+    expectString(summary(scores), "最高分：暂无", "empty score summary");
+}

@@ -20,7 +20,7 @@ import local.native_link;
 import local.loader;
 
 String cliUsage() {
-    return "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql test 文件.qiu [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql run 文件.qiu [ 编译选项 ] [ -- 程序参数... ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录";
+    return "用法: ql check|emit-ir|emit-c|emit-obj|emit-exe|run|build 文件.qiu [ -o 输出路径 ] [ --target darwin/arm64|linux/amd64|linux/arm64 ] [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql test 文件.qiu [ --release ] [ --cache-dir 目录 [ --cache-stats ] ]\n      ql run 文件.qiu [ 编译选项 ] [ -- 程序参数... ]\n      ql cache store|verify 缓存目录 文件.qiu\n      ql cache clean 缓存目录\n      磁盘缓存未启用；--cache-dir 与 --cache-stats 仅做参数兼容";
 }
 
 class CliPlan {
@@ -702,7 +702,7 @@ int cliExecute(List<String> args, String root) {
         return 0;
     }
     if (plan.kind == "cache") {
-        reportError("", 0, 0, "缓存命令暂由 Go 引导编译器提供");
+        reportError("", 0, 0, "缓存命令不可用：当前编译器不读写磁盘缓存");
         return 1;
     }
     String mode = plan.mode;

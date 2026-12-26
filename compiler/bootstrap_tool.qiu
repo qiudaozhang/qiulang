@@ -583,15 +583,17 @@ List<String> _unitTests() {
         "compiler/native_test.qiu",
         "compiler/link_test.qiu",
         "compiler/cli_test.qiu",
+        "compiler/loader_test.qiu",
         "tests/language_test.qiu",
         "tests/stdlib_test.qiu",
         "tests/files_test.qiu",
-        "examples/tests/strings_test.qiu"
+        "examples/tests/strings_test.qiu",
+        "examples/modules/tests.qiu"
     ];
 }
 
 List<int> _unitCounts() {
-    return [7, 8, 8, 6, 4, 4, 7, 6, 5, 4, 3];
+    return [7, 8, 8, 6, 4, 4, 7, 5, 6, 5, 4, 3, 2];
 }
 
 List<String> _exampleFiles() {
@@ -830,6 +832,22 @@ bool _runCLIChecks(mut Tool t, String compiler) {
         return false;
     }
     println("PASS output policy");
+
+    String cacheDir = _joinPath(t.work, "cache-disabled");
+    List<String> cachedArgs = ["check", "examples/hello.qiu", "--cache-dir", cacheDir, "--cache-stats"];
+    RunResult cached = _run(t, compiler, cachedArgs);
+    if (cached.status != 0 || cached.out != "" || cached.err != "" || hostFileKind(cacheDir) != 0) {
+        _fail("cache compatibility options changed behavior\n" + _commandFailure("check cache options", cached));
+        return false;
+    }
+    List<String> cacheArgs = ["cache", "clean", cacheDir];
+    RunResult cacheRun = _run(t, compiler, cacheArgs);
+    if (cacheRun.status != 1 || cacheRun.out != "" ||
+        cacheRun.err != "缓存命令不可用：当前编译器不读写磁盘缓存\n") {
+        _fail("cache subcommand should report unavailable\n" + _commandFailure("cache clean", cacheRun));
+        return false;
+    }
+    println("PASS cache option compatibility");
 
     String failing = _workFile(t, "failing_test.qiu");
     String failingSource = "import std.test;\n" +

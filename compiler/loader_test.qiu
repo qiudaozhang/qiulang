@@ -1,0 +1,215 @@
+// Local module loader regression cases: dependency order with shared modules,
+// circular-import diagnostics, private names that collide across modules,
+// normalized entry paths, and test-harness reuse of loaded modules.
+import std.test;
+import std.files;
+import std.host;
+import local.ast;
+import local.loader;
+import local.checker;
+
+String _fixtureRoot(String label) {
+    String dir = hostEnv("TMPDIR");
+    if (dir == "") { dir = "/tmp"; }
+    while (dir.byteLength > 1 && dir.byteAt(dir.byteLength - 1) == 47) {
+        dir = dir.byteSlice(0, dir.byteLength - 1);
+    }
+    return dir + "/.qiu-loader-" + String(hostPid()) + "-" + label;
+}
+
+String _prepareFixture(String label) {
+    String root = _fixtureRoot(label);
+    expectInt(hostMkdir(root, 448), 0, "create module fixture directory");
+    return root;
+}
+
+void _writeFixture(String path, String text) {
+    Result<bool> wrote = writeFile(path, text);
+    expect(wrote.ok, "write module fixture " + path + ": " + wrote.error);
+}
+
+String _readFixture(String path) {
+    Result<String> read = readFile(path);
+    expect(read.ok, "read module fixture " + path + ": " + read.error);
+    return read.value;
+}
+
+void _fillFixtureBytes(String text, mut byte[] data) {
+    int i = 0;
+    while (i < text.byteLength) {
+        data[i] = text.byteAt(i);
+        i = i + 1;
+    }
+}
+
+LoadResult _loadEntry(String entry, String text) {
+    byte[] data = new byte[text.byteLength];
+    _fillFixtureBytes(text, data);
+    return loadProgram(".", entry, data);
+}
+
+LoadResult _withHarness(LoadResult loaded, String text) {
+    byte[] data = new byte[text.byteLength];
+    _fillFixtureBytes(text, data);
+    return withTestHarness(loaded, data);
+}
+
+void _cleanupFixture(String root, List<String> names) {
+    int i = 0;
+    while (i < names.length) {
+        hostUnlink(root + "/" + names[i]);
+        i = i + 1;
+    }
+    hostRmdir(root);
+}
+
+void _writeSharedFixture(String root) {
+    _writeFixture(root + "/main.qiu",
+        "import local.left;\nimport local.right;\nString _name() { return \"main\"; }\n"
+        + "void main() { println(_name() + left() + right()); }\n");
+    _writeFixture(root + "/left.qiu",
+        "import local.common;\nString _name() { return \"left\"; }\n"
+        + "String left() { return _name() + common(); }\n");
+    _writeFixture(root + "/right.qiu",
+        "import local.common;\nString _name() { return \"right\"; }\n"
+        + "String right() { return _name() + common(); }\n");
+    _writeFixture(root + "/common.qiu", "String common() { return \"common\"; }\n");
+}
+
+List<String> _sharedNames() {
+    return ["main.qiu", "left.qiu", "right.qiu", "common.qiu"];
+}
+
+List<String> _sharedIds() {
+    return ["main", "local.left", "local.common", "local.right", "runtime.collections"];
+}
+
+List<String> _cycleNames() {
+    return ["main.qiu", "a.qiu", "b.qiu"];
+}
+
+List<String> _harnessNames() {
+    return ["main.qiu", "helper.qiu"];
+}
+
+void _expectIds(LoadResult loaded, List<String> want) {
+    expectInt(loaded.modules.length, want.length, "module count");
+    int i = 0;
+    while (i < want.length && i < loaded.modules.length) {
+        expectString(loaded.modules[i].id, want[i], "module order at " + String(i));
+        i = i + 1;
+    }
+}
+
+bool _hasFunctionKey(CheckedProgram program, String key) {
+    int i = 0;
+    while (i < program.functions.length) {
+        if (program.functions[i].key == key) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+int _functionKeysEnding(CheckedProgram program, String suffix) {
+    int count = 0;
+    int i = 0;
+    while (i < program.functions.length) {
+        String key = program.functions[i].key;
+        if (key.byteLength >= suffix.byteLength &&
+            key.byteSlice(key.byteLength - suffix.byteLength, key.byteLength) == suffix) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+void testSharedDependencyOrder() {
+    String root = _prepareFixture("shared");
+    _writeSharedFixture(root);
+    String entry = root + "/main.qiu";
+    LoadResult loaded = _loadEntry(entry, _readFixture(entry));
+    expect(loaded.ok, "shared dependency fixture loads: " + loaded.message);
+    _expectIds(loaded, _sharedIds());
+    expectString(loaded.modules[0].prefix, "_local6d61696e", "entry module prefix");
+    expectString(loaded.modules[1].prefix, "_local6c6f63616c2e6c656674", "left module prefix");
+    expectString(loaded.modules[2].prefix, "_local6c6f63616c2e636f6d6d6f6e", "shared module prefix");
+    expectString(loaded.modules[3].prefix, "_local6c6f63616c2e7269676874", "right module prefix");
+    expectString(loaded.modules[1].file, root + "/left.qiu", "left module path");
+    expectString(loaded.modules[2].file, root + "/common.qiu", "shared module path");
+    expectString(loaded.modules[3].file, root + "/right.qiu", "right module path");
+    _cleanupFixture(root, _sharedNames());
+}
+
+void testCircularImportDiagnostic() {
+    String root = _prepareFixture("cycle");
+    String entry = root + "/main.qiu";
+    _writeFixture(entry, "import local.a;\nvoid main() {}\n");
+    _writeFixture(root + "/a.qiu", "// a\nimport local.b;\nString a() { return \"a\"; }\n");
+    _writeFixture(root + "/b.qiu", "// b\n\nimport local.a;\nString b() { return \"b\"; }\n");
+    LoadResult loaded = _loadEntry(entry, _readFixture(entry));
+    expect(!loaded.ok, "circular import is rejected");
+    expectString(loaded.message, "模块依赖环: local.a -> local.b -> local.a", "cycle chain");
+    expectString(loaded.file, root + "/b.qiu", "cycle error module path");
+    expectInt(loaded.line, 3, "cycle error line");
+    expectInt(loaded.column, 14, "cycle error column");
+    expectInt(loaded.offset, 19, "cycle error byte offset");
+    _cleanupFixture(root, _cycleNames());
+}
+
+void testPrivateSameNameSymbols() {
+    String root = _prepareFixture("private");
+    _writeSharedFixture(root);
+    String entry = root + "/main.qiu";
+    LoadResult loaded = _loadEntry(entry, _readFixture(entry));
+    expect(loaded.ok, "private-name fixture loads: " + loaded.message);
+    CheckResult checked = checkModules(loaded.modules);
+    expect(checked.ok, "private-name fixture checks: " + checked.message);
+    expect(_hasFunctionKey(checked.program, "_local6d61696e_name"), "entry private key");
+    expect(_hasFunctionKey(checked.program, "_local6c6f63616c2e6c656674_name"), "left private key");
+    expect(_hasFunctionKey(checked.program, "_local6c6f63616c2e7269676874_name"), "right private key");
+    expectInt(_functionKeysEnding(checked.program, "_name"), 3, "three distinct private functions");
+    expect(checked.program.checkedFunctions.contains("_name"), "private display name stripped");
+    _cleanupFixture(root, _sharedNames());
+}
+
+void testEntryPathNormalization() {
+    String root = _prepareFixture("paths");
+    _writeSharedFixture(root);
+    String actual = root + "/main.qiu";
+    String mainText = _readFixture(actual);
+    List<String> paths = [actual, root + "/./main.qiu", root + "/sub/../main.qiu"];
+    int i = 0;
+    while (i < paths.length) {
+        LoadResult loaded = _loadEntry(paths[i], mainText);
+        expect(loaded.ok, "entry path loads: " + paths[i] + ": " + loaded.message);
+        _expectIds(loaded, _sharedIds());
+        expectString(loaded.mainFile, paths[i], "entry path retained for source display");
+        expectString(loaded.modules[0].prefix, "_local6d61696e", "entry prefix stable");
+        expectString(loaded.modules[2].file, root + "/common.qiu", "shared module path normalized");
+        i = i + 1;
+    }
+    _cleanupFixture(root, _sharedNames());
+}
+
+void testTestHarnessKeepsLoadedModules() {
+    String root = _prepareFixture("harness");
+    String entry = root + "/main.qiu";
+    String entryText = "import std.test;\nimport local.helper;\n"
+        + "void testEntry() { expect(true, \"entry\"); }\n";
+    _writeFixture(entry, entryText);
+    _writeFixture(root + "/helper.qiu",
+        "import std.test;\nvoid testHelper() { expect(true, \"helper\"); }\n");
+    LoadResult loaded = _loadEntry(entry, entryText);
+    expect(loaded.ok, "test harness fixture loads: " + loaded.message);
+    List<String> before = ["main", "std.args", "std.diagnostics", "std.test", "local.helper", "runtime.collections"];
+    _expectIds(loaded, before);
+    String harnessText = entryText + "\nvoid main() {}\n";
+    LoadResult suite = _withHarness(loaded, harnessText);
+    expect(suite.ok, "withTestHarness parses: " + suite.message);
+    _expectIds(suite, before);
+    expectString(suite.modules[0].kind, "main", "entry kind preserved");
+    expectString(suite.modules[0].prefix, "_local6d61696e", "entry prefix preserved");
+    expectInt(suite.modules[0].eofOffset, harnessText.byteLength, "entry eof offset updated");
+    _cleanupFixture(root, _harnessNames());
+}
