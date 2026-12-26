@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"os"
@@ -354,4 +355,38 @@ func TestTestRunnerExample(t *testing.T) {
 	if status != 0 || out != want || stderr != "" {
 		t.Fatalf("status=%d out=%q stderr=%q", status, out, stderr)
 	}
+}
+
+func TestTestRunnerLogFormatting(t *testing.T) {
+	long := strings.Repeat("x", 8192)
+	for _, input := range []string{"", "\n\n", "\nfirst\n\nlast\n\n", long, long + "\n" + long + "!\n"} {
+		var got bytes.Buffer
+		out := bufio.NewWriter(&got)
+		wrote, err := writeTestLog(out, strings.NewReader(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		want := strings.TrimRight(input, "\n")
+		if want != "" {
+			want = "  " + strings.ReplaceAll(want, "\n", "\n  ") + "\n"
+		}
+		if got.String() != want || wrote != (want != "") {
+			t.Fatalf("input length %d: wrote=%v, got %d bytes, want %d", len(input), wrote, got.Len(), len(want))
+		}
+	}
+}
+
+func TestTestRunnerReportError(t *testing.T) {
+	if err := executeQiuTests("", nil, errorReportWriter{}); err == nil {
+		t.Fatal("expected report write failure")
+	}
+}
+
+type errorReportWriter struct{}
+
+func (errorReportWriter) Write([]byte) (int, error) {
+	return 0, errors.New("report unavailable")
 }

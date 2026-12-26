@@ -1,0 +1,36 @@
+// Match filepath.Clean for Unix module paths. Keep the original spelling
+// separately for reading the entry file and reporting its source positions.
+String cleanModulePath(String path) {
+    int n = path.byteLength;
+    bool absolute = n > 0 && path.byteAt(0) == 47;
+    List<String> parts = [];
+    int start = 0;
+    int i = 0;
+    while (i <= n) {
+        if (i == n || path.byteAt(i) == 47) {
+            String part = path.byteSlice(start, i);
+            if (part == "..") {
+                int last = parts.length - 1;
+                if (last >= 0 && parts[last] != "..") {
+                    parts.remove(last);
+                } else {
+                    if (!absolute) { parts.add(part); }
+                }
+            } else {
+                if (part != "" && part != ".") { parts.add(part); }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    String result = "";
+    if (absolute) { result = "/"; }
+    i = 0;
+    while (i < parts.length) {
+        if (i > 0) { result = result + "/"; }
+        result = result + parts[i];
+        i = i + 1;
+    }
+    if (result == "") { return "."; }
+    return result;
+}

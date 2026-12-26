@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -190,44 +191,107 @@ func qiuTestExecutable(program *CheckedProgram, opt testRunnerOptions) (string, 
 }
 
 func executeQiuTests(bin string, tests []string, out io.Writer) error {
+	report := bufio.NewWriter(out)
 	failed := 0
 	for _, name := range tests {
-		cmd := exec.Command(bin, name)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		err := cmd.Run()
-		if err == nil {
-			fmt.Fprintf(out, "PASS %s\n", name)
-			continue
-		}
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) {
+		pass, err := executeQiuTest(bin, name, report)
+		if err != nil {
 			return err
 		}
-		failed++
-		fmt.Fprintf(out, "FAIL %s\n", name)
-		writeTestFailure(out, stdout.Bytes(), stderr.Bytes(), exit.ExitCode())
+		if err := report.Flush(); err != nil {
+			return err
+		}
+		if !pass {
+			failed++
+		}
 	}
-	fmt.Fprintf(out, "%d passed, %d failed\n", len(tests)-failed, failed)
+	fmt.Fprintf(report, "%d passed, %d failed\n", len(tests)-failed, failed)
+	if err := report.Flush(); err != nil {
+		return err
+	}
 	if failed > 0 {
 		return exitCodeError(1)
 	}
 	return nil
 }
 
-func writeTestFailure(out io.Writer, stdout, stderr []byte, code int) {
+func executeQiuTest(bin, name string, report *bufio.Writer) (bool, error) {
+	// The executable lives in a private temporary directory. Keep only one
+	// test's logs there and read them back only when the test fails.
+	var logs [2]*os.File
+	for i := range logs {
+		f, err := os.CreateTemp(filepath.Dir(bin), "output-*")
+		if err != nil {
+			return false, err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		logs[i] = f
+	}
+	cmd := exec.Command(bin, name)
+	cmd.Stdout, cmd.Stderr = logs[0], logs[1]
+	err := cmd.Run()
+	if err == nil {
+		fmt.Fprintf(report, "PASS %s\n", name)
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false, err
+	}
+	fmt.Fprintf(report, "FAIL %s\n", name)
 	wrote := false
-	for _, data := range [][]byte{stdout, stderr} {
-		text := strings.TrimRight(string(data), "\n")
-		if text == "" {
-			continue
+	for _, f := range logs {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return false, err
 		}
-		for _, line := range strings.Split(text, "\n") {
-			fmt.Fprintf(out, "  %s\n", line)
+		printed, err := writeTestLog(report, f)
+		if err != nil {
+			return false, err
 		}
-		wrote = true
+		wrote = wrote || printed
 	}
 	if !wrote {
-		fmt.Fprintf(out, "  exit status %d\n", code)
+		fmt.Fprintf(report, "  exit status %d\n", exit.ExitCode())
+	}
+	return false, nil
+}
+
+// Delay blank lines until the next nonempty line to omit trailing newlines.
+// ReadSlice also bounds memory for a single very long line.
+func writeTestLog(out *bufio.Writer, src io.Reader) (bool, error) {
+	r := bufio.NewReader(src)
+	blank := 0
+	start, wrote := true, false
+	for {
+		part, err := r.ReadSlice('\n')
+		if start && len(part) == 1 && part[0] == '\n' {
+			blank++
+			continue
+		}
+		if len(part) > 0 {
+			if start {
+				for ; blank > 0; blank-- {
+					if _, e := out.WriteString("  \n"); e != nil {
+						return wrote, e
+					}
+				}
+				out.WriteString("  ")
+			}
+			if _, e := out.Write(part); e != nil {
+				return wrote, e
+			}
+			wrote = true
+			start = part[len(part)-1] == '\n'
+		}
+		if err == io.EOF {
+			if !start {
+				return wrote, out.WriteByte('\n')
+			}
+			return wrote, nil
+		}
+		if err != nil && err != bufio.ErrBufferFull {
+			return wrote, err
+		}
 	}
 }

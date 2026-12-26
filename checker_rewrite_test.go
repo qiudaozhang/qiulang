@@ -403,6 +403,7 @@ func TestCheckerRewriteModuleErrors(t *testing.T) {
 		{"self cycle", "import local.self;void main(){}", map[string]string{
 			"self": "import local.self;",
 		}},
+		{"import entry dotted path", "import local.main;void main(){}", nil},
 		{"import entry", "import local.main;void main(){}", nil},
 		{"second main", "import local.lib;void main(){}", map[string]string{
 			"lib": "void main(){}",
@@ -448,6 +449,9 @@ func TestCheckerRewriteModuleErrors(t *testing.T) {
 				}
 			}
 			path := filepath.Join(dir, "main.qiu")
+			if tc.name == "import entry dotted path" {
+				path = dir + "/./main.qiu"
+			}
 			if err := os.WriteFile(path, []byte(tc.main), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -547,3 +551,16 @@ func TestCheckerRewriteQiuTests(t *testing.T) {
 }
 
 var _ = strconv.Itoa
+
+func TestModulePathCleaning(t *testing.T) {
+	var src strings.Builder
+	src.WriteString("import std.test; import local.module_path; void testPaths() {\n")
+	for _, path := range []string{"", ".", "./main.qiu", "a//b/../c.qiu", "/../../main.qiu", "../a/../../b", "目录/./文件.qiu", "/"} {
+		fmt.Fprintf(&src, "expectString(cleanModulePath(%q), %q, %q);\n", path, filepath.Clean(path), path)
+	}
+	src.WriteString("}\n")
+	var out bytes.Buffer
+	if err := runQiuTests("compiler/module_path_test.qiu", src.String(), testRunnerOptions{}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+}

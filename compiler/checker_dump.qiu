@@ -12,6 +12,7 @@ import std.args;
 import std.diagnostics;
 import std.files;
 import local.ast;
+import local.module_path;
 import local.lexer;
 import local.parser;
 import local.checker;
@@ -155,12 +156,13 @@ class _Loader {
 }
 
 _Loader _newLoader(String root, String mainPath) {
-    String dir = _dirname(mainPath);
+    String clean = cleanModulePath(mainPath);
+    String dir = _dirname(clean);
     List<ModuleInput> modules = [];
     Map<String, int> index = {};
     Map<String, int> loadedStd = {};
     List<String> active = [];
-    return _Loader(root, dir, mainPath, modules, index, loadedStd, active, false, false, "", 0, 0, 0, "");
+    return _Loader(root, dir, clean, modules, index, loadedStd, active, false, false, "", 0, 0, 0, "");
 }
 
 void _loaderFailNode(mut _Loader ld, int mi, int ni, String message) {
