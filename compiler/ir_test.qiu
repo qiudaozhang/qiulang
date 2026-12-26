@@ -84,12 +84,21 @@ void testBuildAndDump() {
     String src = "int add(int a, int b) { return a + b; }\nvoid main() {\n    int n = add(2, 3);\n    println(n);\n}\n";
     IrProgram p = _build("sample.qiu", src);
     String out = dumpIR(p);
-    expect(_contains(out, "func add(v_a: int, v_b: int) -> int  @sample.qiu:1:5"), "add header");
-    expect(_contains(out, "checked.add"), "checked add");
-    expect(_contains(out, "call add"), "call add");
-    expect(_contains(out, "v_n: int = local"), "local slot");
-    expect(_contains(out, "func main() -> void"), "main header");
-    expect(_contains(out, "endfunc"), "endfunc");
+    String expected = "func add(v_a: int, v_b: int) -> int  @sample.qiu:1:5\n"
+        + "  t1: int = load v_a  @1:32\n"
+        + "  t2: int = load v_b  @1:36\n"
+        + "  t3: int = checked.add t1 t2  @1:34\n"
+        + "  return t3  @1:25\n"
+        + "endfunc\n"
+        + "func main() -> void  @sample.qiu:2:6\n"
+        + "  t1: int = const 2  @3:17\n"
+        + "  t2: int = const 3  @3:20\n"
+        + "  t3: int = call add t1 t2  @3:13\n"
+        + "  v_n: int = local t3  @3:9\n"
+        + "  t4: int = load v_n  @4:13\n"
+        + "  print t4  @4:5\n"
+        + "endfunc\n";
+    expectString(out, expected, "exact IR including indentation and final newline");
     String again = dumpIR(p);
     expectString(again, out, "repeat dump on same program");
     String rebuild = dumpIR(_build("sample.qiu", src));

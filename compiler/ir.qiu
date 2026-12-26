@@ -4,6 +4,7 @@
 // slot naming, evaluation order, temporary lifetimes, guard unwinding, source
 // positions and the deterministic emit-ir text format.
 
+import std.strings;
 import local.ast;
 import local.checker;
 
@@ -1618,17 +1619,18 @@ String _irBoolString(bool b) {
 }
 
 String dumpIR(IrProgram p) {
-    String out = "";
+    // Keep concatenation local to one line and copy the full dump only once.
+    List<String> lines = [];
     int i = 0;
     while (i < p.natives.length) {
         IrFunction f = p.natives[i];
-        out = out + "native " + f.key + "  @" + f.file + ":" + String(f.line) + ":" + String(f.column) + "\n";
+        lines.add("native " + f.key + "  @" + f.file + ":" + String(f.line) + ":" + String(f.column) + "\n");
         i = i + 1;
     }
     i = 0;
     while (i < p.functions.length) {
         IrFunction f = p.functions[i];
-        out = out + "func " + f.key + "(";
+        String out = "func " + f.key + "(";
         int pi = 0;
         while (pi < f.paramNames.length) {
             if (pi > 0) { out = out + ", "; }
@@ -1642,12 +1644,13 @@ String dumpIR(IrProgram p) {
             pi = pi + 1;
         }
         out = out + ") -> " + f.ret + "  @" + f.file + ":" + String(f.line) + ":" + String(f.column) + "\n";
+        lines.add(out);
         int depth = 1;
         int k = 0;
         while (k < f.code.length) {
             IrInstr x = f.code[k];
             if (x.op == "else" || x.op == "end") { depth = depth - 1; }
-            out = out + _repeat("  ", depth);
+            out = _repeat("  ", depth);
             if (x.dst.length > 0) {
                 out = out + x.dst + ": " + x.typ + " = ";
             }
@@ -1660,15 +1663,16 @@ String dumpIR(IrProgram p) {
                 ai = ai + 1;
             }
             out = out + "  @" + String(x.line) + ":" + String(x.column) + "\n";
+            lines.add(out);
             if (x.op == "if" || x.op == "unless" || x.op == "else" || x.op == "loop") {
                 depth = depth + 1;
             }
             k = k + 1;
         }
-        out = out + "endfunc\n";
+        lines.add("endfunc\n");
         i = i + 1;
     }
-    return out;
+    return join(lines, "");
 }
 
 IrResult buildIR(CheckedProgram checked) {

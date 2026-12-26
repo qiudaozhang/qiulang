@@ -533,6 +533,10 @@ cp bootstrap/ql-darwin-arm64 ./ql
 - 发布工具回归测试：在独立临时目录中构造三个目标的模拟引导产物和 `SHA256SUMS`，覆盖清单缺项、产物缺失、重复项、格式错误、校验值不一致、`manifest` 写入失败、`selfcheck`/`rebuild` 非法输出路径；核对退出状态、完整诊断、原有输出内容不变、成功重写后的清单与 `verify` 结果，以及临时文件清理。
 - `darwin/arm64`、`linux/arm64`、`linux/amd64` 三个目标的 `emit-exe`/`emit-obj` 重复生成逐字节确定性、Mach-O/ELF 头检查和宿主可执行文件运行。
 
+### 编译性能基准
+
+[基准报告](benchmarks/README.md) 记录了小程序、多模块示例、编译器自编译和 CLI 测试的耗时、峰值内存与产物大小。用 `./ql run benchmarks/report.qiu -- benchmarks/darwin-arm64.csv` 可从原始样本重新生成表格。开发中的编译器用 `selfcheck` 验证，复现发布版本时使用对应版本的源码和引导文件。
+
 ### 引导复验记录
 
 本版源码 `f677deb` 使用同一组已发布引导二进制在三平台完成完整 `all` 复验，详细记录见 [bootstrap/README.md 的三平台复验记录](bootstrap/README.md#三平台复验记录)。

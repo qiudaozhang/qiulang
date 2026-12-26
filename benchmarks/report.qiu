@@ -1,0 +1,100 @@
+// Read the fixed, unquoted rows emitted by measure.py. Run zero is the warmup.
+import std.args;
+import std.diagnostics;
+import std.files;
+import std.strings;
+
+String millis(int ns) {
+    String digits = String(1000 + ns / 1000 % 1000);
+    return String(ns / 1000000) + "." + digits.byteSlice(1, 4);
+}
+
+int medianFive(mut int[] times) {
+    int i = 1;
+    while (i < 5) {
+        int value = times[i];
+        int j = i;
+        while (j > 0 && times[j - 1] > value) {
+            times[j] = times[j - 1];
+            j = j - 1;
+        }
+        times[j] = value;
+        i = i + 1;
+    }
+    return times[2];
+}
+
+void main() {
+    if (argCount() != 1) {
+        reportError("", 0, 0, "用法：report samples.csv");
+        return;
+    }
+    String path = arg(0);
+    Result<String> input = readFile(path);
+    if (!input.ok) {
+        reportError(path, 0, 0, input.error);
+        return;
+    }
+    List<String> lines = split(trim(input.value), "\n");
+    if (lines.length < 7 || (lines.length - 1) % 6 != 0 ||
+        lines[0] != "revision,host,compiler_sha256,mode,source,run,elapsed_ns,peak_rss_bytes,artifact_bytes") {
+        reportError(path, 0, 0, "表头错误或样本组不完整");
+        return;
+    }
+    String table = "| 输入 | 命令 | 首次 ms | 预热后中位数 ms | 峰值 RSS MiB | 产物字节 |\n" +
+        "| --- | --- | ---: | ---: | ---: | ---: |\n";
+    String identity = "";
+    List<String> seen = [];
+    int line = 1;
+    while (line < lines.length) {
+        int[] times = new int[5];
+        int first = 0;
+        int peak = 0;
+        int size = 0;
+        String key = "";
+        int run = 0;
+        while (run < 6) {
+            List<String> row = split(lines[line], ",");
+            if (row.length != 9 || row[5] != String(run)) {
+                reportError(path, line + 1, 1, "列数或运行序号错误");
+                return;
+            }
+            String version = row[0] + "," + row[1] + "," + row[2];
+            String name = "| `" + row[4] + "` | `" + row[3] + "` | ";
+            Result<int> elapsed = parseInt(row[6]);
+            Result<int> rss = parseInt(row[7]);
+            Result<int> bytes = parseInt(row[8]);
+            if (!elapsed.ok || elapsed.value <= 0 || !rss.ok || rss.value <= 0 ||
+                !bytes.ok || bytes.value < 0) {
+                reportError(path, line + 1, 1, "耗时、内存或大小无效");
+                return;
+            }
+            if (line == 1) { identity = version; }
+            if (run == 0) {
+                if (seen.contains(name)) {
+                    reportError(path, line + 1, 1, "重复样本组");
+                    return;
+                }
+                seen.add(name);
+                key = name;
+                size = bytes.value;
+                first = elapsed.value;
+            } else {
+                times[run - 1] = elapsed.value;
+            }
+            if (version != identity || key != name || size != bytes.value) {
+                reportError(path, line + 1, 1, "版本、宿主、用例或产物大小不一致");
+                return;
+            }
+            if (rss.value > peak) { peak = rss.value; }
+            line = line + 1;
+            run = run + 1;
+        }
+        String artifact = "—";
+        if (size > 0) { artifact = String(size); }
+        table = table + key + millis(first) + " | " + millis(medianFive(times)) +
+            " | " + String(peak / 1048576) + "." + String(peak % 1048576 * 10 / 1048576) +
+            " | " + artifact + " |\n";
+    }
+    println(trim(table));
+}
