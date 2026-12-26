@@ -1,7 +1,5 @@
-// x86-64 instruction encoder and the AArch64-shaped virtual ISA translator.
-// It mirrors native_x86_64.go and native_x86_64_emu.go: virtual registers
-// live in a memory register file at RBX, RSP is the virtual stack pointer,
-// and syscalls are routed through a translated bridge appended at resolve.
+// Fixed register assignment across all generated functions. RAX, RCX,
+// RDX and R11 are scratch, RBX addresses spills and RSP is the real stack.
 
 import local.native_state;
 
@@ -47,15 +45,22 @@ void _amdRex(mut Asm a, bool w, int r, int x, int b, bool force) {
     if (v != 64 || force) { _x86Emit8(a, v); }
 }
 
+int _amdMode(int base, int disp) {
+    if (disp == 0 && base % 8 != 5) { return 0; }
+    if (disp >= -128 && disp <= 127) { return 64; }
+    return 128;
+}
+
+void _amdDisp(mut Asm a, int mode, int disp) {
+    if (mode == 64) { _x86Emit8(a, disp + 256); }
+    if (mode == 128) { _x86Emit32(a, disp); }
+}
+
 void _amdModrmMem(mut Asm a, int reg, int base, int disp) {
-    int rm = base % 8;
-    if (rm == 4) {
-        _x86Emit8(a, bor(bor(128, (reg % 8) * 8), 4));
-        _x86Emit8(a, 36);
-    } else {
-        _x86Emit8(a, bor(bor(128, (reg % 8) * 8), rm));
-    }
-    _x86Emit32(a, disp);
+    int mode = _amdMode(base, disp);
+    _x86Emit8(a, mode + (reg % 8) * 8 + base % 8);
+    if (base % 8 == 4) { _x86Emit8(a, 36); }
+    _amdDisp(a, mode, disp);
 }
 
 void _amdModrmReg(mut Asm a, int reg, int rm) {
@@ -82,13 +87,20 @@ void _amdImmOpReg(mut Asm a, bool w, int ext, int reg, int imm) {
 }
 
 void _amdMovRegImm(mut Asm a, int dst, int value) {
+    // mov r32, imm32 zero-extends without modifying flags.
+    if (value >= 0 && value <= 4294967295) {
+        _amdRex(a, false, 0, 0, dst, false);
+        _x86Emit8(a, 184 + dst % 8);
+        _x86Emit32(a, value);
+        return;
+    }
     _amdRex(a, true, 0, 0, dst, false);
     _x86Emit8(a, 184 + dst % 8);
     _x86Emit64(a, value);
 }
 
 void _amdMovReg(mut Asm a, int dst, int src) {
-    _amdRR(a, true, 139, dst, src);
+    if (dst != src) { _amdRR(a, true, 139, dst, src); }
 }
 
 void _amdLoad64(mut Asm a, int dst, int base, int disp) {
@@ -129,9 +141,10 @@ void _amdLeaReg(mut Asm a, int dst, int base, int disp) {
 void _amdLeaRegIndex(mut Asm a, int dst, int base, int index, int disp) {
     _amdRex(a, true, dst, index, base, false);
     _x86Emit8(a, 141);
-    _x86Emit8(a, bor(bor(128, (dst % 8) * 8), 4));
+    int mode = _amdMode(base, disp);
+    _x86Emit8(a, mode + (dst % 8) * 8 + 4);
     _x86Emit8(a, bor((index % 8) * 8, base % 8));
-    _x86Emit32(a, disp);
+    _amdDisp(a, mode, disp);
 }
 
 void _amdLeaRip(mut Asm a, int dst, int label) {
@@ -364,17 +377,57 @@ int _x86Cond(int cond) {
     return 0;
 }
 
-void _x86LoadV(mut Asm a, int r, int dst) {
+// Choose the most frequent operands in the compiler itself. Keep syscall
+// arguments 0, 1 and 3 in ABI registers. Never assign scratch registers.
+int _physical(int r) {
+    if (r == 0) { return RDI(); }
+    if (r == 16) { return R8(); }
+    if (r == 14) { return R13(); }
+    if (r == 1) { return RSI(); }
+    if (r == 17) { return R14(); }
+    if (r == 2) { return R12(); }
+    if (r == 15) { return R15(); }
+    if (r == 3) { return R10(); }
+    if (r == 11) { return RBP(); }
+    if (r == 12) { return R9(); }
+    return -1;
+}
+
+int _source(mut Asm a, int r, int scratch) {
+    int reg = _physical(r);
+    if (reg >= 0) { return reg; }
     if (r == 31) {
-        _amdMovRegImm(a, dst, 0);
-        return;
+        _amdMovRegImm(a, scratch, 0);
+    } else {
+        _amdLoad64(a, scratch, RBX(), r * 8);
     }
-    _amdLoad64(a, dst, 3, r * 8);
+    return scratch;
+}
+
+int _destination(int r) {
+    int reg = _physical(r);
+    if (reg >= 0) { return reg; }
+    return RAX();
+}
+
+void _x86LoadV(mut Asm a, int r, int dst) {
+    int src = _source(a, r, dst);
+    _amdMovReg(a, dst, src);
 }
 
 void _x86StoreV(mut Asm a, int r, int src) {
     if (r == 31) { return; }
-    _amdStore64(a, src, 3, r * 8);
+    int reg = _physical(r);
+    if (reg >= 0) {
+        _amdMovReg(a, reg, src);
+    } else {
+        _amdStore64(a, src, RBX(), r * 8);
+    }
+}
+
+int _baseReg(mut Asm a, int rn) {
+    if (rn == 31) { return RSP(); }
+    return _source(a, rn, RCX());
 }
 
 void x86B(mut Asm a, int label) {
@@ -390,46 +443,40 @@ void x86BCond(mut Asm a, int cond, int label) {
 }
 
 void x86Cbz(mut Asm a, int rt, int label) {
-    _x86LoadV(a, rt, RAX());
-    _amdTestReg(a, RAX(), RAX());
+    int src = _source(a, rt, RAX());
+    _amdTestReg(a, src, src);
     _amdJcc(a, ccEqual(), label);
 }
 
 void x86Cbnz(mut Asm a, int rt, int label) {
-    _x86LoadV(a, rt, RAX());
-    _amdTestReg(a, RAX(), RAX());
+    int src = _source(a, rt, RAX());
+    _amdTestReg(a, src, src);
     _amdJcc(a, ccNotEqual(), label);
 }
 
 void x86MovImm(mut Asm a, int rd, int value) {
     if (rd == 31) { return; }
-    _amdMovRegImm(a, RAX(), value);
-    _x86StoreV(a, rd, RAX());
+    int dst = _destination(rd);
+    _amdMovRegImm(a, dst, value);
+    _x86StoreV(a, rd, dst);
 }
 
 void x86MovReg(mut Asm a, int rd, int rm) {
-    if (rd == 31) { return; }
-    _x86LoadV(a, rm, RAX());
-    _x86StoreV(a, rd, RAX());
+    if (rd == 31 || rd == rm) { return; }
+    int src = _source(a, rm, _destination(rd));
+    _x86StoreV(a, rd, src);
 }
 
 void _x86AddSubImm(mut Asm a, int rd, int rn, int disp) {
-    if (rd == 31 && rn == 31) {
-        _amdLeaReg(a, RSP(), RSP(), disp);
-        return;
-    }
-    if (rn == 31) {
-        _amdLeaReg(a, RAX(), RSP(), disp);
-        _x86StoreV(a, rd, RAX());
-        return;
-    }
-    _x86LoadV(a, rn, RAX());
-    _amdLeaReg(a, RAX(), RAX(), disp);
-    if (rd == 31) {
-        _amdMovReg(a, RSP(), RAX());
+    int base = _baseReg(a, rn);
+    int dst = _destination(rd);
+    if (rd == 31) { dst = RSP(); }
+    if (disp == 0) {
+        _amdMovReg(a, dst, base);
     } else {
-        _x86StoreV(a, rd, RAX());
+        _amdLeaReg(a, dst, base, disp);
     }
+    _x86StoreV(a, rd, dst);
 }
 
 void x86AddImm(mut Asm a, int rd, int rn, int imm) {
@@ -446,10 +493,11 @@ void x86AddImmWide(mut Asm a, int rd, int rn, int imm) {
 
 void x86AddReg(mut Asm a, int rd, int rn, int rm) {
     if (rd == 31) { return; }
-    _x86LoadV(a, rn, RAX());
-    _x86LoadV(a, rm, RCX());
-    _amdLeaRegIndex(a, RAX(), RAX(), RCX(), 0);
-    _x86StoreV(a, rd, RAX());
+    int lhs = _source(a, rn, RAX());
+    int rhs = _source(a, rm, RCX());
+    int dst = _destination(rd);
+    _amdLeaRegIndex(a, dst, lhs, rhs, 0);
+    _x86StoreV(a, rd, dst);
 }
 
 void x86AddsReg(mut Asm a, int rd, int rn, int rm) {
@@ -580,19 +628,19 @@ void x86EorReg(mut Asm a, int rd, int rn, int rm) {
 }
 
 void x86CmpReg(mut Asm a, int rn, int rm) {
-    _x86LoadV(a, rn, RAX());
-    _x86LoadV(a, rm, RCX());
-    _amdCmpReg(a, RAX(), RCX());
+    int lhs = _source(a, rn, RAX());
+    int rhs = _source(a, rm, RCX());
+    _amdCmpReg(a, lhs, rhs);
 }
 
 void x86CmpImm(mut Asm a, int rn, int imm) {
-    _x86LoadV(a, rn, RAX());
-    if (imm <= 2147483647) {
-        _amdCmpImm(a, RAX(), imm);
+    int lhs = _source(a, rn, RAX());
+    if (imm >= -2147483648 && imm <= 2147483647) {
+        _amdCmpImm(a, lhs, imm);
         return;
     }
     _amdMovRegImm(a, RCX(), imm);
-    _amdCmpReg(a, RAX(), RCX());
+    _amdCmpReg(a, lhs, RCX());
 }
 
 void x86Cset(mut Asm a, int rd, int cond) {
@@ -602,75 +650,49 @@ void x86Cset(mut Asm a, int rd, int cond) {
 }
 
 void x86LdrImm(mut Asm a, int rt, int rn, int offset) {
-    if (rn == 31) {
-        _amdLoad64(a, RAX(), RSP(), offset);
-    } else {
-        _x86LoadV(a, rn, RCX());
-        _amdLoad64(a, RAX(), RCX(), offset);
-    }
-    if (rt != 31) { _x86StoreV(a, rt, RAX()); }
+    int base = _baseReg(a, rn);
+    int reg = _destination(rt);
+    _amdLoad64(a, reg, base, offset);
+    _x86StoreV(a, rt, reg);
 }
 
 void x86StrImm(mut Asm a, int rt, int rn, int offset) {
-    if (rt == 31) {
-        _amdMovRegImm(a, RAX(), 0);
-    } else {
-        _x86LoadV(a, rt, RAX());
-    }
-    if (rn == 31) {
-        _amdStore64(a, RAX(), RSP(), offset);
-    } else {
-        _x86LoadV(a, rn, RCX());
-        _amdStore64(a, RAX(), RCX(), offset);
-    }
+    int base = _baseReg(a, rn);
+    int reg = _source(a, rt, RAX());
+    _amdStore64(a, reg, base, offset);
 }
 
 void x86LdrbImm(mut Asm a, int rt, int rn, int offset) {
-    if (rn == 31) {
-        _amdLoad8(a, RAX(), RSP(), offset);
-    } else {
-        _x86LoadV(a, rn, RCX());
-        _amdLoad8(a, RAX(), RCX(), offset);
-    }
-    if (rt != 31) { _x86StoreV(a, rt, RAX()); }
+    int base = _baseReg(a, rn);
+    int reg = _destination(rt);
+    _amdLoad8(a, reg, base, offset);
+    _x86StoreV(a, rt, reg);
 }
 
 void x86StrbImm(mut Asm a, int rt, int rn, int offset) {
-    if (rt == 31) {
-        _amdMovRegImm(a, RAX(), 0);
-    } else {
-        _x86LoadV(a, rt, RAX());
-    }
-    if (rn == 31) {
-        _amdStore8(a, RAX(), RSP(), offset);
-    } else {
-        _x86LoadV(a, rn, RCX());
-        _amdStore8(a, RAX(), RCX(), offset);
-    }
+    int base = _baseReg(a, rn);
+    int reg = _source(a, rt, RAX());
+    _amdStore8(a, reg, base, offset);
 }
 
 void x86LeaLabel(mut Asm a, int rd, int label) {
     if (rd == 31) { return; }
-    _amdLeaRip(a, RAX(), label);
-    _x86StoreV(a, rd, RAX());
+    int dst = _destination(rd);
+    _amdLeaRip(a, dst, label);
+    _x86StoreV(a, rd, dst);
 }
 
 String x86LeaString(mut Asm a, int rd, String s) {
     if (rd == 31) { return ""; }
-    _amdLeaString(a, RAX(), s);
-    _x86StoreV(a, rd, RAX());
+    int dst = _destination(rd);
+    _amdLeaString(a, dst, s);
+    _x86StoreV(a, rd, dst);
     return "";
 }
 
 void x86Blr(mut Asm a, int rn) {
     _x86LoadV(a, rn, RAX());
     _amdCallReg(a, RAX());
-}
-
-void x86Syscall(mut Asm a, int number) {
-    x86MovImm(a, 16, number);
-    int b = a.bridgeLabel;
-    _amdCall(a, b);
 }
 
 void _x86EmitDarwinToLinuxFlags(mut Asm a, int src, int dst, int tmp) {
@@ -695,295 +717,90 @@ void _x86EmitDarwinToLinuxFlags(mut Asm a, int src, int dst, int tmp) {
     }
 }
 
-void _x86EmitSyscallBridge(mut Asm a) {
-    int bl = a.bridgeLabel;
-    bindLabel(a, bl);
-    int writeL = nextLabel(a);
-    int readL = nextLabel(a);
-    int exitL = nextLabel(a);
-    int openL = nextLabel(a);
-    int closeL = nextLabel(a);
-    int mmapL = nextLabel(a);
-    int munmapL = nextLabel(a);
-    int gettimeofdayL = nextLabel(a);
-    int forkL = nextLabel(a);
-    int execveL = nextLabel(a);
-    int wait4L = nextLabel(a);
-    int getpidL = nextLabel(a);
-    int dup2L = nextLabel(a);
-    int unlinkL = nextLabel(a);
-    int rmdirL = nextLabel(a);
-    int chmodL = nextLabel(a);
-    int renameL = nextLabel(a);
-    int mkdirL = nextLabel(a);
-    int lstatL = nextLabel(a);
-    int statL = nextLabel(a);
-    int readlinkL = nextLabel(a);
-    int defL = nextLabel(a);
-    int afterL = nextLabel(a);
-    int failL = nextLabel(a);
-    int successL = nextLabel(a);
+int _linuxNumber(int number) {
+    if (number == darwinWrite()) { return 1; }
+    if (number == darwinRead()) { return 0; }
+    if (number == darwinExit()) { return 231; }
+    if (number == darwinOpen()) { return 2; }
+    if (number == darwinClose()) { return 3; }
+    if (number == darwinMmap()) { return 9; }
+    if (number == darwinMunmap()) { return 11; }
+    if (number == darwinGettimeofday()) { return 96; }
+    if (number == darwinFork()) { return 57; }
+    if (number == darwinExecve()) { return 59; }
+    if (number == darwinWait4()) { return 61; }
+    if (number == darwinGetpid()) { return 39; }
+    if (number == darwinDup2()) { return 33; }
+    if (number == darwinUnlink()) { return 87; }
+    if (number == darwinRmdir()) { return 84; }
+    if (number == darwinChmod()) { return 90; }
+    if (number == darwinRename()) { return 82; }
+    if (number == darwinMkdir()) { return 83; }
+    if (number == darwinLstat64()) { return 6; }
+    if (number == darwinStat64()) { return 4; }
+    if (number == darwinReadlink()) { return 89; }
+    return -1;
+}
 
-    _x86LoadV(a, 16, R11());
-    int nums = 21;
-    int i = 0;
-    while (i < nums) {
-        int num = 0;
-        int lbl = 0;
-        if (i == 0) { num = darwinWrite(); lbl = writeL; }
-        if (i == 1) { num = darwinRead(); lbl = readL; }
-        if (i == 2) { num = darwinExit(); lbl = exitL; }
-        if (i == 3) { num = darwinOpen(); lbl = openL; }
-        if (i == 4) { num = darwinClose(); lbl = closeL; }
-        if (i == 5) { num = darwinMmap(); lbl = mmapL; }
-        if (i == 6) { num = darwinMunmap(); lbl = munmapL; }
-        if (i == 7) { num = darwinGettimeofday(); lbl = gettimeofdayL; }
-        if (i == 8) { num = darwinFork(); lbl = forkL; }
-        if (i == 9) { num = darwinExecve(); lbl = execveL; }
-        if (i == 10) { num = darwinWait4(); lbl = wait4L; }
-        if (i == 11) { num = darwinGetpid(); lbl = getpidL; }
-        if (i == 12) { num = darwinDup2(); lbl = dup2L; }
-        if (i == 13) { num = darwinUnlink(); lbl = unlinkL; }
-        if (i == 14) { num = darwinRmdir(); lbl = rmdirL; }
-        if (i == 15) { num = darwinChmod(); lbl = chmodL; }
-        if (i == 16) { num = darwinRename(); lbl = renameL; }
-        if (i == 17) { num = darwinMkdir(); lbl = mkdirL; }
-        if (i == 18) { num = darwinLstat64(); lbl = lstatL; }
-        if (i == 19) { num = darwinStat64(); lbl = statL; }
-        if (i == 20) { num = darwinReadlink(); lbl = readlinkL; }
-        _amdCmpImm(a, R11(), num);
-        _amdJcc(a, ccEqual(), lbl);
-        i = i + 1;
+// Linux preserves all mapped registers except the return value. RCX and
+// R11 are scratch. Save only operands repurposed by open and mmap.
+void x86Syscall(mut Asm a, int number) {
+    int sys = _linuxNumber(number);
+    if (sys == 2) {
+        _amdMovReg(a, R11(), RSI());
+        _x86EmitDarwinToLinuxFlags(a, R11(), RSI(), RCX());
+        _amdStore64(a, R11(), RBX(), 8);
     }
-    _amdJmp(a, defL);
-
-    // write(fd, buf, len)
-    bindLabel(a, writeL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
+    if (sys == 9) {
+        _amdMovRegImm(a, RDI(), 0);
+        _amdStore64(a, R10(), RBX(), 24);
+        _amdStore64(a, R8(), RBX(), 128);
+        _amdStore64(a, R9(), RBX(), 96);
+        _x86EmitDarwinToLinuxFlags(a, R10(), RAX(), RCX());
+        _amdMovReg(a, R10(), RAX());
+        _x86LoadV(a, 4, R8());
+        _x86LoadV(a, 5, R9());
+    }
     _x86LoadV(a, 2, RDX());
-    _amdMovRegImm(a, RAX(), 1);
+    _amdMovRegImm(a, RAX(), sys);
     _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // read(fd, buf, len)
-    bindLabel(a, readL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _x86LoadV(a, 2, RDX());
-    _amdMovRegImm(a, RAX(), 0);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // exit(status) -> exit_group
-    bindLabel(a, exitL);
-    _x86LoadV(a, 0, RDI());
-    _amdMovRegImm(a, RAX(), 231);
-    _amdSyscallInstr(a);
-    _amdUd2(a);
-
-    // open(path, flags, mode)
-    bindLabel(a, openL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, R10());
-    _x86EmitDarwinToLinuxFlags(a, R10(), RSI(), RCX());
-    _x86LoadV(a, 2, RDX());
-    _amdMovRegImm(a, RAX(), 2);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // close(fd)
-    bindLabel(a, closeL);
-    _x86LoadV(a, 0, RDI());
-    _amdMovRegImm(a, RAX(), 3);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // mmap(addr, len, prot, flags, fd, offset)
-    bindLabel(a, mmapL);
-    _amdMovRegImm(a, RDI(), 0);
-    _x86LoadV(a, 1, RSI());
-    _x86LoadV(a, 2, RDX());
-    _x86LoadV(a, 3, R10());
-    _x86EmitDarwinToLinuxFlags(a, R10(), RAX(), RCX());
-    _amdMovReg(a, R10(), RAX());
-    _x86LoadV(a, 4, R8());
-    _x86LoadV(a, 5, R9());
-    _amdMovRegImm(a, RAX(), 9);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // munmap(addr, len)
-    bindLabel(a, munmapL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 11);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // gettimeofday(tv, tz)
-    bindLabel(a, gettimeofdayL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 96);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // fork()
-    bindLabel(a, forkL);
-    _amdMovRegImm(a, RAX(), 57);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // execve(path, argv, envp)
-    bindLabel(a, execveL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _x86LoadV(a, 2, RDX());
-    _amdMovRegImm(a, RAX(), 59);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // wait4(pid, status, options, rusage)
-    bindLabel(a, wait4L);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _x86LoadV(a, 2, RDX());
-    _x86LoadV(a, 3, R10());
-    _amdMovRegImm(a, RAX(), 61);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // getpid()
-    bindLabel(a, getpidL);
-    _amdMovRegImm(a, RAX(), 39);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // dup2(oldfd, newfd)
-    bindLabel(a, dup2L);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 33);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // unlink(path)
-    bindLabel(a, unlinkL);
-    _x86LoadV(a, 0, RDI());
-    _amdMovRegImm(a, RAX(), 87);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // rmdir(path)
-    bindLabel(a, rmdirL);
-    _x86LoadV(a, 0, RDI());
-    _amdMovRegImm(a, RAX(), 84);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // chmod(path, mode)
-    bindLabel(a, chmodL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 90);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // rename(old, new)
-    bindLabel(a, renameL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 82);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // mkdir(path, mode)
-    bindLabel(a, mkdirL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 83);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // lstat(path, buf)
-    bindLabel(a, lstatL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 6);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // stat(path, buf)
-    bindLabel(a, statL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _amdMovRegImm(a, RAX(), 4);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    // readlink(path, buf, size)
-    bindLabel(a, readlinkL);
-    _x86LoadV(a, 0, RDI());
-    _x86LoadV(a, 1, RSI());
-    _x86LoadV(a, 2, RDX());
-    _amdMovRegImm(a, RAX(), 89);
-    _amdSyscallInstr(a);
-    _amdJmp(a, afterL);
-
-    bindLabel(a, defL);
-    _amdJmp(a, failL);
-
-    bindLabel(a, afterL);
+    if (sys == 2) { _amdLoad64(a, RSI(), RBX(), 8); }
+    if (sys == 9) {
+        _amdLoad64(a, R10(), RBX(), 24);
+        _amdLoad64(a, R8(), RBX(), 128);
+        _amdLoad64(a, R9(), RBX(), 96);
+    }
+    // The shared runtime expects -1 and carry clear on failure.
+    int done = nextLabel(a);
+    _amdMovReg(a, RDI(), RAX());
     _amdTestReg(a, RAX(), RAX());
-    _amdJcc(a, ccSign(), failL);
-    _amdJmp(a, successL);
-
-    bindLabel(a, failL);
-    _amdMovRegImm(a, RAX(), -1);
-    _x86StoreV(a, 0, RAX());
-    _amdClc(a);
-    x86Ret(a);
-
-    bindLabel(a, successL);
-    _x86StoreV(a, 0, RAX());
     _amdStc(a);
-    x86Ret(a);
+    _amdJcc(a, ccNotSign(), done);
+    _amdMovRegImm(a, RDI(), -1);
+    _amdClc(a);
+    bindLabel(a, done);
 }
 
 String x86Resolve(mut Asm a) {
-    if (!a.bridgeEmitted) {
-        a.bridgeEmitted = true;
-        _x86EmitSyscallBridge(a);
-    }
     return _x86ResolveAmd(a);
 }
 
-// x86EmitLinuxStart builds the physical Linux entry that initializes the
-// virtual register file, invokes the translated entry stub and exits via
-// exit_group with the virtual x0 status.
+// Seed argc, argv and envp directly from the Linux entry stack.
 void x86EmitLinuxStart(mut Asm a, int entryVirtual) {
-    _amdLoad64(a, RAX(), RSP(), 0);
-    _amdAddReg(a, RAX(), RAX());
-    _amdAddReg(a, RAX(), RAX());
-    _amdAddReg(a, RAX(), RAX());
-    _amdLeaRegIndex(a, RAX(), RSP(), RAX(), 16);
-    _amdMovReg(a, R8(), RAX());
     _amdSubRSP(a, 256);
     _amdMovReg(a, RBX(), RSP());
     _amdMovRegImm(a, RAX(), 0);
-    int off = 0;
-    while (off < 256) {
-        _amdStore64(a, RAX(), RBX(), off);
-        off = off + 8;
+    int r = 3;
+    while (r < 31) {
+        _x86StoreV(a, r, RAX());
+        r = r + 1;
     }
-    _amdLoad64(a, RAX(), RSP(), 256);
-    _amdStore64(a, RAX(), RBX(), 0);
-    _amdLeaReg(a, RAX(), RSP(), 264);
-    _amdStore64(a, RAX(), RBX(), 8);
-    _amdStore64(a, R8(), RBX(), 16);
+    _amdLoad64(a, RDI(), RSP(), 256);
+    _amdLeaReg(a, RSI(), RSP(), 264);
+    _amdMovReg(a, R12(), RDI());
+    _amdShiftImm(a, R12(), 4, 3);
+    _amdLeaRegIndex(a, R12(), RSI(), R12(), 8);
     _amdCall(a, entryVirtual);
-    _amdLoad64(a, RDI(), RBX(), 0);
     _amdMovRegImm(a, RAX(), 231);
     _amdSyscallInstr(a);
     _amdUd2(a);

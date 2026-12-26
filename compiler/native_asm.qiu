@@ -538,7 +538,7 @@ Asm newArmAsm(bool linux) {
     List<int> so = newInts();
     List<int> cs = newInts();
     return Asm(kindArm(), linux, w, code, rod, labels, 0, fw, ft, fk,
-        ra, radd, rsym, xfa, xft, sfa, sfo, sids, sn, so, cs, 0, false);
+        ra, radd, rsym, xfa, xft, sfa, sfo, sids, sn, so, cs);
 }
 
 Asm newX86Asm() {
@@ -561,9 +561,7 @@ Asm newX86Asm() {
     List<int> so = newInts();
     List<int> cs = newInts();
     Asm a = Asm(kindX86(), true, w, code, rod, labels, 0, fw, ft, fk,
-        ra, radd, rsym, xfa, xft, sfa, sfo, sids, sn, so, cs, 0, false);
-    int bridge = nextLabel(a);
-    a.bridgeLabel = bridge;
+        ra, radd, rsym, xfa, xft, sfa, sfo, sids, sn, so, cs);
     return a;
 }
 

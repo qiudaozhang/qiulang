@@ -60,13 +60,21 @@ void testX86Assembly() {
     asmMovImm(x, 0, 5);
     asmRet(x);
     expectString(asmResolve(x), "", "x86 resolve");
-    expectInt(x.code[0], 72, "x86 rex prefix");
-    expectInt(x.code[1], 184, "x86 mov rax opcode");
-    expectInt(x.code[2], 5, "x86 mov imm low");
-    expectInt(x.code[9], 0, "x86 mov imm high");
-    expectInt(x.code[10], 72, "x86 store rex");
-    expectInt(x.code[11], 137, "x86 store opcode");
-    expectInt(x.code[17], 195, "x86 ret");
+    expectInt(x.code.length, 6, "x86 immediate and ret without spills");
+    expectInt(x.code[0], 191, "x86 mov edi opcode");
+    expectInt(x.code[1], 5, "x86 mov imm low");
+    expectInt(x.code[4], 0, "x86 mov imm high");
+    expectInt(x.code[5], 195, "x86 ret");
+
+    Asm hot = newX86Asm();
+    asmAddReg(hot, 0, 14, 2);
+    expectInt(hot.code.length, 5, "single lea with r13 base and r12 index");
+    expectInt(hot.code[3], 37, "extended sib index and base");
+    expectInt(hot.code[4], 0, "r13 requires displacement");
+    asmLdrImm(hot, 1, 0, 127);
+    expectInt(hot.code.length, 9, "short displacement");
+    asmLdrImm(hot, 1, 0, 128);
+    expectInt(hot.code.length, 16, "wide displacement");
 
     Asm y = newX86Asm();
     int target = asmNewLabel(y);
@@ -101,7 +109,10 @@ void testLinuxSyscallEmission() {
     expect(a.words.length > 4, "linux arm write syscall sequence");
     Asm x = newX86Asm();
     asmSyscall(x, darwinWrite());
-    expect(x.code.length > 10, "x86 syscall call sequence");
+    int size = x.code.length;
+    expect(size > 10 && size < 48, "x86 compact write syscall");
+    expectInt(x.code[8], 15, "syscall prefix");
+    expectInt(x.code[9], 5, "syscall opcode");
     expectString(asmResolve(x), "", "x86 syscall resolve");
-    expect(x.code.length > 500, "x86 bridge emitted");
+    expectInt(x.code.length, size, "no runtime dispatch bridge");
 }

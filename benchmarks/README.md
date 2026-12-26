@@ -108,3 +108,31 @@ python3 -B benchmarks/allocations.py /path/to/verified --root "$src"
 | `check examples/hello.qiu` | 93.02% | 0.51 | 26.66 |
 | `check compiler/cli_dump.qiu` | 90.09% | 78.09 | 2540.25 |
 | `test compiler/cli_test.qiu` | 90.36% | 80.12 | 2360.86 |
+
+## 小对象分配与 AMD64 后端
+
+### macOS ARM64 内存
+
+按上节命令在同机使用固定输入 `a88017c`。比较[7.4](allocations-darwin-arm64.csv)和[7.5](slabs-darwin-arm64.csv) 的进程峰值 RSS。两次运行的存活请求字节峰值相同，退出时存活数、存活字节均为零。系统可能延迟分配物理页或压缩内存，RSS 和请求字节是独立指标。
+
+| 命令 | 7.4 MiB | 7.5 MiB |
+| --- | ---: | ---: |
+| `check examples/hello.qiu` | 26.66 | 2.63 |
+| `check compiler/cli_dump.qiu` | 2540.25 | 73.02 |
+| `test compiler/cli_test.qiu` | 2360.86 | 90.14 |
+
+### Linux AMD64 耗时和体积
+
+同一台 Apple Silicon 机器，Docker `--platform linux/amd64`，Alpine 3.20，单线程，使用容器内 `time` 的 real 时间。固定 `git archive 15f437e` 作为工作目录，分别执行被测编译器的 `check compiler/cli_dump.qiu` 与 `test compiler/cli_test.qiu`。两项各一次，7 个 CLI 测试均通过。另将 [hot-loop.qiu](hot-loop.qiu) 复制为 `loop.qiu`，各版执行 `build loop.qiu -o /tmp/loop`，再运行产物 5 次，均输出 `195317500032`。完整样本见[原始数据](backend-linux-amd64.csv)。
+
+| 编译器 | ELF 字节 | check 秒 | CLI 测试秒 | 热循环中位秒 |
+| --- | ---: | ---: | ---: | ---: |
+| 15f437e | 5,994,088 | 126.61 | 128.64 | 0.56 |
+| 仅更换 AMD64 后端 | 2,366,296 | 87.27 | 88.57 | 0.15 |
+| 后端和小对象分配器 | 2,371,816 | 83.19 | 94.94 | 0.16 |
+
+基准使用转译执行，期间另有自检任务，单次结果受负载影响。新版 CLI 测试比仅更换后端的样本慢，需在独占的原生 AMD64 上重复测量才能判断差异。完整编译器也包含后端自身的源码变化。
+
+[15f437e 的 GitHub Actions](https://github.com/qiudaozhang/qiulang/actions/runs/51908546487) 从构建引导工具开始到自检结束，Linux AMD64 用时约 17 分 39 秒、Linux ARM64 约 5 分 50 秒、macOS ARM64 约 7 分 03 秒。旧版 AMD64 编译器摘要与该次 CI 的第二代摘要相同。新版未更换发布引导文件，CI 初次构建工具及 seed 仍使用旧编译器。
+
+新版在同机 Linux 容器使用各自的开发版 `./tool selfcheck --compiler ./ql`，两代逐字节一致，完整套件通过。AMD64 在 Alpine 容器的临时目录中加 `--out /tmp/stage2`，用时 7 分 19.44 秒，`cmp ql /tmp/stage2` 通过。ARM64 使用本地 scratch 镜像和挂载的源码副本，含 Docker 启动共 2 分 53.20 秒。两个容器的文件系统、执行架构和计时范围有差异。上述耗时不包括从发布引导文件构建工具，不能与 GitHub 托管任务直接对比。

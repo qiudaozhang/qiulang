@@ -230,7 +230,7 @@ void _profileAllocation(mut Asm a) {
 void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     // alloc(x0=count, x1=size, x2=line) -> x0=zeroed pointer
     asmBind(a, rt.alloc);
-    asmSaveFrame(a, 48, _rtRegs4(), 40);
+    asmSaveFrame(a, 64, _rtRegs4(), 40);
     asmMovReg(a, 19, 0);
     asmMovReg(a, 20, 1);
     asmMovReg(a, 21, 2);
@@ -239,7 +239,6 @@ void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     int limitOK = asmNewLabel(a);
     int skipInject = asmNewLabel(a);
     int fromMmap = asmNewLabel(a);
-    int obtained = asmNewLabel(a);
     int zeroLoop = asmNewLabel(a);
     int zeroDone = asmNewLabel(a);
     asmMovImm(a, 3, pointerLimit());
@@ -257,21 +256,40 @@ void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     asmCmpReg(a, 7, 6);
     asmBCond(a, condHS(), outOfMemory);
     asmBind(a, skipInject);
+    // Header word 0 is either a free-list offset in x28 or a mapping
+    // length (>16 KiB). All strides include the header and align to 16.
+    int refill = asmNewLabel(a);
+    int pop = asmNewLabel(a);
+    List<int> sizes = slabSizes();
+    int i = 0;
+    while (i < sizes.length) {
+        int next = asmNewLabel(a);
+        int stride = sizes[i];
+        asmMovImm(a, 4, stride - 16);
+        asmCmpReg(a, 5, 4);
+        asmBCond(a, condHI(), next);
+        asmMovImm(a, 22, stateFree() + i * 8);
+        asmLdrImm(a, 0, 28, stateFree() + i * 8);
+        asmCbnz(a, 0, pop);
+        asmMovImm(a, 6, stride);
+        asmMovImm(a, 7, 16384 / stride);
+        asmB(a, refill);
+        asmBind(a, next);
+        i = i + 1;
+    }
+
+    // Large allocations retain the original mmap/munmap path.
     asmAddImm(a, 1, 5, 16);
     asmAddImmWide(a, 1, 1, 16383);
     asmLsrImm(a, 1, 1, 14);
     asmLslImm(a, 1, 1, 14);
     asmMovReg(a, 22, 1);
-    asmMovImm(a, 4, 16384);
-    asmCmpReg(a, 22, 4);
-    asmBCond(a, condNE(), fromMmap);
-    asmLdrImm(a, 0, 28, stateFree());
-    asmCbz(a, 0, fromMmap);
-    asmLdrImm(a, 4, 0, 8);
-    asmStrImm(a, 4, 28, stateFree());
-    asmStrImm(a, 22, 0, 0);
-    asmAddImm(a, 22, 0, 16);
-    asmB(a, obtained);
+    asmB(a, fromMmap);
+
+    asmBind(a, refill);
+    asmStrImm(a, 6, regSP(), 48);
+    asmStrImm(a, 7, regSP(), 56);
+    asmMovImm(a, 1, 16384);
     asmBind(a, fromMmap);
     asmAddImm(a, 0, regSP(), 0);
     asmMovImm(a, 2, 3);
@@ -280,10 +298,30 @@ void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     asmMovImm(a, 5, 0);
     asmSyscall(a, darwinMmap());
     asmBCond(a, condHS(), outOfMemory);
+    int payload = asmNewLabel(a);
     asmStrImm(a, 22, 0, 0);
-    asmAddImm(a, 0, 0, 16);
-    asmMovReg(a, 22, 0);
-    asmBind(a, obtained);
+    asmCmpImm(a, 22, stateSize());
+    asmBCond(a, condHS(), payload);
+
+    // Link exactly floor(16384 / stride) slots, ignoring any tail.
+    asmLdrImm(a, 6, regSP(), 48);
+    asmLdrImm(a, 7, regSP(), 56);
+    asmMovImm(a, 4, 0);
+    int link = asmNewLabel(a);
+    asmBind(a, link);
+    asmStrImm(a, 22, 0, 0);
+    asmStrImm(a, 4, 0, 8);
+    asmMovReg(a, 4, 0);
+    asmAddReg(a, 0, 0, 6);
+    asmSubImm(a, 7, 7, 1);
+    asmCbnz(a, 7, link);
+    asmMovReg(a, 0, 4);
+    asmBind(a, pop);
+    asmLdrImm(a, 4, 0, 8);
+    asmAddReg(a, 6, 28, 22);
+    asmStrImm(a, 4, 6, 0);
+    asmBind(a, payload);
+    asmAddImm(a, 22, 0, 16);
     asmMulReg(a, 7, 19, 20);
     _profileAllocation(a);
     asmAddImm(a, 7, 7, 7);
@@ -308,7 +346,7 @@ void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     asmStrImm(a, 6, 28, statePeak());
     asmBind(a, limitOK);
     asmMovReg(a, 0, 22);
-    asmRestoreFrame(a, 48, _rtRegs4(), 40);
+    asmRestoreFrame(a, 64, _rtRegs4(), 40);
     asmRet(a);
     asmBind(a, tooLarge);
     asmJumpFail(a, rt, 21, "allocation too large");
@@ -332,12 +370,12 @@ void _emitNativeAllocator(mut Asm a, NativeRuntime rt) {
     asmLdrImm(a, 2, 28, stateLive());
     asmSubImm(a, 2, 2, 1);
     asmStrImm(a, 2, 28, stateLive());
-    asmMovImm(a, 4, 16384);
-    asmCmpReg(a, 1, 4);
-    asmBCond(a, condNE(), large);
-    asmLdrImm(a, 4, 28, stateFree());
+    asmCmpImm(a, 1, stateSize());
+    asmBCond(a, condHS(), large);
+    asmAddReg(a, 6, 28, 1);
+    asmLdrImm(a, 4, 6, 0);
     asmStrImm(a, 4, 3, 8);
-    asmStrImm(a, 3, 28, stateFree());
+    asmStrImm(a, 3, 6, 0);
     asmB(a, done);
     asmBind(a, large);
     asmMovReg(a, 0, 3);

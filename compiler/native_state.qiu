@@ -96,11 +96,15 @@ int stateArgc() { return 64; }
 int stateArgv() { return 72; }
 int stateExitCode() { return 80; }
 int stateEnv() { return 88; }
-int stateFree() { return 96; }
 int stateRequested() { return 104; }
 int statePeakRequested() { return 112; }
 int stateBuckets() { return 120; } // Five disjoint request-size counters.
-int stateSize() { return 160; }
+int stateFree() { return 160; }
+List<int> slabSizes() {
+    List<int> sizes = [48, 80, 144, 272, 528, 1040, 2064, 4096, 8192, 16384];
+    return sizes;
+}
+int stateSize() { return stateFree() + slabSizes().length * 8; }
 int pointerLimit() { return 140737488355328; }
 
 int faultNone() { return 0; }
@@ -220,9 +224,6 @@ class Asm {
     List<String> stringNames;
     List<int> stringOffsets;
     List<int> cstring;
-
-    int bridgeLabel;
-    bool bridgeEmitted;
 }
 
 class NativeRuntime {
