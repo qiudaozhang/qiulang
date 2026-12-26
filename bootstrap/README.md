@@ -70,6 +70,26 @@ cmp /tmp/ql-stage2 /tmp/ql-stage3
 
 `selfcheck` 用上一版编译器（默认 `bootstrap/` 中当前宿主的引导二进制）编译当前源码得到第二代，再用第二代编译当前源码得到第三代；两份产物逐字节一致时输出新摘要，然后用第二代执行完整测试套件。它不读取 `bootstrap/SHA256SUMS`，因此源码改动导致产物摘要变化时仍能通过，适合提交前确认当前改动可以稳定自举且测试通过。默认只在临时目录写入产物；`--out` 可选保留第二代，且只有两代比较和完整测试都通过后才原子替换输出。自检不会修改 `bootstrap/` 下的发布产物；`verify`、`rebuild` 和 `all` 仍用于发布复验并强制核对 `SHA256SUMS`。
 
+### 仅用源码和外部编译器复验
+
+在仓库根目录构建好 `ql-bootstrap` 后，以下命令可验证自检在没有 `bootstrap/` 目录的源码副本中也能运行。按宿主替换编译器文件名。测试套件中的子命令沿用套件选定的编译器。
+
+```sh
+(
+  set -e
+  root="$PWD"
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cp -R compiler std runtime tests examples "$work/"
+  cd "$work"
+  "$root/ql-bootstrap" selfcheck --compiler "$root/bootstrap/ql-darwin-arm64" --out ./ql-stage2
+  ./ql-stage2 emit-exe compiler/cli_dump.qiu -o ./ql-stage3
+  cmp ./ql-stage2 ./ql-stage3
+)
+```
+
+预期看到 `PASS selfcheck`，且 `cmp` 退出码为 0。发布命令 `rebuild` 在这个副本中仍会报告缺少清单。指定 `--out` 时，工具会保留已逐字节比较的第二代内容，验收通过后直接写出，避免再次读取临时文件。
+
 ## Linux 容器复验
 
 Linux 引导二进制可在没有 libc、Go 和 C 工具链的容器中运行。Docker 的 `/tmp` tmpfs 默认带 `noexec`，必须显式允许执行，否则第二代编译器写入 `/tmp` 后无法启动：

@@ -454,11 +454,13 @@ class GenerationResult {
     String stage3;
     String hash;
     int size;
+    List<int> output;
 }
 
 // Builds the compiler source with the previous compiler (stage 2) and then
 // rebuilds it with stage 2 (stage 3). Both outputs stay in the work directory.
-GenerationResult _buildGenerations(mut Tool t, String compiler, String target) {
+GenerationResult _buildGenerations(mut Tool t, String compiler, String target, bool keepOutput) {
+    List<int> none = [];
     String stage2 = _workFile(t, "ql-stage2");
     String stage3 = _workFile(t, "ql-stage3");
     String source = "compiler/cli_dump.qiu";
@@ -466,26 +468,29 @@ GenerationResult _buildGenerations(mut Tool t, String compiler, String target) {
     RunResult r1 = _run(t, compiler, args2);
     if (r1.status != 0 || r1.out != "" || r1.err != "") {
         _fail(_commandFailure("generation 2 (" + compiler + ")", r1));
-        return GenerationResult(false, "", "", "", 0);
+        return GenerationResult(false, "", "", "", 0, none);
     }
     List<String> args3 = ["emit-exe", source, "--target", target, "-o", stage3];
     RunResult r2 = _run(t, stage2, args3);
     if (r2.status != 0 || r2.out != "" || r2.err != "") {
         _fail(_commandFailure("generation 3 (" + stage2 + ")", r2));
-        return GenerationResult(false, "", "", "", 0);
+        return GenerationResult(false, "", "", "", 0, none);
     }
     List<int> second = _readFileList(stage2);
     List<int> third = _readFileList(stage3);
     if (second.length == 0 || third.length == 0) {
         _fail("cannot read generation 2/3 outputs");
-        return GenerationResult(false, "", "", "", 0);
+        return GenerationResult(false, "", "", "", 0, none);
     }
     if (!_sameBytes(second, third)) {
         _fail("generation 2 and 3 differ: gen2=" + _sha256Hex(second) +
             " gen3=" + _sha256Hex(third));
-        return GenerationResult(false, "", "", "", 0);
+        return GenerationResult(false, "", "", "", 0, none);
     }
-    return GenerationResult(true, stage2, stage3, _sha256Hex(second), second.length);
+    // Preserve exactly the compared bytes only when the caller requested --out.
+    String hash = _sha256Hex(second);
+    if (keepOutput) { return GenerationResult(true, stage2, stage3, hash, second.length, second); }
+    return GenerationResult(true, stage2, stage3, hash, second.length, none);
 }
 
 class RebuildResult {
@@ -520,18 +525,18 @@ RebuildResult _rebuild(mut Tool t, String compiler, String output) {
     CompilerChoice choice = _resolveCompiler(compiler);
     if (!choice.ok) { return RebuildResult(false, "", "", "", 0); }
     if (!_checkCleanEnv("rebuild")) { return RebuildResult(false, "", "", "", 0); }
-    Manifest manifest = _readManifest("bootstrap");
-    if (manifest.error != "") {
-        _fail(manifest.error);
-        return RebuildResult(false, "", "", "", 0);
-    }
     // Keep both generations private until the comparison and manifest check pass.
     String badOutput = _validateBuildOutput("rebuild", output, choice.path);
     if (badOutput != "") {
         _fail(badOutput);
         return RebuildResult(false, "", "", "", 0);
     }
-    GenerationResult built = _buildGenerations(t, choice.path, choice.target);
+    Manifest manifest = _readManifest("bootstrap");
+    if (manifest.error != "") {
+        _fail(manifest.error);
+        return RebuildResult(false, "", "", "", 0);
+    }
+    GenerationResult built = _buildGenerations(t, choice.path, choice.target, output != "");
     if (!built.ok) { return RebuildResult(false, "", "", "", 0); }
     String expected = manifest.hashes[_targetFileName(choice.target)];
     if (expected != built.hash) {
@@ -541,8 +546,7 @@ RebuildResult _rebuild(mut Tool t, String compiler, String output) {
     }
     String stage2 = built.stage2;
     if (output != "") {
-        List<int> rebuilt = _readFileList(built.stage2);
-        if (!_writeExecutable(output, rebuilt)) {
+        if (!_writeExecutable(output, built.output)) {
             return RebuildResult(false, "", "", "", 0);
         }
         stage2 = output;
@@ -1111,7 +1115,7 @@ bool _checkReleaseManifestWriteFailure(mut Tool t, String tool) {
     return _closeReleaseCase(f, label, ok);
 }
 
-bool _checkReleaseOutputPolicy(mut Tool t, String tool) {
+bool _checkReleaseOutputPolicy(mut Tool t, String tool, String compiler) {
     String label = "release output policy";
     String dir = _joinPath(t.work, "release-output-policy");
     if (hostMkdir(dir, 448) != 0) {
@@ -1129,7 +1133,7 @@ bool _checkReleaseOutputPolicy(mut Tool t, String tool) {
     if (!ok) {
         _fail(label + ": cannot prepare output fixtures");
     } else {
-        List<String> selfArgs = ["selfcheck", "--out", selfOut];
+        List<String> selfArgs = ["selfcheck", "--compiler", compiler, "--out", selfOut];
         ok = _expectReleaseRun(t, tool, label + " selfcheck", selfArgs, 1, "",
             "bootstrap: invalid selfcheck output: " + selfOut + "\n");
         if (ok && _releaseText(selfOut) != selfMarker) {
@@ -1137,7 +1141,7 @@ bool _checkReleaseOutputPolicy(mut Tool t, String tool) {
             ok = false;
         }
         if (ok) {
-            List<String> rebuildArgs = ["rebuild", "--out", rebuildOut];
+            List<String> rebuildArgs = ["rebuild", "--compiler", compiler, "--out", rebuildOut];
             ok = _expectReleaseRun(t, tool, label + " rebuild", rebuildArgs, 1, "",
                 "bootstrap: invalid rebuild output: " + rebuildOut + "\n");
         }
@@ -1184,7 +1188,7 @@ bool _checkReleaseTempCleanup() {
     return true;
 }
 
-bool _runReleaseToolChecks(mut Tool t) {
+bool _runReleaseToolChecks(mut Tool t, String compiler) {
     String tool = hostSelf();
     if (hostFileKind(tool) != 2) {
         _fail("bootstrap tool is missing or not executable: " + tool);
@@ -1204,7 +1208,7 @@ bool _runReleaseToolChecks(mut Tool t) {
     println("PASS release manifest rewrite and cleanup");
     if (!_checkReleaseManifestWriteFailure(t, tool)) { return false; }
     println("PASS release manifest write failure preserves output");
-    if (!_checkReleaseOutputPolicy(t, tool)) { return false; }
+    if (!_checkReleaseOutputPolicy(t, tool, compiler)) { return false; }
     println("PASS release output policy preserves output");
     if (!_checkReleaseTempCleanup()) { return false; }
     println("PASS release temporary work cleanup");
@@ -1219,7 +1223,7 @@ SuiteResult _runSuite(mut Tool t, String compiler) {
     if (!_runUnitTests(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runExamples(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runCLIChecks(t, compiler)) { return SuiteResult(false, 0, 0); }
-    if (!_runReleaseToolChecks(t)) { return SuiteResult(false, 0, 0); }
+    if (!_runReleaseToolChecks(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runTargets(t, compiler)) { return SuiteResult(false, 0, 0); }
     List<int> counts = _unitCounts();
     int functions = 0;
@@ -1242,15 +1246,14 @@ int _selfcheck(mut Tool t, ToolOptions options) {
         _fail(badOutput);
         return 1;
     }
-    GenerationResult built = _buildGenerations(t, choice.path, choice.target);
+    GenerationResult built = _buildGenerations(t, choice.path, choice.target, options.output != "");
     if (!built.ok) { return 1; }
     println("PASS generation 2 == generation 3 " + built.hash + " (" +
         String(built.size) + " bytes)");
     SuiteResult tests = _runSuite(t, built.stage2);
     if (!tests.ok) { return 1; }
     if (options.output != "") {
-        List<int> rebuilt = _readFileList(built.stage2);
-        if (!_writeExecutable(options.output, rebuilt)) { return 1; }
+        if (!_writeExecutable(options.output, built.output)) { return 1; }
         println("wrote " + options.output);
     }
     println("PASS selfcheck");
