@@ -18,6 +18,7 @@
 import local.ast;
 import local.lexer;
 import local.parser;
+import local.int_literal;
 
 class ModuleInput {
     String id;
@@ -1458,9 +1459,17 @@ _Value _exprUnary(mut _Checker c, int ni) {
         _annotateCur(c, ni, r, "not");
         return r;
     }
+    if (n.text == "~") {
+        _Value x = _expr(c, n.children[0]);
+        if (c.diag.failed) { return _emptyValue(); }
+        if (!_expectCur(c, ni, x, "int")) { return _emptyValue(); }
+        _Value r = _Value("int", "", false, false, false);
+        _annotateCur(c, ni, r, "checked.bitnot");
+        return r;
+    }
     int child = n.children[0];
     Node cn = _node(c, c.module, child);
-    if (cn.kind == "Int" && cn.text == "9223372036854775808") {
+    if (cn.kind == "Int" && intLiteralIsMinMagnitude(cn.text)) {
         _Value lit = _Value("int", "", false, false, false);
         _annotateCur(c, child, lit, "const");
         _Value r = _Value("int", "", false, false, false);
@@ -1478,10 +1487,14 @@ _Value _exprUnary(mut _Checker c, int ni) {
 int _prec(String op) {
     if (op == "||") { return 1; }
     if (op == "&&") { return 2; }
-    if (op == "==" || op == "!=") { return 3; }
-    if (op == "<" || op == ">" || op == "<=" || op == ">=") { return 4; }
-    if (op == "+" || op == "-") { return 5; }
-    if (op == "*" || op == "/" || op == "%") { return 6; }
+    if (op == "|") { return 3; }
+    if (op == "^") { return 4; }
+    if (op == "&") { return 5; }
+    if (op == "==" || op == "!=") { return 6; }
+    if (op == "<" || op == ">" || op == "<=" || op == ">=") { return 7; }
+    if (op == "<<" || op == ">>") { return 8; }
+    if (op == "+" || op == "-") { return 9; }
+    if (op == "*" || op == "/" || op == "%") { return 10; }
     return 0;
 }
 
@@ -1523,15 +1536,20 @@ _Value _exprBinary(mut _Checker c, int ni) {
         _annotateCur(c, ni, r, "string.concat");
         return r;
     }
-    if (level >= 4) {
+    if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+        || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>") {
         if (a.typ != "int") {
             _failCur(c, ni, "需要 int，得到 " + a.typ);
             return _emptyValue();
         }
-        if (level >= 5) {
-            _Value r = _Value("int", "", false, false, false);
-            _annotateCur(c, ni, r, "checked." + op);
-            return r;
+        _Value r = _Value("int", "", false, false, false);
+        _annotateCur(c, ni, r, "checked." + op);
+        return r;
+    }
+    if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+        if (a.typ != "int") {
+            _failCur(c, ni, "需要 int，得到 " + a.typ);
+            return _emptyValue();
         }
         _Value r = _Value("bool", "", false, false, false);
         _annotateCur(c, ni, r, op);
@@ -1582,21 +1600,7 @@ _Value _exprCollectionEmpty(mut _Checker c, int ni) {
 }
 
 bool _intInRange(String text) {
-    int i = 0;
-    while (i < text.byteLength && text.byteAt(i) == 48) { i = i + 1; }
-    int rest = text.byteLength - i;
-    if (rest < 19) { return true; }
-    if (rest > 19) { return false; }
-    String max = "9223372036854775807";
-    int j = 0;
-    while (j < 19) {
-        int a = text.byteAt(i + j);
-        int b = max.byteAt(j);
-        if (a < b) { return true; }
-        if (a > b) { return false; }
-        j = j + 1;
-    }
-    return true;
+    return intLiteralFitsPositive(text);
 }
 
 int _hexValue(int ch) {

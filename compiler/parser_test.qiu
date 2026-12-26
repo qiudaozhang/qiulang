@@ -237,6 +237,40 @@ void testExpressionsAndPrecedence() {
     Node newArray = _childNode(program, p8, 0);
     expectString(newArray.kind, "NewArray", "new array expression");
     expectString(newArray.text, "byte", "new array element");
+
+    String bitsSrc = "void main() {\n    println(1 + 2 << 3 & 7 ^ 4 | 2 == 6 && ~a);\n    println(id<Map<String, List<int>>>(x));\n}\n";
+    ParseResult bits = parseSource("bits.qiu", bitsSrc, false);
+    expect(bits.ok, "bitwise precedence parses: " + bits.message);
+    Program bp = bits.program;
+    int bmain = _findDecl(bp, "FuncDecl", "main");
+    Node bmainNode = _node(bp, bmain);
+    Node bbody = _childNode(bp, bmainNode, 1);
+    Node b0 = _childNode(bp, bbody, 0);
+    Node andExpr = _childNode(bp, b0, 0);
+    expectString(andExpr.text, "&&", "logical and is lowest");
+    Node orExpr = _childNode(bp, andExpr, 0);
+    expectString(orExpr.text, "|", "bitwise or binds tighter than &&");
+    Node xorExpr = _childNode(bp, orExpr, 0);
+    expectString(xorExpr.text, "^", "bitwise xor binds tighter than |");
+    Node andBits = _childNode(bp, xorExpr, 0);
+    expectString(andBits.text, "&", "bitwise and binds tighter than ^");
+    Node shiftExpr = _childNode(bp, andBits, 0);
+    expectString(shiftExpr.text, "<<", "shift binds tighter than &");
+    Node addExpr = _childNode(bp, shiftExpr, 0);
+    expectString(addExpr.text, "+", "addition binds tighter than shift");
+    Node eqExpr = _childNode(bp, orExpr, 1);
+    expectString(eqExpr.text, "==", "equality binds tighter than |");
+    Node notExpr = _childNode(bp, andExpr, 1);
+    expectString(notExpr.kind, "Unary", "unary bitwise not kind");
+    expectString(notExpr.text, "~", "unary bitwise not operator");
+
+    Node b1 = _childNode(bp, bbody, 1);
+    Node idCall = _childNode(bp, b1, 0);
+    expectString(idCall.kind, "Call", "nested generic call kind");
+    expectString(idCall.text, "id", "nested generic call name");
+    Node mapTypeArg = _childNode(bp, idCall, 0);
+    expectString(mapTypeArg.kind, "Type", "nested generic type argument");
+    expectString(mapTypeArg.text, "Map<String,List<int>>", "nested generic type text");
 }
 
 void testCollectionDeclarations() {

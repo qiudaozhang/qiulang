@@ -61,8 +61,43 @@ void testArithmeticAndControl() {
     expectInt(-7 / 2, -3, "division truncates toward zero");
     expectInt(-7 % 2, -1, "remainder follows dividend");
     expectInt(7 % -2, 1, "negative divisor remainder");
+    expectInt(-5 / 256, 0, "negative power-of-two division");
+    expectInt(-257 / 256, -1, "negative floor toward zero");
+    expectInt(-257 % 256, -1, "negative power-of-two remainder");
+    expectInt(123456789 / 65536, 1883, "positive power-of-two division");
+    expectInt(123456789 % 65536, 52501, "positive power-of-two remainder");
+    expectInt(-7 / 1, -7, "divide by one");
+    expectInt(-7 % 1, 0, "remainder by one");
+    expectInt(-9223372036854775808 / 2, -4611686018427387904, "minimum divided by two");
+    expectInt(-9223372036854775808 % 2, 0, "minimum remainder by two");
     expectInt(9223372036854775807 - 1, 9223372036854775806, "integer boundary");
     expectInt(-9223372036854775808 % -1, 0, "minimum remainder");
+    expectInt(0x1f, 31, "hex literal");
+    expectInt(0Xff, 255, "uppercase hex literal");
+    expectInt(0b1010, 10, "binary literal");
+    expectInt(0o17, 15, "octal literal");
+    expectInt(1_000_000, 1000000, "underscore decimal literal");
+    expectInt(0x7fff_ffff, 2147483647, "underscore hex literal");
+    expectInt(0xff & 0x0f, 15, "bitwise and");
+    expectInt(0x10 | 0x03, 19, "bitwise or");
+    expectInt(0x55 ^ 0xff, 170, "bitwise xor");
+    expectInt(~0, -1, "bitwise not zero");
+    expectInt(~-1, 0, "bitwise not minus one");
+    expectInt(1 << 4, 16, "left shift");
+    expectInt(-8 >> 1, -4, "arithmetic right shift negative");
+    expectInt(-1 >> 63, -1, "arithmetic right shift sign");
+    expectInt(3 + 4 << 2, 28, "shift precedence below addition");
+    expectInt(1 | 2 ^ 3 & 6, 1, "bitwise precedence");
+    expectInt(-1 & 0xff, 255, "negative bitwise and mask");
+    expectInt(~1 << 1, -4, "unary not precedence");
+    expectInt(-0x8000000000000000, -9223372036854775808, "minimum hex literal");
+    int shifting = 0;
+    int shiftCount = 0;
+    while (shiftCount < 4) {
+        shifting = shifting + (1 << shiftCount);
+        shiftCount = shiftCount + 1;
+    }
+    expectInt(shifting, 15, "variable shift in loop");
     expect(!(false && 1 / 0 == 0), "short-circuit false");
     expect(true || 1 / 0 == 0, "short-circuit true");
     expectBool(1 < 2 && 2 <= 2 && 3 > 2 && 3 >= 3 && 1 != 2, true, "comparisons");
@@ -73,6 +108,16 @@ void testArithmeticAndControl() {
         i = i + 1;
     }
     expectInt(total, 45, "while sum");
+    int outer = 7;
+    int copies = 0;
+    i = 0;
+    while (i < 3) {
+        int inner = outer;
+        inner = inner + 1;
+        copies = copies + inner;
+        i = i + 1;
+    }
+    expectInt(copies, 24, "loop local copy is reevaluated");
     expectInt(_fib(15), 610, "recursive fibonacci");
     expectInt(_even(12), 1, "mutual recursion even");
     expectInt(_odd(12), 0, "mutual recursion odd");

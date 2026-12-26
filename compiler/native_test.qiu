@@ -53,6 +53,12 @@ void testArmAssembly() {
     int missing = asmNewLabel(d);
     asmB(d, missing);
     expect(asmResolve(d) != "", "unbound label rejected");
+
+    Asm shifts = newArmAsm(false);
+    asmLslReg(shifts, 0, 1, 2);
+    asmAsrReg(shifts, 3, 4, 5);
+    expectInt(shifts.words[0], 2596413472, "arm lslv encoding");
+    expectInt(shifts.words[1], 2596612227, "arm asrv encoding");
 }
 
 void testX86Assembly() {

@@ -103,6 +103,13 @@ void testBuildAndDump() {
     expectString(again, out, "repeat dump on same program");
     String rebuild = dumpIR(_build("sample.qiu", src));
     expectString(rebuild, out, "deterministic rebuild");
+
+    IrProgram bits = _build("bits.qiu", "int f() { return 0x10 | 0b11; }\nvoid main() { println(~0x0f); }\n");
+    String bitDump = dumpIR(bits);
+    expect(bitDump.contains("const 16"), "hex literal normalized in IR");
+    expect(bitDump.contains("const 3"), "binary literal normalized in IR");
+    expect(bitDump.contains("checked.bitor"), "bitwise or canonical IR op");
+    expect(bitDump.contains("checked.bitnot"), "bitwise not canonical IR op");
 }
 
 void testStringsAndBytes() {

@@ -281,6 +281,13 @@ void _amdShiftImm(mut Asm a, int src, int ext, int count) {
     _x86Emit8(a, count % 64);
 }
 
+// Variable shifts take the count in CL and the value in the r/m register.
+void _amdShiftReg(mut Asm a, int src, int ext) {
+    _amdRex(a, true, 0, 0, src, false);
+    _x86Emit8(a, 211);
+    _amdModrmReg(a, ext, src);
+}
+
 void _amdStc(mut Asm a) { _x86Emit8(a, 249); }
 void _amdClc(mut Asm a) { _x86Emit8(a, 248); }
 
@@ -600,6 +607,30 @@ void x86LsrImm(mut Asm a, int rd, int rn, int shift) {
     if (rd == 31) { return; }
     _x86LoadV(a, rn, RAX());
     if (shift != 0) { _amdShiftImm(a, RAX(), 5, shift); }
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86LslReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdShiftReg(a, RAX(), 4);
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86LsrReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdShiftReg(a, RAX(), 5);
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86AsrReg(mut Asm a, int rd, int rn, int rm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _x86LoadV(a, rm, RCX());
+    _amdShiftReg(a, RAX(), 7);
     _x86StoreV(a, rd, RAX());
 }
 

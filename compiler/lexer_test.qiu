@@ -88,7 +88,7 @@ void testIdentifiersAndPositions() {
 void testNumbersAndOperators() {
     LexResult r = lexSource("n.qiu", "1 12 123a 1_2 == === <=> &&& ||| != !");
     List<String> texts = _texts(r);
-    List<String> want = ["1", "12", "123", "a", "1", "_2", "==", "==", "=", "<=", ">", "&&", "&", "||", "|", "!=", "!", ""];
+    List<String> want = ["1", "12", "123", "a", "1_2", "==", "==", "=", "<=", ">", "&&", "&", "||", "|", "!=", "!", ""];
     expectInt(texts.length, want.length, "token count");
     int i = 0;
     while (i < want.length) {
@@ -96,9 +96,52 @@ void testNumbersAndOperators() {
         i = i + 1;
     }
     expectInt(r.tokens[0].kind, -3, "merged int kind");
-    expectInt(r.tokens[6].kind, 61, "two-char operator keeps first kind");
-    expectInt(r.tokens[6].offset, 14, "operator offset");
-    expectInt(r.tokens[6].column, 15, "operator column");
+    expectInt(r.tokens[4].kind, -3, "underscored int kind");
+    expectString(r.tokens[4].text, "1_2", "underscored int text");
+    expectInt(r.tokens[5].kind, 61, "two-char operator keeps first kind");
+    expectInt(r.tokens[5].offset, 14, "operator offset");
+    expectInt(r.tokens[5].column, 15, "operator column");
+
+    LexResult bases = lexSource("b.qiu", "0x1f 0XFF 0b1010 0B11 0o17 0O7 1_000 12_34");
+    List<String> baseTexts = _texts(bases);
+    List<String> wantBases = ["0x1f", "0XFF", "0b1010", "0B11", "0o17", "0O7", "1_000", "12_34", ""];
+    expectInt(baseTexts.length, wantBases.length, "base literal token count");
+    i = 0;
+    while (i < wantBases.length) {
+        expectString(baseTexts[i], wantBases[i], "base literal token");
+        i = i + 1;
+    }
+    expectInt(bases.tokens[0].kind, -3, "hex literal kind");
+    expectInt(bases.tokens[1].kind, -3, "uppercase hex literal kind");
+    expectInt(bases.tokens[2].kind, -3, "binary literal kind");
+    expectInt(bases.tokens[4].kind, -3, "octal literal kind");
+
+    LexResult shifts = lexSource("sh.qiu", "a << b >> c <= d ~ e & f | g ^ h");
+    List<String> shiftTexts = _texts(shifts);
+    List<String> wantShifts = ["a", "<<", "b", ">>", "c", "<=", "d", "~", "e", "&", "f", "|", "g", "^", "h", ""];
+    expectInt(shiftTexts.length, wantShifts.length, "shift and bitwise token count");
+    i = 0;
+    while (i < wantShifts.length) {
+        expectString(shiftTexts[i], wantShifts[i], "shift and bitwise token");
+        i = i + 1;
+    }
+
+    LexResult badHex = lexSource("bad.qiu", "0x");
+    expect(!badHex.ok, "empty hex literal fails");
+    expectString(badHex.message, "invalid integer literal", "empty hex message");
+    expectInt(badHex.column, 1, "empty hex column");
+    LexResult trailing = lexSource("bad.qiu", "1_");
+    expect(!trailing.ok, "trailing underscore fails");
+    expectString(trailing.message, "invalid integer literal", "trailing underscore message");
+    LexResult doubleUnder = lexSource("bad.qiu", "1__2");
+    expect(!doubleUnder.ok, "double underscore fails");
+    expectString(doubleUnder.message, "invalid integer literal", "double underscore message");
+    LexResult badBinary = lexSource("bad.qiu", "0b102");
+    expect(!badBinary.ok, "binary digit out of range fails");
+    expectString(badBinary.message, "invalid integer literal", "bad binary message");
+    LexResult badHexDigit = lexSource("bad.qiu", "0x1g");
+    expect(!badHexDigit.ok, "hex suffix fails");
+    expectString(badHexDigit.message, "invalid integer literal", "bad hex message");
 }
 
 void testStringsAndComments() {

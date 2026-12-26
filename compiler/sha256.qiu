@@ -1,11 +1,10 @@
 // Pure Qiu SHA-256 for the native linkers. Qiu integers are signed 64-bit
-// values without bitwise operators, so byte XOR uses a 256x256 lookup table
-// filled on demand. The linker fills one table per executable and shares it
-// across the content hash and every page digest; arrays hold the mutable
-// message schedule and state without collection runtime calls.
-int _shaAdd(int a, int b) {
-    return (a + b) % 4294967296;
-}
+// values without bitwise operators, so XOR/AND use 256x256 byte lookup
+// tables filled on demand. The linker fills one table per executable and
+// shares it across the content hash and every page digest. The block
+// function expands rotations and byte-table expressions inline so native
+// lowering keeps the hot round scalar values in slots without helper-call
+// argument copies.
 
 String _shaXorTable() {
     return "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x01\x00\x03\x02\x05\x04\x07\x06\x09\x08\x0b\x0a\x0d\x0c\x0f\x0e\x02\x03\x00\x01\x06\x07\x04\x05\x0a\x0b\x08\x09\x0e\x0f\x0c\x0d\x03\x02\x01\x00\x07\x06\x05\x04\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c\x04\x05\x06\x07\x00\x01\x02\x03\x0c\x0d\x0e\x0f\x08\x09\x0a\x0b\x05\x04\x07\x06\x01\x00\x03\x02\x0d\x0c\x0f\x0e\x09\x08\x0b\x0a\x06\x07\x04\x05\x02\x03\x00\x01\x0e\x0f\x0c\x0d\x0a\x0b\x08\x09\x07\x06\x05\x04\x03\x02\x01\x00\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x00\x01\x02\x03\x04\x05\x06\x07\x09\x08\x0b\x0a\x0d\x0c\x0f\x0e\x01\x00\x03\x02\x05\x04\x07\x06\x0a\x0b\x08\x09\x0e\x0f\x0c\x0d\x02\x03\x00\x01\x06\x07\x04\x05\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c\x03\x02\x01\x00\x07\x06\x05\x04\x0c\x0d\x0e\x0f\x08\x09\x0a\x0b\x04\x05\x06\x07\x00\x01\x02\x03\x0d\x0c\x0f\x0e\x09\x08\x0b\x0a\x05\x04\x07\x06\x01\x00\x03\x02\x0e\x0f\x0c\x0d\x0a\x0b\x08\x09\x06\x07\x04\x05\x02\x03\x00\x01\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x07\x06\x05\x04\x03\x02\x01\x00";
@@ -28,27 +27,6 @@ void sha256FillXorTable(mut byte[] table) {
     }
 }
 
-int _shaXor(int a, int b, byte[] table) {
-    int out = table[(a % 256) * 256 + (b % 256)];
-    out = out + table[((a / 256) % 256) * 256 + ((b / 256) % 256)] * 256;
-    out = out + table[((a / 65536) % 256) * 256 + ((b / 65536) % 256)] * 65536;
-    out = out + table[(a / 16777216) * 256 + (b / 16777216)] * 16777216;
-    return out;
-}
-
-int _shaNot(int x) {
-    return 4294967295 - x;
-}
-
-int _shaAnd(int a, int b, byte[] table) {
-    return (a + b - _shaXor(a, b, table)) / 2;
-}
-
-int _shaRotr(int x, int div, int mul) {
-    int q = x / div;
-    return q + (x - q * div) * mul;
-}
-
 void _shaBlock(List<int> data, int start, int[] k, mut int[] w, mut int[] state, byte[] table) {
     int i = 0;
     while (i < 16) {
@@ -58,11 +36,21 @@ void _shaBlock(List<int> data, int start, int[] k, mut int[] w, mut int[] state,
         i = i + 1;
     }
     while (i < 64) {
-        int x = w[i - 15];
-        int s0 = _shaXor(_shaXor(_shaRotr(x, 128, 33554432), _shaRotr(x, 262144, 16384), table), x / 8, table);
-        int y = w[i - 2];
-        int s1 = _shaXor(_shaXor(_shaRotr(y, 131072, 32768), _shaRotr(y, 524288, 8192), table), y / 1024, table);
-        w[i] = _shaAdd(_shaAdd(w[i - 16], s0), _shaAdd(w[i - 7], s1));
+        int mx = w[i - 15];
+        int mxaq = mx / 128;
+        int mxa = mxaq + (mx - mxaq * 128) * 33554432;
+        int mxbq = mx / 262144;
+        int mxb = mxbq + (mx - mxbq * 262144) * 16384;
+        int mxs = mx / 8;
+        int ms0 = table[table[(mxa % 256) * 256 + (mxb % 256)] * 256 + (mxs % 256)] + table[table[((mxa / 256) % 256) * 256 + ((mxb / 256) % 256)] * 256 + ((mxs / 256) % 256)] * 256 + table[table[((mxa / 65536) % 256) * 256 + ((mxb / 65536) % 256)] * 256 + ((mxs / 65536) % 256)] * 65536 + table[table[(mxa / 16777216) * 256 + (mxb / 16777216)] * 256 + (mxs / 16777216)] * 16777216;
+        int my = w[i - 2];
+        int myaq = my / 131072;
+        int mya = myaq + (my - myaq * 131072) * 32768;
+        int mybq = my / 524288;
+        int myb = mybq + (my - mybq * 524288) * 8192;
+        int mys = my / 1024;
+        int ms1 = table[table[(mya % 256) * 256 + (myb % 256)] * 256 + (mys % 256)] + table[table[((mya / 256) % 256) * 256 + ((myb / 256) % 256)] * 256 + ((mys / 256) % 256)] * 256 + table[table[((mya / 65536) % 256) * 256 + ((myb / 65536) % 256)] * 256 + ((mys / 65536) % 256)] * 65536 + table[table[(mya / 16777216) * 256 + (myb / 16777216)] * 256 + (mys / 16777216)] * 16777216;
+        w[i] = (w[i - 16] + ms0 + w[i - 7] + ms1) % 4294967296;
         i = i + 1;
     }
     int a = state[0];
@@ -75,30 +63,49 @@ void _shaBlock(List<int> data, int start, int[] k, mut int[] w, mut int[] state,
     int h = state[7];
     i = 0;
     while (i < 64) {
-        int s1 = _shaXor(_shaXor(_shaRotr(e, 64, 67108864), _shaRotr(e, 2048, 2097152), table), _shaRotr(e, 33554432, 128), table);
-        int ch = _shaXor(_shaAnd(e, f, table), _shaAnd(_shaNot(e), g, table), table);
-        int t1 = _shaAdd(_shaAdd(_shaAdd(_shaAdd(h, s1), ch), k[i]), w[i]);
-        int s0 = _shaXor(_shaXor(_shaRotr(a, 4, 1073741824), _shaRotr(a, 8192, 524288), table), _shaRotr(a, 4194304, 1024), table);
-        int maj = _shaXor(_shaAnd(a, b, table), _shaAnd(c, _shaXor(a, b, table), table), table);
-        int t2 = _shaAdd(s0, maj);
+        int er1q = e / 64;
+        int er1 = er1q + (e - er1q * 64) * 67108864;
+        int er2q = e / 2048;
+        int er2 = er2q + (e - er2q * 2048) * 2097152;
+        int er3q = e / 33554432;
+        int er3 = er3q + (e - er3q * 33554432) * 128;
+        int s1 = table[table[(er1 % 256) * 256 + (er2 % 256)] * 256 + (er3 % 256)] + table[table[((er1 / 256) % 256) * 256 + ((er2 / 256) % 256)] * 256 + ((er3 / 256) % 256)] * 256 + table[table[((er1 / 65536) % 256) * 256 + ((er2 / 65536) % 256)] * 256 + ((er3 / 65536) % 256)] * 65536 + table[table[(er1 / 16777216) * 256 + (er2 / 16777216)] * 256 + (er3 / 16777216)] * 16777216;
+        int fg = table[(f % 256) * 256 + (g % 256)] + table[((f / 256) % 256) * 256 + ((g / 256) % 256)] * 256 + table[((f / 65536) % 256) * 256 + ((g / 65536) % 256)] * 65536 + table[(f / 16777216) * 256 + (g / 16777216)] * 16777216;
+        int efg = table[(e % 256) * 256 + (fg % 256)] + table[((e / 256) % 256) * 256 + ((fg / 256) % 256)] * 256 + table[((e / 65536) % 256) * 256 + ((fg / 65536) % 256)] * 65536 + table[(e / 16777216) * 256 + (fg / 16777216)] * 16777216;
+        int chp = (e + fg - efg) / 2;
+        int ch = table[(g % 256) * 256 + (chp % 256)] + table[((g / 256) % 256) * 256 + ((chp / 256) % 256)] * 256 + table[((g / 65536) % 256) * 256 + ((chp / 65536) % 256)] * 65536 + table[(g / 16777216) * 256 + (chp / 16777216)] * 16777216;
+        int t1 = (h + s1 + ch + k[i] + w[i]) % 4294967296;
+        int ar1q = a / 4;
+        int ar1 = ar1q + (a - ar1q * 4) * 1073741824;
+        int ar2q = a / 8192;
+        int ar2 = ar2q + (a - ar2q * 8192) * 524288;
+        int ar3q = a / 4194304;
+        int ar3 = ar3q + (a - ar3q * 4194304) * 1024;
+        int s0 = table[table[(ar1 % 256) * 256 + (ar2 % 256)] * 256 + (ar3 % 256)] + table[table[((ar1 / 256) % 256) * 256 + ((ar2 / 256) % 256)] * 256 + ((ar3 / 256) % 256)] * 256 + table[table[((ar1 / 65536) % 256) * 256 + ((ar2 / 65536) % 256)] * 256 + ((ar3 / 65536) % 256)] * 65536 + table[table[(ar1 / 16777216) * 256 + (ar2 / 16777216)] * 256 + (ar3 / 16777216)] * 16777216;
+        int axb = table[(a % 256) * 256 + (b % 256)] + table[((a / 256) % 256) * 256 + ((b / 256) % 256)] * 256 + table[((a / 65536) % 256) * 256 + ((b / 65536) % 256)] * 65536 + table[(a / 16777216) * 256 + (b / 16777216)] * 16777216;
+        int ab = (a + b - axb) / 2;
+        int caxb = table[(c % 256) * 256 + (axb % 256)] + table[((c / 256) % 256) * 256 + ((axb / 256) % 256)] * 256 + table[((c / 65536) % 256) * 256 + ((axb / 65536) % 256)] * 65536 + table[(c / 16777216) * 256 + (axb / 16777216)] * 16777216;
+        int cmaj = (c + axb - caxb) / 2;
+        int maj = table[(ab % 256) * 256 + (cmaj % 256)] + table[((ab / 256) % 256) * 256 + ((cmaj / 256) % 256)] * 256 + table[((ab / 65536) % 256) * 256 + ((cmaj / 65536) % 256)] * 65536 + table[(ab / 16777216) * 256 + (cmaj / 16777216)] * 16777216;
+        int t2 = (s0 + maj) % 4294967296;
         h = g;
         g = f;
         f = e;
-        e = _shaAdd(d, t1);
+        e = (d + t1) % 4294967296;
         d = c;
         c = b;
         b = a;
-        a = _shaAdd(t1, t2);
+        a = (t1 + t2) % 4294967296;
         i = i + 1;
     }
-    state[0] = _shaAdd(state[0], a);
-    state[1] = _shaAdd(state[1], b);
-    state[2] = _shaAdd(state[2], c);
-    state[3] = _shaAdd(state[3], d);
-    state[4] = _shaAdd(state[4], e);
-    state[5] = _shaAdd(state[5], f);
-    state[6] = _shaAdd(state[6], g);
-    state[7] = _shaAdd(state[7], h);
+    state[0] = (state[0] + a) % 4294967296;
+    state[1] = (state[1] + b) % 4294967296;
+    state[2] = (state[2] + c) % 4294967296;
+    state[3] = (state[3] + d) % 4294967296;
+    state[4] = (state[4] + e) % 4294967296;
+    state[5] = (state[5] + f) % 4294967296;
+    state[6] = (state[6] + g) % 4294967296;
+    state[7] = (state[7] + h) % 4294967296;
 }
 
 List<int> sha256RangeWithTable(List<int> data, int start, int length, byte[] table) {

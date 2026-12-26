@@ -441,6 +441,65 @@ String _sliceText(byte[] src, int start, int end) {
     return String(out);
 }
 
+bool _intScanDigit(int c, int base) {
+    int d = -1;
+    if (c >= 48 && c <= 57) { d = c - 48; }
+    if (c >= 97 && c <= 102) { d = c - 87; }
+    if (c >= 65 && c <= 70) { d = c - 55; }
+    return d >= 0 && d < base;
+}
+
+// Like _nextChar, but keeps the token-start position for diagnostics.
+int _intNextChar(byte[] src, mut _State st) {
+    int ch = _peek(src, st);
+    if (st.failed) { return ch; }
+    if (ch != -1) {
+        int next = _readNext(src, st);
+        if (!st.failed) { st.ch = next; }
+    }
+    return ch;
+}
+
+int _scanIntTail(byte[] src, mut _State st, int base, bool hasDigit) {
+    int startLine = st.posLine;
+    int startColumn = st.posColumn;
+    int startOffset = st.posOffset;
+    int count = 0;
+    bool prevDigit = hasDigit;
+    bool more = true;
+    while (!st.failed && more) {
+        int p = _peek(src, st);
+        if (st.failed) { return count; }
+        if (p >= 0 && _intScanDigit(p, base)) {
+            _nextChar(src, st);
+            count = count + 1;
+            prevDigit = true;
+        } else {
+            if (p == 95) {
+                if (!prevDigit) {
+                    st.posLine = startLine;
+                    st.posColumn = startColumn;
+                    st.posOffset = startOffset;
+                    _fail(st, "invalid integer literal");
+                    return count;
+                }
+                _nextChar(src, st);
+                if (st.failed) { return count; }
+                prevDigit = false;
+            } else {
+                more = false;
+            }
+        }
+    }
+    if (!prevDigit) {
+        st.posLine = startLine;
+        st.posColumn = startColumn;
+        st.posOffset = startOffset;
+        _fail(st, "invalid integer literal");
+    }
+    return count;
+}
+
 LexResult _lexError(String file, _State st) {
     List<Token> none = [];
     return LexResult(false, file, none, st.errLine, st.errColumn, st.errOffset, st.errMessage);
@@ -522,20 +581,43 @@ LexResult lexBytes(String file, byte[] src) {
         int start = tokOffset;
         int end = st.index - st.lastCharLen;
         if (kind >= 48 && kind <= 57) {
-            bool moreDigits = true;
-            while (!st.failed && moreDigits) {
-                int p = _peek(src, st);
-                if (st.failed) {
-                    moreDigits = false;
+            int base = 10;
+            bool prefixed = false;
+            if (kind == 48) {
+                int mark = _peek(src, st);
+                if (st.failed) { return _lexError(file, st); }
+                if (mark == 120 || mark == 88) {
+                    base = 16;
+                    prefixed = true;
                 } else {
-                    if (p >= 48 && p <= 57) {
-                        _nextChar(src, st);
+                    if (mark == 98 || mark == 66) {
+                        base = 2;
+                        prefixed = true;
                     } else {
-                        moreDigits = false;
+                        if (mark == 111 || mark == 79) {
+                            base = 8;
+                            prefixed = true;
+                        }
                     }
                 }
+                if (prefixed) {
+                    _intNextChar(src, st);
+                    if (st.failed) { return _lexError(file, st); }
+                }
             }
+            _scanIntTail(src, st, base, !prefixed);
             if (st.failed) { return _lexError(file, st); }
+            if (prefixed) {
+                int after = _peek(src, st);
+                if (st.failed) { return _lexError(file, st); }
+                if (after >= 0 && _isIdentRune(after, 1)) {
+                    st.posLine = tokLine;
+                    st.posColumn = tokColumn;
+                    st.posOffset = tokOffset;
+                    _fail(st, "invalid integer literal");
+                    return _lexError(file, st);
+                }
+            }
             kind = -3;
             end = st.index - st.lastCharLen;
         } else {
@@ -547,6 +629,8 @@ LexResult lexBytes(String file, byte[] src) {
                 if (kind == 33 && p == 61) { merge = true; }
                 if (kind == 60 && p == 61) { merge = true; }
                 if (kind == 62 && p == 61) { merge = true; }
+                if (kind == 60 && p == 60) { merge = true; }
+                if (kind == 62 && p == 62) { merge = true; }
                 if (kind == 38 && p == 38) { merge = true; }
                 if (kind == 124 && p == 124) { merge = true; }
                 if (merge) {

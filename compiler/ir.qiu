@@ -7,6 +7,7 @@
 import std.strings;
 import local.ast;
 import local.checker;
+import local.int_literal;
 
 class IrInstr {
     String file;
@@ -263,10 +264,7 @@ String _joinType(String base, List<String> args) {
 }
 
 String _normalizeInt(String text) {
-    int i = 0;
-    while (i < text.byteLength && text.byteAt(i) == 48) { i = i + 1; }
-    if (i >= text.byteLength) { return "0"; }
-    return text.byteSlice(i, text.byteLength);
+    return intLiteralNormalize(text);
 }
 
 bool _managedType(_Gen g, String typ) {
@@ -683,10 +681,14 @@ _Gen _newGen(CheckedProgram checked, CheckedFunction fn, List<CheckedFunction> f
 int _prec(String op) {
     if (op == "||") { return 1; }
     if (op == "&&") { return 2; }
-    if (op == "==" || op == "!=") { return 3; }
-    if (op == "<" || op == ">" || op == "<=" || op == ">=") { return 4; }
-    if (op == "+" || op == "-") { return 5; }
-    if (op == "*" || op == "/" || op == "%") { return 6; }
+    if (op == "|") { return 3; }
+    if (op == "^") { return 4; }
+    if (op == "&") { return 5; }
+    if (op == "==" || op == "!=") { return 6; }
+    if (op == "<" || op == ">" || op == "<=" || op == ">=") { return 7; }
+    if (op == "<<" || op == ">>") { return 8; }
+    if (op == "+" || op == "-") { return 9; }
+    if (op == "*" || op == "/" || op == "%") { return 10; }
     return 0;
 }
 
@@ -932,6 +934,11 @@ _Val _genBinary(mut _Gen g, int ni) {
     if (target == "checked.*") { target = "checked.mul"; }
     if (target == "checked./") { target = "checked.divide"; }
     if (target == "checked.%") { target = "checked.rem"; }
+    if (target == "checked.&") { target = "checked.bitand"; }
+    if (target == "checked.|") { target = "checked.bitor"; }
+    if (target == "checked.^") { target = "checked.bitxor"; }
+    if (target == "checked.<<") { target = "checked.shl"; }
+    if (target == "checked.>>") { target = "checked.shr"; }
     return _result2(g, opPos, target, typ, a.code, b.code);
 }
 
@@ -960,11 +967,15 @@ _Val _genPrimary(mut _Gen g, int ni) {
         int child = n.children[0];
         if (n.text == "-") {
             Node cn = g.program.nodes[child];
-            if (cn.kind == "Int" && cn.text == "9223372036854775808") {
+            if (cn.kind == "Int" && intLiteralIsMinMagnitude(cn.text)) {
                 return _result1(g, p, "const", "int", "-9223372036854775808");
             }
             _Val x = _genAtom(g, child);
             return _result1(g, p, "checked.neg", "int", x.code);
+        }
+        if (n.text == "~") {
+            _Val x = _genAtom(g, child);
+            return _result1(g, p, "checked.bitnot", "int", x.code);
         }
         _Val x = _genAtom(g, child);
         return _result1(g, p, "not", "bool", x.code);
@@ -2380,8 +2391,13 @@ String _verifyCore(_Ver v, IrFunction d) {
             if (!_m1(x, slots, "int")) { return _badIR(d, x); }
             out = "int";
         } else { if (op == "checked.add" || op == "checked.sub" || op == "checked.mul"
-            || op == "checked.divide" || op == "checked.rem") {
+            || op == "checked.divide" || op == "checked.rem" || op == "checked.bitand"
+            || op == "checked.bitor" || op == "checked.bitxor" || op == "checked.shl"
+            || op == "checked.shr") {
             if (!_m2(x, slots, "int", "int")) { return _badIR(d, x); }
+            out = "int";
+        } else { if (op == "checked.bitnot") {
+            if (!_m1(x, slots, "int")) { return _badIR(d, x); }
             out = "int";
         } else { if (op == "not") {
             if (!_m1(x, slots, "bool")) { return _badIR(d, x); }
@@ -2499,7 +2515,7 @@ String _verifyCore(_Ver v, IrFunction d) {
                 return _badIR(d, x);
             }
             out = sig.ret;
-        } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+        } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
         if (x.typ != out || ((out.length > 0 && out != "void") != (x.dst.length > 0))) {
             return _badIR(d, x);
         }

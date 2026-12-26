@@ -169,6 +169,21 @@ void _armAsrImm(mut Asm a, int rd, int rn, int shift) {
     a.words.add(word);
 }
 
+void _armLslReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2596282368, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armLsrReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2596283392, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
+void _armAsrReg(mut Asm a, int rd, int rn, int rm) {
+    int word = bor(2596284416, bor(shl(rm, 16), bor(shl(rn, 5), rd)));
+    a.words.add(word);
+}
+
 void _armMovReg(mut Asm a, int rd, int rm) {
     int word = bor(2852127712, bor(shl(rm, 16), rd));
     a.words.add(word);
@@ -754,6 +769,30 @@ void asmLsrImm(mut Asm a, int rd, int rn, int shift) {
         _armLsrImm(a, rd, rn, shift);
     } else {
         x86LsrImm(a, rd, rn, shift);
+    }
+}
+
+void asmLslReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armLslReg(a, rd, rn, rm);
+    } else {
+        x86LslReg(a, rd, rn, rm);
+    }
+}
+
+void asmLsrReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armLsrReg(a, rd, rn, rm);
+    } else {
+        x86LsrReg(a, rd, rn, rm);
+    }
+}
+
+void asmAsrReg(mut Asm a, int rd, int rn, int rm) {
+    if (a.kind == kindArm()) {
+        _armAsrReg(a, rd, rn, rm);
+    } else {
+        x86AsrReg(a, rd, rn, rm);
     }
 }
 
