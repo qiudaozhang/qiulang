@@ -112,7 +112,7 @@
 [发布工具](compiler/bootstrap_tool.qiu) 的 `_rebuild` 先比较第二代与第三代，再核对已发布的 `SHA256SUMS`。这个流程可以复现一个版本。开发时，即使新源码已经稳定自举，只要生成的字节发生变化，旧清单就会让命令失败。
 
 - [x] **6.1 首个改动**　提取两代构建和逐字节比较的公共逻辑（`_resolveCompiler` 统一宿主目标、默认引导编译器和可执行性检查，`_checkCleanEnv` 统一拒绝测试/故障注入变量，`_buildGenerations` 只把两代产物写入临时目录并逐字节比较）。新增候选命令 `ql-bootstrap selfcheck [--compiler 上一版编译器] [--out 输出路径]`：用上一版编译器构建当前源码，比较两代产物并显示新摘要，随后用第二代执行现有完整测试套件；不读取或要求 `SHA256SUMS` 匹配。默认只写临时目录；`--out` 可选保留第二代，仅在两代比较和完整测试都通过后原子写出，并拒绝覆盖发布引导产物或正在使用的编译器。`verify`、`rebuild` 和 `all` 保留原有发布校验语义。
-- [ ] **6.2 发布工具回归测试**　在独立临时目录中测试缺项、重复项、格式错误、校验值不一致和输出写入失败。检查退出状态、诊断、原有输出内容和临时文件清理。将这些用例加入秋浪测试驱动。
+- [x] **6.2 发布工具回归测试**　在 [compiler/bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 增加 `_runReleaseToolChecks` 并接入 `_runSuite`（`test`、`selfcheck`、`all` 均执行）：在独立临时目录中用三个目标的模拟产物和 `SHA256SUMS` 覆盖清单缺项、产物缺失、重复项、格式错误、校验值不一致、`manifest` 写入失败（保留原有可执行输出）、`selfcheck`/`rebuild` 非法输出路径（保留已有文件或目录），并确认成功 `manifest` 重写后 `verify` 通过且 `.qiu-*` 临时目录已清理；另直接验证 `_newTool`/`_cleanup` 不遗留临时工作目录。每个用例核对退出状态、完整 stdout/stderr 诊断、原有输出内容和目录清理。
 - [ ] **6.3 三平台复验**　对同一源码版本分别记录宿主、引导版本、两代产物摘要和测试结果。先补齐本版 Linux 两个宿主的 `all`，后续发布沿用[容器复验步骤](bootstrap/README.md#linux-容器复验)。交叉生成结果和宿主实际运行结果分栏记录。
 
 **验收**　用同一份引导文件验证下表，执行前后 `bootstrap/` 内容保持不变。
@@ -128,6 +128,8 @@
 
 - 未修改源码运行 `selfcheck --out <新路径>`：第二代 == 第三代 == 引导产物，完整测试套件通过，`--out` 产物与引导产物逐字节一致，耗时约 2 分 46 秒，退出后没有遗留临时工作目录。
 - 临时修改 CLI 帮助文本后运行 `selfcheck --out <已存在可执行文件>`：第二代 == 第三代，显示新摘要 `eb0f226e54aec4b8c0755a06b72acbf5d4ad25c8065ab437bc56bacb74b76730`，完整测试套件通过并原子替换输出；同一 `--out` 上运行 `rebuild` 报告与发布清单不匹配并保留原有输出字节。执行前后 `bootstrap/` 中的引导产物和 `SHA256SUMS` 摘要保持不变；验证后已恢复源码。
+
+6.2 验证记录（macOS arm64）：`ql-bootstrap test --compiler ./ql` 完整套件通过（约 1 分 24 秒），`ql-bootstrap selfcheck` 通过（约 2 分 38 秒，第二代 == 第三代 == 引导产物 `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88`，套件中 9 项发布工具检查全部通过，退出后无临时工作目录残留）。检查过程只使用独立临时目录，不修改 `bootstrap/` 中的发布产物和 `SHA256SUMS`。
 
 ## 7. 构建性能与资源开销
 
@@ -165,6 +167,6 @@ docker run --rm --platform linux/amd64 -w /work -v "$PWD:/work" \
   alpine:3.20 /tool all
 ```
 
-当前秋浪测试套件由 [compiler/bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 统一驱动，完整条目和 62 个测试函数见 [README 的测试说明](README.md#验证与测试)。覆盖编译器各阶段（词法器、语法器、检查器、IR、机器码、链接、CLI）、语言运行时（算术/控制流/递归/数组/字节/字符串/UTF-8/类/泛型/List/Map/`shared`）、标准库（数组/数学/Result/JSON/UTC 时间）、文件与宿主接口（文本/二进制/大文件/错误路径/目录重命名删除）、全部示例、参数转发、标准库全量导入、诊断与输出保护、失败测试运行器以及三个目标的确定性对象/可执行文件检查。
+当前秋浪测试套件由 [compiler/bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 统一驱动，完整条目和 62 个测试函数见 [README 的测试说明](README.md#验证与测试)。覆盖编译器各阶段（词法器、语法器、检查器、IR、机器码、链接、CLI）、语言运行时（算术/控制流/递归/数组/字节/字符串/UTF-8/类/泛型/List/Map/`shared`）、标准库（数组/数学/Result/JSON/UTC 时间）、文件与宿主接口（文本/二进制/大文件/错误路径/目录重命名删除）、全部示例、参数转发、标准库全量导入、诊断与输出保护、失败测试运行器、发布工具回归检查以及三个目标的确定性对象/可执行文件检查。
 
 旧 Go 工具链的差分测试、逐分配点失败注入、内存统计、缓存/增量/编解码测试、跨目标链接和基准保留在 [legacy/go](legacy/go/README.md) 与 [legacy/benchmarks](legacy/benchmarks/README.md) 中，作为历史验证记录，不再是当前构建或测试入口。

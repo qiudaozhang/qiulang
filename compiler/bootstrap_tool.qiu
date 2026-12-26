@@ -866,6 +866,351 @@ bool _runTargets(mut Tool t, String compiler) {
     return true;
 }
 
+String _releaseText(String path) {
+    return _listText(_readFileList(path));
+}
+
+bool _writeReleaseFile(String path, String text) {
+    Result<bool> wrote = writeFile(path, text);
+    return wrote.ok;
+}
+
+class ReleaseFixture {
+    bool ok;
+    String dir;
+    String darwin;
+    String linuxArm;
+    String linuxAmd;
+    String sums;
+    String manifest;
+}
+
+void _deleteReleaseFiles(ReleaseFixture f) {
+    hostUnlink(f.darwin);
+    hostUnlink(f.linuxArm);
+    hostUnlink(f.linuxAmd);
+    hostUnlink(f.sums);
+    hostRmdir(f.dir);
+}
+
+ReleaseFixture _newReleaseFixture(mut Tool t, String name) {
+    String dir = _joinPath(t.work, name);
+    String empty = "";
+    if (hostMkdir(dir, 448) != 0) {
+        _fail("cannot create release test directory " + dir);
+        return ReleaseFixture(false, empty, empty, empty, empty, empty, empty);
+    }
+    String darwin = _joinPath(dir, "ql-darwin-arm64");
+    String linuxArm = _joinPath(dir, "ql-linux-arm64");
+    String linuxAmd = _joinPath(dir, "ql-linux-amd64");
+    String sums = _joinPath(dir, "SHA256SUMS");
+    ReleaseFixture f = ReleaseFixture(false, dir, darwin, linuxArm, linuxAmd, sums, empty);
+    Result<bool> w1 = writeFile(darwin, "darwin-fixture\n");
+    Result<bool> w2 = writeFile(linuxArm, "linux-arm64-fixture\n");
+    Result<bool> w3 = writeFile(linuxAmd, "linux-amd64-fixture\n");
+    if (!w1.ok || !w2.ok || !w3.ok) {
+        _fail("cannot write release test fixtures in " + dir);
+        _deleteReleaseFiles(f);
+        return f;
+    }
+    String manifest = _sha256Hex(_readFileList(darwin)) + "  ql-darwin-arm64\n" +
+        _sha256Hex(_readFileList(linuxArm)) + "  ql-linux-arm64\n" +
+        _sha256Hex(_readFileList(linuxAmd)) + "  ql-linux-amd64\n";
+    return ReleaseFixture(true, dir, darwin, linuxArm, linuxAmd, sums, manifest);
+}
+
+bool _closeReleaseCase(ReleaseFixture f, String label, bool ok) {
+    _deleteReleaseFiles(f);
+    if (hostFileKind(f.dir) != 0) {
+        _fail(label + ": temporary files remain in " + f.dir);
+        return false;
+    }
+    return ok;
+}
+
+bool _expectReleaseRun(mut Tool t, String tool, String label, List<String> commandArgs,
+                       int wantStatus, String wantOut, String wantErr) {
+    RunResult r = _run(t, tool, commandArgs);
+    if (r.status != wantStatus) {
+        _fail(label + ": expected exit status " + String(wantStatus) + "\n" +
+            _commandFailure(label, r));
+        return false;
+    }
+    if (r.out != wantOut) {
+        _fail(label + ": stdout mismatch, expected [" + wantOut + "]\n" +
+            _commandFailure(label, r));
+        return false;
+    }
+    if (r.err != wantErr) {
+        _fail(label + ": stderr mismatch, expected [" + wantErr + "]\n" +
+            _commandFailure(label, r));
+        return false;
+    }
+    return true;
+}
+
+String _releaseVerifyPass(ReleaseFixture f) {
+    return "PASS " + f.darwin + " " + _sha256Hex(_readFileList(f.darwin)) + "\n" +
+        "PASS " + f.linuxArm + " " + _sha256Hex(_readFileList(f.linuxArm)) + "\n" +
+        "PASS " + f.linuxAmd + " " + _sha256Hex(_readFileList(f.linuxAmd)) + "\n" +
+        "PASS bootstrap checksums (3 files)\n";
+}
+
+bool _checkReleaseMissingEntry(mut Tool t, String tool) {
+    String label = "release verify missing entry";
+    ReleaseFixture f = _newReleaseFixture(t, "release-missing-entry");
+    if (!f.ok) { return false; }
+    String partial = _sha256Hex(_readFileList(f.darwin)) + "  ql-darwin-arm64\n" +
+        _sha256Hex(_readFileList(f.linuxArm)) + "  ql-linux-arm64\n";
+    bool ok = _writeReleaseFile(f.sums, partial);
+    if (!ok) {
+        _fail(label + ": cannot write fixture manifest");
+    } else {
+        List<String> args = ["verify", "--dir", f.dir];
+        ok = _expectReleaseRun(t, tool, label, args, 1, "",
+            "bootstrap: SHA256SUMS is missing ql-linux-amd64\n");
+    }
+    if (ok && _releaseText(f.sums) != partial) {
+        _fail(label + ": changed SHA256SUMS");
+        ok = false;
+    }
+    return _closeReleaseCase(f, label, ok);
+}
+
+bool _checkReleaseMissingBinary(mut Tool t, String tool) {
+    String label = "release verify missing binary";
+    ReleaseFixture f = _newReleaseFixture(t, "release-missing-binary");
+    if (!f.ok) { return false; }
+    bool ok = _writeReleaseFile(f.sums, f.manifest);
+    String darwinHash = _sha256Hex(_readFileList(f.darwin));
+    if (!ok) {
+        _fail(label + ": cannot write fixture manifest");
+    } else {
+        hostUnlink(f.linuxArm);
+        List<String> args = ["verify", "--dir", f.dir];
+        ok = _expectReleaseRun(t, tool, label, args, 1,
+            "PASS " + f.darwin + " " + darwinHash + "\n",
+            "bootstrap: cannot read " + f.linuxArm + "\n");
+    }
+    if (ok && _releaseText(f.sums) != f.manifest) {
+        _fail(label + ": changed SHA256SUMS");
+        ok = false;
+    }
+    return _closeReleaseCase(f, label, ok);
+}
+
+bool _checkReleaseDuplicateEntry(mut Tool t, String tool) {
+    String label = "release verify duplicate entry";
+    ReleaseFixture f = _newReleaseFixture(t, "release-duplicate-entry");
+    if (!f.ok) { return false; }
+    String duplicated = f.manifest + f.manifest;
+    bool ok = _writeReleaseFile(f.sums, duplicated);
+    if (!ok) {
+        _fail(label + ": cannot write fixture manifest");
+    } else {
+        List<String> args = ["verify", "--dir", f.dir];
+        ok = _expectReleaseRun(t, tool, label, args, 1, "",
+            "bootstrap: duplicate SHA256SUMS entry ql-darwin-arm64\n");
+    }
+    if (ok && _releaseText(f.sums) != duplicated) {
+        _fail(label + ": changed SHA256SUMS");
+        ok = false;
+    }
+    return _closeReleaseCase(f, label, ok);
+}
+
+bool _checkReleaseMalformedManifest(mut Tool t, String tool) {
+    String label = "release verify malformed manifest";
+    ReleaseFixture f = _newReleaseFixture(t, "release-malformed-manifest");
+    if (!f.ok) { return false; }
+    String malformed = "not a valid manifest line\n";
+    bool ok = _writeReleaseFile(f.sums, malformed);
+    if (!ok) {
+        _fail(label + ": cannot write fixture manifest");
+    } else {
+        List<String> args = ["verify", "--dir", f.dir];
+        ok = _expectReleaseRun(t, tool, label, args, 1, "",
+            "bootstrap: malformed SHA256SUMS line: not a valid manifest line\n");
+    }
+    if (ok && _releaseText(f.sums) != malformed) {
+        _fail(label + ": changed SHA256SUMS");
+        ok = false;
+    }
+    return _closeReleaseCase(f, label, ok);
+}
+
+bool _checkReleaseChecksumMismatch(mut Tool t, String tool) {
+    String label = "release verify checksum mismatch";
+    ReleaseFixture f = _newReleaseFixture(t, "release-checksum-mismatch");
+    if (!f.ok) { return false; }
+    bool ok = _writeReleaseFile(f.sums, f.manifest);
+    String expectedHash = _sha256Hex(_readFileList(f.darwin));
+    if (!ok) {
+        _fail(label + ": cannot write fixture manifest");
+    } else {
+        ok = _writeReleaseFile(f.darwin, "changed-darwin-fixture\n");
+        if (!ok) {
+            _fail(label + ": cannot modify fixture binary");
+        } else {
+            String actualHash = _sha256Hex(_readFileList(f.darwin));
+            List<String> args = ["verify", "--dir", f.dir];
+            ok = _expectReleaseRun(t, tool, label, args, 1, "",
+                "bootstrap: checksum mismatch for ql-darwin-arm64: expected " +
+                expectedHash + ", got " + actualHash + "\n");
+        }
+    }
+    if (ok && _releaseText(f.sums) != f.manifest) {
+        _fail(label + ": changed SHA256SUMS");
+        ok = false;
+    }
+    return _closeReleaseCase(f, label, ok);
+}
+
+bool _checkReleaseManifestRewrite(mut Tool t, String tool) {
+    String label = "release manifest rewrite";
+    ReleaseFixture f = _newReleaseFixture(t, "release-manifest-rewrite");
+    if (!f.ok) { return false; }
+    bool ok = _writeReleaseFile(f.sums, "old manifest\n");
+    if (!ok) {
+        _fail(label + ": cannot write old manifest");
+    } else {
+        List<String> manifestArgs = ["manifest", "--dir", f.dir];
+        ok = _expectReleaseRun(t, tool, label, manifestArgs, 0,
+            "wrote " + f.sums + "\n", "");
+        if (ok && _releaseText(f.sums) != f.manifest) {
+            _fail(label + ": wrote unexpected manifest contents");
+            ok = false;
+        }
+        if (ok) {
+            List<String> verifyArgs = ["verify", "--dir", f.dir];
+            ok = _expectReleaseRun(t, tool, label + " verify", verifyArgs, 0,
+                _releaseVerifyPass(f), "");
+        }
+    }
+    return _closeReleaseCase(f, label, ok);
+}
+
+bool _checkReleaseManifestWriteFailure(mut Tool t, String tool) {
+    String label = "release manifest write failure";
+    ReleaseFixture f = _newReleaseFixture(t, "release-manifest-write-failure");
+    if (!f.ok) { return false; }
+    String marker = "keep this output\n";
+    bool ok = _writeReleaseFile(f.sums, marker);
+    if (ok) { ok = hostChmod(f.sums, 493) == 0; }
+    if (!ok) {
+        _fail(label + ": cannot prepare existing output");
+    } else {
+        List<String> args = ["manifest", "--dir", f.dir];
+        ok = _expectReleaseRun(t, tool, label, args, 1, "",
+            "bootstrap: cannot write " + f.sums + ": 拒绝覆盖 " + f.sums + "\n");
+    }
+    if (ok && _releaseText(f.sums) != marker) {
+        _fail(label + ": changed existing output");
+        ok = false;
+    }
+    return _closeReleaseCase(f, label, ok);
+}
+
+bool _checkReleaseOutputPolicy(mut Tool t, String tool) {
+    String label = "release output policy";
+    String dir = _joinPath(t.work, "release-output-policy");
+    if (hostMkdir(dir, 448) != 0) {
+        _fail(label + ": cannot create directory " + dir);
+        return false;
+    }
+    String selfOut = _joinPath(dir, "self-out");
+    String selfMarker = "keep self output\n";
+    String rebuildOut = _joinPath(dir, "rebuild-out");
+    String rebuildMarker = _joinPath(rebuildOut, "keep.txt");
+    String rebuildText = "keep rebuild output\n";
+    bool ok = _writeReleaseFile(selfOut, selfMarker);
+    if (ok) { ok = hostMkdir(rebuildOut, 448) == 0; }
+    if (ok) { ok = _writeReleaseFile(rebuildMarker, rebuildText); }
+    if (!ok) {
+        _fail(label + ": cannot prepare output fixtures");
+    } else {
+        List<String> selfArgs = ["selfcheck", "--out", selfOut];
+        ok = _expectReleaseRun(t, tool, label + " selfcheck", selfArgs, 1, "",
+            "bootstrap: invalid selfcheck output: " + selfOut + "\n");
+        if (ok && _releaseText(selfOut) != selfMarker) {
+            _fail(label + ": changed existing selfcheck output");
+            ok = false;
+        }
+        if (ok) {
+            List<String> rebuildArgs = ["rebuild", "--out", rebuildOut];
+            ok = _expectReleaseRun(t, tool, label + " rebuild", rebuildArgs, 1, "",
+                "bootstrap: invalid rebuild output: " + rebuildOut + "\n");
+        }
+        if (ok && _releaseText(rebuildMarker) != rebuildText) {
+            _fail(label + ": changed existing rebuild output");
+            ok = false;
+        }
+        if (ok && hostFileKind(rebuildOut) != 3) {
+            _fail(label + ": rebuild output directory was replaced");
+            ok = false;
+        }
+    }
+    hostUnlink(selfOut);
+    hostUnlink(rebuildMarker);
+    hostRmdir(rebuildOut);
+    hostRmdir(dir);
+    if (hostFileKind(dir) != 0) {
+        _fail(label + ": temporary files remain in " + dir);
+        return false;
+    }
+    return ok;
+}
+
+bool _checkReleaseTempCleanup() {
+    String label = "release temporary cleanup";
+    Tool temp = _newTool();
+    if (!temp.ok) {
+        _fail(label + ": cannot create temporary work directory");
+        return false;
+    }
+    String work = temp.work;
+    String file = _workFile(temp, "probe");
+    Result<bool> wrote = writeFile(file, "probe\n");
+    if (!wrote.ok) {
+        _cleanup(temp);
+        _fail(label + ": cannot write probe file");
+        return false;
+    }
+    _cleanup(temp);
+    if (hostFileKind(work) != 0 || hostFileKind(file) != 0) {
+        _fail(label + ": left temporary work files behind");
+        return false;
+    }
+    return true;
+}
+
+bool _runReleaseToolChecks(mut Tool t) {
+    String tool = hostSelf();
+    if (hostFileKind(tool) != 2) {
+        _fail("bootstrap tool is missing or not executable: " + tool);
+        return false;
+    }
+    if (!_checkReleaseMissingEntry(t, tool)) { return false; }
+    println("PASS release verify missing manifest entry");
+    if (!_checkReleaseMissingBinary(t, tool)) { return false; }
+    println("PASS release verify missing binary");
+    if (!_checkReleaseDuplicateEntry(t, tool)) { return false; }
+    println("PASS release verify duplicate entry");
+    if (!_checkReleaseMalformedManifest(t, tool)) { return false; }
+    println("PASS release verify malformed manifest");
+    if (!_checkReleaseChecksumMismatch(t, tool)) { return false; }
+    println("PASS release verify checksum mismatch");
+    if (!_checkReleaseManifestRewrite(t, tool)) { return false; }
+    println("PASS release manifest rewrite and cleanup");
+    if (!_checkReleaseManifestWriteFailure(t, tool)) { return false; }
+    println("PASS release manifest write failure preserves output");
+    if (!_checkReleaseOutputPolicy(t, tool)) { return false; }
+    println("PASS release output policy preserves output");
+    if (!_checkReleaseTempCleanup()) { return false; }
+    println("PASS release temporary work cleanup");
+    return true;
+}
+
 SuiteResult _runSuite(mut Tool t, String compiler) {
     if (hostFileKind(compiler) != 2) {
         _fail("compiler is missing or not executable: " + compiler);
@@ -874,6 +1219,7 @@ SuiteResult _runSuite(mut Tool t, String compiler) {
     if (!_runUnitTests(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runExamples(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runCLIChecks(t, compiler)) { return SuiteResult(false, 0, 0); }
+    if (!_runReleaseToolChecks(t)) { return SuiteResult(false, 0, 0); }
     if (!_runTargets(t, compiler)) { return SuiteResult(false, 0, 0); }
     List<int> counts = _unitCounts();
     int functions = 0;
@@ -883,7 +1229,7 @@ SuiteResult _runSuite(mut Tool t, String compiler) {
         i = i + 1;
     }
     println("PASS suite: " + String(counts.length) + " test files, " + String(functions) +
-        " Qiu tests, 13 examples, CLI checks, 3 targets");
+        " Qiu tests, 13 examples, CLI checks, release tool checks, 3 targets");
     return SuiteResult(true, counts.length, functions);
 }
 

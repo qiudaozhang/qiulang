@@ -530,6 +530,7 @@ cp bootstrap/ql-darwin-arm64 ./ql
 - [语言测试](tests/language_test.qiu)覆盖算术与短路、受检边界、递归、数组与字节、字符串/UTF-8、类复制、泛型、List/Map 写时复制和 `shared` 引用语义；[标准库测试](tests/stdlib_test.qiu)覆盖数组、数学、`Result`、JSON 边界与代理对、UTC 日期和系统时钟；[文件测试](tests/files_test.qiu)覆盖任意字节读写、缓冲区扩容、追加、大文件、非法 UTF-8、错误路径、目录/重命名/删除和宿主接口。
 - 13 个示例的构建和运行输出，包括本地跨模块、参数转发（含 UTF-8、空参数和 `--`）和任意字节文件复制。
 - 标准库全量导入检查、编译器诊断摘录、输出路径保护，以及失败测试运行器的 `PASS`/`FAIL` 汇总检查。
+- 发布工具回归测试：在独立临时目录中构造三个目标的模拟引导产物和 `SHA256SUMS`，覆盖清单缺项、产物缺失、重复项、格式错误、校验值不一致、`manifest` 写入失败、`selfcheck`/`rebuild` 非法输出路径；核对退出状态、完整诊断、原有输出内容不变、成功重写后的清单与 `verify` 结果，以及临时文件清理。
 - `darwin/arm64`、`linux/arm64`、`linux/amd64` 三个目标的 `emit-exe`/`emit-obj` 重复生成逐字节确定性、Mach-O/ELF 头检查和宿主可执行文件运行。
 
 ### 引导复验记录
