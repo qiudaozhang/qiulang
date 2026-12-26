@@ -14,6 +14,7 @@ import std.files;
 import std.strings;
 import std.host;
 import local.sha256;
+import local.cli;
 
 String _hostTargetName() {
     int target = hostTarget();
@@ -237,11 +238,11 @@ ToolOptions _parseArgs(List<String> argv) {
     while (i < argv.length && error == "") {
         String a = argv[i];
         if (a == "--compiler" && (command == "rebuild" || command == "test" || command == "all") &&
-            i + 1 < argv.length && compiler == "") {
+            i + 1 < argv.length && argv[i + 1] != "" && compiler == "") {
             i = i + 1;
             compiler = argv[i];
         } else {
-            if (a == "--out" && command == "rebuild" && i + 1 < argv.length && output == "") {
+            if (a == "--out" && command == "rebuild" && i + 1 < argv.length && argv[i + 1] != "" && output == "") {
                 i = i + 1;
                 output = argv[i];
             } else {
@@ -285,30 +286,50 @@ SumLine _parseSumLine(String line) {
     return SumLine(true, hash, name);
 }
 
-class ManifestValue {
-    bool found;
-    String hash;
+class Manifest {
+    Map<String, String> hashes;
     String error;
 }
 
-ManifestValue _manifestValue(String dir, String name) {
+// Both verify and rebuild must inspect the whole manifest before using a hash.
+Manifest _readManifest(String dir) {
+    Map<String, String> hashes = {};
     String sumPath = _joinPath(dir, "SHA256SUMS");
-    if (!_isFile(sumPath)) { return ManifestValue(false, "", "cannot read " + sumPath); }
+    if (!_isFile(sumPath)) { return Manifest(hashes, "cannot read " + sumPath); }
     List<int> data = _readFileList(sumPath);
-    if (data.length == 0) { return ManifestValue(false, "", "empty SHA256SUMS"); }
-    String text = _listText(data);
-    List<String> lines = split(text, "\n");
+    if (data.length == 0) { return Manifest(hashes, "empty " + sumPath); }
+    List<String> lines = split(_listText(data), "\n");
+    List<String> targets = _releaseTargets();
+    List<String> names = [];
     int i = 0;
+    while (i < targets.length) {
+        names.add(_targetFileName(targets[i]));
+        i = i + 1;
+    }
+    i = 0;
     while (i < lines.length) {
         String line = lines[i];
+        i = i + 1;
         if (line != "") {
             SumLine parsed = _parseSumLine(line);
-            if (!parsed.ok) { return ManifestValue(false, "", "malformed SHA256SUMS line"); }
-            if (parsed.name == name) { return ManifestValue(true, parsed.hash, ""); }
+            if (!parsed.ok) { return Manifest(hashes, "malformed SHA256SUMS line: " + line); }
+            if (!names.contains(parsed.name)) {
+                return Manifest(hashes, "unexpected bootstrap file " + parsed.name);
+            }
+            if (hashes.containsKey(parsed.name)) {
+                return Manifest(hashes, "duplicate SHA256SUMS entry " + parsed.name);
+            }
+            hashes[parsed.name] = parsed.hash;
+        }
+    }
+    i = 0;
+    while (i < names.length) {
+        if (!hashes.containsKey(names[i])) {
+            return Manifest(hashes, "SHA256SUMS is missing " + names[i]);
         }
         i = i + 1;
     }
-    return ManifestValue(false, "", "SHA256SUMS has no entry for " + name);
+    return Manifest(hashes, "");
 }
 
 class VerifyResult {
@@ -317,53 +338,26 @@ class VerifyResult {
 }
 
 VerifyResult _verifyRelease(String dir) {
-    String sumPath = _joinPath(dir, "SHA256SUMS");
-    if (!_isFile(sumPath)) { return VerifyResult(false, "cannot read " + sumPath); }
-    List<int> data = _readFileList(sumPath);
-    if (data.length == 0) { return VerifyResult(false, "empty " + sumPath); }
-    String text = _listText(data);
-    List<String> lines = split(text, "\n");
-    List<String> expectedTargets = _releaseTargets();
-    List<String> expectedNames = [];
+    Manifest manifest = _readManifest(dir);
+    if (manifest.error != "") { return VerifyResult(false, manifest.error); }
+    List<String> targets = _releaseTargets();
     int i = 0;
-    while (i < expectedTargets.length) {
-        expectedNames.add(_targetFileName(expectedTargets[i]));
-        i = i + 1;
-    }
-    List<String> seen = [];
-    i = 0;
-    while (i < lines.length) {
-        String line = lines[i];
-        i = i + 1;
-        if (line != "") {
-            SumLine parsed = _parseSumLine(line);
-            if (!parsed.ok) { return VerifyResult(false, "malformed SHA256SUMS line: " + line); }
-            if (!expectedNames.contains(parsed.name)) {
-                return VerifyResult(false, "unexpected bootstrap file " + parsed.name);
-            }
-            if (seen.contains(parsed.name)) {
-                return VerifyResult(false, "duplicate SHA256SUMS entry " + parsed.name);
-            }
-            seen.add(parsed.name);
-            String path = _joinPath(dir, parsed.name);
-            if (!_isFile(path)) { return VerifyResult(false, "cannot read " + path); }
-            List<int> binary = _readFileList(path);
-            String actual = _sha256Hex(binary);
-            if (actual != parsed.hash) {
-                return VerifyResult(false, "checksum mismatch for " + parsed.name +
-                    ": expected " + parsed.hash + ", got " + actual);
-            }
-            println("PASS bootstrap/" + parsed.name + " " + actual);
+    while (i < targets.length) {
+        String name = _targetFileName(targets[i]);
+        String path = _joinPath(dir, name);
+        if (!_isFile(path)) { return VerifyResult(false, "cannot read " + path); }
+        List<int> binary = _readFileList(path);
+        if (binary.length == 0) { return VerifyResult(false, "empty or unreadable " + path); }
+        String actual = _sha256Hex(binary);
+        String expected = manifest.hashes[name];
+        if (actual != expected) {
+            return VerifyResult(false, "checksum mismatch for " + name +
+                ": expected " + expected + ", got " + actual);
         }
-    }
-    i = 0;
-    while (i < expectedNames.length) {
-        if (!seen.contains(expectedNames[i])) {
-            return VerifyResult(false, "SHA256SUMS is missing " + expectedNames[i]);
-        }
+        println("PASS " + path + " " + actual);
         i = i + 1;
     }
-    println("PASS bootstrap checksums (" + String(seen.length) + " files)");
+    println("PASS bootstrap checksums (" + String(targets.length) + " files)");
     return VerifyResult(true, "");
 }
 
@@ -388,9 +382,15 @@ bool _writeManifest(String dir) {
         i = i + 1;
     }
     String sumPath = _joinPath(dir, "SHA256SUMS");
-    Result<bool> wrote = writeFile(sumPath, out);
-    if (!wrote.ok) {
-        _fail("cannot write " + sumPath + ": " + wrote.error);
+    byte[] bytes = new byte[out.byteLength];
+    int j = 0;
+    while (j < bytes.length) {
+        bytes[j] = out.byteAt(j);
+        j = j + 1;
+    }
+    String error = cliWriteFileMode(sumPath, bytes, false, 420);
+    if (error != "") {
+        _fail("cannot write " + sumPath + ": " + error);
         return false;
     }
     println("wrote " + sumPath);
@@ -428,8 +428,20 @@ RebuildResult _rebuild(mut Tool t, String compiler, String output) {
         _fail("refusing to rebuild with " + dirty + " set; use a clean environment");
         return RebuildResult(false, "", "", "", 0);
     }
-    String stage2 = output;
-    if (stage2 == "") { stage2 = _workFile(t, "ql-stage2"); }
+    Manifest manifest = _readManifest("bootstrap");
+    if (manifest.error != "") {
+        _fail(manifest.error);
+        return RebuildResult(false, "", "", "", 0);
+    }
+    // Keep both generations private until the comparison and manifest check pass.
+    if (output != "") {
+        String bad = cliCheckOutput(output, true);
+        if (bad != "" || hostSameFile(output, compiler) > 0) {
+            _fail("invalid rebuild output: " + output);
+            return RebuildResult(false, "", "", "", 0);
+        }
+    }
+    String stage2 = _workFile(t, "ql-stage2");
     String stage3 = _workFile(t, "ql-stage3");
     String source = "compiler/cli_dump.qiu";
     List<String> args2 = ["emit-exe", source, "--target", target, "-o", stage2];
@@ -456,15 +468,21 @@ RebuildResult _rebuild(mut Tool t, String compiler, String output) {
         return RebuildResult(false, "", "", "", 0);
     }
     String hash = _sha256Hex(second);
-    ManifestValue expected = _manifestValue("bootstrap", _targetFileName(target));
-    if (expected.error != "") {
-        _fail(expected.error);
+    String expected = manifest.hashes[_targetFileName(target)];
+    if (expected != hash) {
+        _fail("rebuilt compiler checksum differs from bootstrap manifest: expected " +
+            expected + ", got " + hash);
         return RebuildResult(false, "", "", "", 0);
     }
-    if (expected.hash != hash) {
-        _fail("rebuilt compiler checksum differs from bootstrap manifest: expected " +
-            expected.hash + ", got " + hash);
-        return RebuildResult(false, "", "", "", 0);
+    if (output != "") {
+        byte[] bytes = new byte[second.length];
+        cliImageBytes(second, bytes);
+        String error = cliWriteFileMode(output, bytes, true, 493);
+        if (error != "") {
+            _fail(error);
+            return RebuildResult(false, "", "", "", 0);
+        }
+        stage2 = output;
     }
     return RebuildResult(true, stage2, stage3, hash, second.length);
 }
@@ -534,7 +552,7 @@ bool _runUnitTests(mut Tool t, String compiler) {
     while (i < files.length) {
         List<String> argsList = ["test", files[i]];
         RunResult r = _run(t, compiler, argsList);
-        String suffix = String(counts[i]) + " passed, 0 failed\n";
+        String suffix = "\n" + String(counts[i]) + " passed, 0 failed\n";
         if (r.status != 0 || r.err != "" || !endsWith(r.out, suffix) || r.out.contains("FAIL ")) {
             _fail("Qiu test file failed: " + files[i] + "\n" + _commandFailure("test " + files[i], r));
             return false;

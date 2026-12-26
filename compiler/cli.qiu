@@ -138,7 +138,7 @@ CliPlan cliParse(List<String> args) {
             if (a == "--cache-stats") {
                 stats = true;
             } else {
-                if (a == "--target" && (mode == "emit-obj" || mode == "emit-exe") && i + 1 < limit && targetName == "") {
+                if (a == "--target" && (mode == "emit-obj" || mode == "emit-exe") && i + 1 < limit && args[i + 1] != "" && targetName == "") {
                     i = i + 1;
                     targetName = args[i];
                 } else {
@@ -633,29 +633,21 @@ bool cliIndentLog(String log) {
     return wrote;
 }
 
-bool cliIsLowerRune(int r) {
-    if (r >= 97 && r <= 122) { return true; }
-    if (r >= 223 && r <= 246 && r != 247) { return true; }
-    if (r >= 248 && r <= 255) { return true; }
-    if (r >= 945 && r <= 969) { return true; }
-    if (r >= 1072 && r <= 1103) { return true; }
-    if (r >= 1104 && r <= 1119) { return true; }
-    return false;
-}
-
 // Names starting with "test" are tests when the next rune (if any) is not a
 // Unicode lowercase letter.
 bool cliIsTestName(String name) {
     if (!startsWith(name, "test")) { return false; }
     if (name.byteLength == 4) { return true; }
-    byte[] bytes = new byte[name.byteLength - 4];
+    int limit = name.byteLength;
+    if (limit > 8) { limit = 8; }
+    byte[] bytes = new byte[limit - 4];
     int i = 4;
-    while (i < name.byteLength) {
+    while (i < limit) {
         bytes[i - 4] = name.byteAt(i);
         i = i + 1;
     }
     CliRune r = cliDecode(bytes, 0, bytes.length);
-    return !cliIsLowerRune(r.code);
+    return !isLowerRune(r.code);
 }
 
 String cliBuildTestTail(bool needsNewline, List<String> tests) {

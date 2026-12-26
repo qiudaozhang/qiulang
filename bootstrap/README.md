@@ -6,9 +6,9 @@
 
 | 目标 | 文件 | SHA-256 | 大小 |
 | --- | --- | --- | ---: |
-| `darwin/arm64` | [ql-darwin-arm64](ql-darwin-arm64) | `8100032ad0673cd9910b6ca7790152d9fa5d6421619c51739686daab58798c26` | 1,750,384 |
-| `linux/arm64` | [ql-linux-arm64](ql-linux-arm64) | `de14b66af69b7576bca526649136f4167d1a279b91780039f7e889e4c150093a` | 1,724,256 |
-| `linux/amd64` | [ql-linux-amd64](ql-linux-amd64) | `ec91c563c7b6aedaff655dfac4b3b3b4df3d4f5277adf1e510805a8628fe7ed5` | 5,929,184 |
+| `darwin/arm64` | [ql-darwin-arm64](ql-darwin-arm64) | `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` | 1,750,384 |
+| `linux/arm64` | [ql-linux-arm64](ql-linux-arm64) | `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` | 1,730,680 |
+| `linux/amd64` | [ql-linux-amd64](ql-linux-amd64) | `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` | 5,934,888 |
 
 [`SHA256SUMS`](SHA256SUMS) 是标准 `sha256sum` 格式清单，可用秋浪工具或系统校验命令独立核对。
 
@@ -26,7 +26,7 @@
   ```
 
 - 校验值只能防止传输和存储损坏，不能替代首次信任。请把 `SHA256SUMS` 中的值与独立发布记录核对后再执行首次引导。
-- 可信引导二进制只用于启动链条。用上一版秋浪编译器生成下一代、下一代再生成第三代，两次都固定为相对输入 `compiler/cli_dump.qiu`、仓库根工作目录和显式 `--target <host>`；工具会逐字节比较第二代与第三代，并要求结果与 `SHA256SUMS` 中对应引导产物的校验值一致。当前三个目标均达到第二代 == 第三代 == 已发布引导产物。
+- 可信引导二进制只用于启动链条。用上一版秋浪编译器生成下一代、下一代再生成第三代，两次都固定为相对输入 `compiler/cli_dump.qiu`、仓库根工作目录和显式 `--target <host>`；工具会逐字节比较第二代与第三代，并要求结果与 `SHA256SUMS` 中对应引导产物的校验值一致。本次在 macOS arm64 验证第二代、第三代和引导产物逐字节一致。
 
 ## 重建与完整测试
 
@@ -48,7 +48,7 @@ cp bootstrap/ql-darwin-arm64 ./ql          # 按宿主选择 darwin/arm64 二进
 - 标准库全量导入检查、编译诊断、输出路径保护和失败测试运行器检查；
 - `darwin/arm64`、`linux/arm64`、`linux/amd64` 三个目标的对象/可执行文件确定性、文件头检查和宿主产物执行。
 
-也可以单独保留第二代编译器：
+使用 `--out` 可保留第二代编译器。只有两代产物和清单校验值一致后，工具才会原子替换输出。输出路径不能指向正在使用的引导编译器。
 
 ```sh
 ./ql-bootstrap rebuild --out /tmp/ql-stage2
@@ -60,7 +60,7 @@ cmp /tmp/ql-stage2 /tmp/ql-stage3
 
 ## Linux 容器复验
 
-Linux 引导二进制已在没有 libc、Go 和 C 工具链的容器中验证。Docker 的 `/tmp` tmpfs 默认带 `noexec`，必须显式允许执行，否则第二代编译器写入 `/tmp` 后无法启动：
+Linux 引导二进制可在没有 libc、Go 和 C 工具链的容器中运行。Docker 的 `/tmp` tmpfs 默认带 `noexec`，必须显式允许执行，否则第二代编译器写入 `/tmp` 后无法启动：
 
 ```sh
 # 先在宿主上生成 Linux 引导工具，例如：
@@ -78,7 +78,7 @@ docker run --rm --platform linux/amd64 -w /work \
   alpine:3.20 /tool all
 ```
 
-镜像可以替换为任一能运行静态 ELF 的空容器（`qiu-scratch:test` 是本地空 scratch 镜像）；工具和被测程序本身不依赖镜像中的 Go、libc 或 C 工具链。`bootstrap/ql-*` 本身由宿主的秋浪编译器生成测试工具后运行；当前 Linux arm64 的 `rebuild` 与 `test` 已在空 `qiu-scratch:test` 容器中通过，Linux amd64 的 `rebuild` 与 `test` 已在 `alpine:3.20` 容器中通过，macOS arm64 的完整 `all` 在宿主直接通过。
+镜像可以替换为任一能运行静态 ELF 的空容器（`qiu-scratch:test` 是本地空 scratch 镜像）；工具和被测程序本身不依赖镜像中的 Go、libc 或 C 工具链。`bootstrap/ql-*` 本身由宿主的秋浪编译器生成测试工具后运行；提交 `ea8c797` 中 Linux arm64 的 `rebuild` 与 `test` 已在空 `qiu-scratch:test` 容器中通过，Linux amd64 的 `rebuild` 与 `test` 已在 `alpine:3.20` 容器中通过，本次更新在这两个容器中复验了 Unicode 测试发现，完整 `all` 在 macOS arm64 宿主运行。
 
 维护者在更新引导二进制后运行：
 

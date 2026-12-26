@@ -12,7 +12,7 @@
 
 ## 来源与复验
 
-最后使用 Go 的提交为 `63f60f4`（“Generate the first Qiu compiler and verify stage 2/3 determinism”），当时 Go 语言版本为 `1.27.1`，宿主为 `darwin/arm64`。已发布引导二进制由该提交的 Go 编译器生成；之后秋浪编译器源码未改变生成结果。
+最后使用 Go 的提交为 `63f60f4`（“Generate the first Qiu compiler and verify stage 2/3 determinism”），当时 Go 语言版本为 `1.27.1`，宿主为 `darwin/arm64`。引导二进制由该提交的 Go 编译器编译当前工作树中的秋浪源码生成。
 
 归档文件保留了原目录布局中的文件名，但 `go:embed` 需要同目录的 `std`/`runtime` 源文件与测试输入，因此这个目录不是独立的可构建 Go 模块。需要重建最后一版 Go 编译器时，请从其 git 提交检出完整源码树：
 

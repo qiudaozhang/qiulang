@@ -24,6 +24,8 @@ void testUsageAndParse() {
     List<String> shortHelp = ["-h"];
     expect(cliParse(shortHelp).kind == "help", "short help");
 
+    List<String> emptyTarget = ["emit-exe", "main.qiu", "--target", ""];
+    expect(!cliParse(emptyTarget).ok, "reject empty target");
     List<String> none = [];
     expect(!cliParse(none).ok, "empty args usage");
     List<String> badSuffix = ["check", "hello.txt"];
@@ -134,6 +136,10 @@ void testTestNames() {
     expect(!cliIsTestName("testing"), "lowercase g");
     expect(!cliIsTestName("tester"), "lowercase r");
     expect(!cliIsTestName("testé"), "Latin lowercase");
+    expect(!cliIsTestName("testā"), "extended Latin lowercase");
+    expect(!cliIsTestName("testά"), "accented Greek lowercase");
+    expect(!cliIsTestName("test𐐨"), "Deseret lowercase");
+    expect(cliIsTestName("test𐐀"), "Deseret uppercase");
     expect(!cliIsTestName("TestFirst"), "prefix is case-sensitive");
 }
 
