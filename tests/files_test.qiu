@@ -1,0 +1,124 @@
+// File and host-interface coverage using only portable Qiu sources and OS
+// facilities available on every supported native target.
+import std.test;
+import std.files;
+import std.host;
+
+String _tempDir() {
+    String dir = hostEnv("TMPDIR");
+    if (dir == "") { dir = "/tmp"; }
+    while (dir.byteLength > 1 && dir.byteAt(dir.byteLength - 1) == 47) {
+        dir = dir.byteSlice(0, dir.byteLength - 1);
+    }
+    return dir;
+}
+
+String _tempFile(String name) {
+    return _tempDir() + "/.qiu-files-" + String(hostPid()) + "-" + name;
+}
+
+void testBinaryRoundTrip() {
+    String path = _tempFile("roundtrip.bin");
+    hostUnlink(path);
+    byte[] source = {0, 1, 254, 255, 0, 128, 17, 10, 13};
+    expect(writeBytes(path, source).ok, "writeBytes arbitrary values");
+    byte[] small = new byte[2];
+    Result<int> tooSmall = readBytes(path, small);
+    expect(!tooSmall.ok, "small buffer reports failure");
+    expectString(tooSmall.error, "buffer too small", "small buffer error");
+    expectInt(tooSmall.value, 9, "small buffer required size");
+    expectInt(small[0], 0, "small buffer keeps prefix");
+    expectInt(small[1], 1, "small buffer keeps second byte");
+    byte[] full = new byte[tooSmall.value];
+    Result<int> read = readBytes(path, full);
+    expect(read.ok, "resized buffer reads whole file");
+    expectInt(read.value, 9, "read byte count");
+    int i = 0;
+    while (i < source.length) {
+        expectInt(full[i], source[i], "round trip byte");
+        i = i + 1;
+    }
+    byte[] tail = {255, 0, 128};
+    expect(appendBytes(path, tail).ok, "appendBytes arbitrary values");
+    byte[] all = new byte[16];
+    Result<int> appended = readBytes(path, all);
+    expect(appended.ok, "append read");
+    expectInt(appended.value, 12, "append total length");
+    expectInt(all[9], 255, "append first byte");
+    expectInt(all[10], 0, "append second byte");
+    expectInt(all[11], 128, "append third byte");
+    expectInt(hostFileKind(path), 1, "regular file exists");
+    expectInt(hostUnlink(path), 0, "unlink binary file");
+    expectInt(hostFileKind(path), 0, "file absent after unlink");
+}
+
+void testTextFilesAndErrors() {
+    String path = _tempFile("text.txt");
+    hostUnlink(path);
+    expect(writeFile(path, "第一行\n").ok, "writeFile creates");
+    expect(appendFile(path, "第二行\n").ok, "appendFile appends");
+    Result<String> text = readFile(path);
+    expect(text.ok, "readFile succeeds");
+    expectString(text.value, "第一行\n第二行\n", "text file round trip");
+    byte[] invalid = {255, 0};
+    expect(writeBytes(path, invalid).ok, "write invalid UTF-8 bytes");
+    Result<String> bad = readFile(path);
+    expect(!bad.ok, "readFile rejects invalid UTF-8");
+    expectString(bad.error, "invalid UTF-8", "invalid UTF-8 error");
+    byte[] probe = new byte[1];
+    expect(!readBytes(path, probe).ok, "one-byte buffer too small for two bytes");
+    expectString(readFile(path + ".missing").error, "cannot open file", "missing file error");
+    expectString(writeFile("", "x").error, "cannot open file", "empty path rejected");
+    expectString(writeFile("bad\x00path", "x").error, "cannot open file", "NUL path rejected");
+    expectString(appendBytes("", invalid).error, "cannot open file", "empty binary path rejected");
+    expectInt(hostUnlink(path), 0, "cleanup text file");
+}
+
+void testLargeBinaryFile() {
+    String path = _tempFile("large.bin");
+    hostUnlink(path);
+    byte[] data = new byte[70000];
+    int i = 0;
+    while (i < data.length) {
+        data[i] = i % 256;
+        i = i + 1;
+    }
+    expect(writeBytes(path, data).ok, "write file across multiple 16 KiB buffers");
+    byte[] buffer = new byte[1024];
+    Result<int> first = readBytes(path, buffer);
+    expect(!first.ok, "large file exceeds buffer");
+    expectString(first.error, "buffer too small", "large file error");
+    expectInt(first.value, 70000, "large file required size");
+    buffer.resize(first.value);
+    Result<int> second = readBytes(path, buffer);
+    expect(second.ok, "large file fits resized buffer");
+    expectInt(second.value, 70000, "large file count");
+    expectInt(buffer[0], 0, "large file first byte");
+    expectInt(buffer[65535], 255, "large file boundary byte");
+    expectInt(buffer[65536], 0, "large file second buffer start");
+    expectInt(buffer[69999], 69999 % 256, "large file last byte");
+    expectInt(hostUnlink(path), 0, "cleanup large file");
+}
+
+void testHostFileOperations() {
+    String dir = _tempFile("dir");
+    String other = _tempFile("renamed");
+    String file = dir + "/inside.txt";
+    String moved = other + "/moved.txt";
+    hostUnlink(file);
+    hostUnlink(moved);
+    hostRmdir(dir);
+    hostRmdir(other);
+    expectInt(hostMkdir(dir, 448), 0, "mkdir");
+    expectInt(hostFileKind(dir), 3, "directory kind");
+    expect(writeFile(file, "host").ok, "write file in new directory");
+    expectInt(hostRename(dir, other), 0, "rename directory");
+    expectInt(hostFileKind(dir), 0, "old directory name gone");
+    expectInt(hostFileKind(other + "/inside.txt"), 1, "renamed directory contents");
+    expectInt(hostRename(other + "/inside.txt", moved), 0, "rename file");
+    expectInt(hostFileKind(other + "/inside.txt"), 0, "old file name gone");
+    expectInt(hostFileKind(moved), 1, "renamed file exists");
+    expectInt(hostUnlink(moved), 0, "remove renamed file");
+    expectInt(hostRmdir(other), 0, "remove renamed directory");
+    expectInt(hostSameFile(moved, moved), 0, "missing files are not the same");
+}

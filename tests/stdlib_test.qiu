@@ -1,0 +1,123 @@
+// Standard library coverage run entirely by the Qiu compiler and runtime.
+import std.test;
+import std.arrays;
+import std.errors;
+import std.json;
+import std.math;
+import std.strings;
+import std.time;
+
+void testArrayHelpers() {
+    int[] values = new int[5];
+    fill(values, 2);
+    values[1] = 7;
+    reverse(values);
+    expectInt(indexOf(values, 7), 3, "indexOf after reverse");
+    expectInt(sum(values), 15, "sum after fill");
+    int[] empty = new int[0];
+    fill(empty, 3);
+    reverse(empty);
+    expectInt(indexOf(empty, 0), -1, "indexOf empty array");
+    expectInt(sum(empty), 0, "sum empty array");
+}
+
+void testMath() {
+    expectInt(min(3, 5), 3, "min");
+    expectInt(max(3, 5), 5, "max");
+    expectInt(abs(-17).value, 17, "abs");
+    expect(!abs(-9223372036854775808).ok, "abs minimum overflows");
+    expectString(abs(-9223372036854775808).error, "integer overflow", "abs overflow message");
+    expectInt(clamp(12, 1, 10).value, 10, "clamp high");
+    expectInt(clamp(-3, 1, 10).value, 1, "clamp low");
+    expect(!clamp(1, 5, 2).ok, "clamp invalid interval");
+    expectString(clamp(1, 5, 2).error, "invalid interval", "clamp interval message");
+    expectInt(pow(2, 62).value, 4611686018427387904, "pow 2^62");
+    expectInt(pow(-1, 9223372036854775807).value, -1, "pow negative odd");
+    expectInt(pow(0, 0).value, 1, "pow zero exponent");
+    expect(!pow(2, 63).ok, "pow overflow");
+    expectString(pow(2, 63).error, "integer overflow", "pow overflow message");
+    expectString(pow(2, -1).error, "negative exponent", "pow negative exponent");
+    expectInt(sqrt(15).value, 3, "sqrt floors");
+    expectInt(sqrt(16).value, 4, "sqrt exact");
+    expectInt(sqrt(0).value, 0, "sqrt zero");
+    expect(!sqrt(-1).ok, "sqrt negative fails");
+    expectString(sqrt(-1).error, "negative square root", "sqrt error message");
+}
+
+void testResults() {
+    Result<int> yes = success(42);
+    expect(yes.ok, "success flag");
+    expectInt(yes.value, 42, "success value");
+    expectString(yes.error, "", "success error empty");
+    Result<int> no = failure(7, "missing");
+    expect(!no.ok, "failure flag");
+    expectInt(no.value, 7, "failure fallback");
+    expectString(no.error, "missing", "failure message");
+    expectInt(orElse(yes, 0), 42, "orElse success");
+    expectInt(orElse(no, 9), 9, "orElse failure");
+    Result<String> text = success("秋浪");
+    expectString(orElse(text, "x"), "秋浪", "generic result");
+}
+
+void testJSON() {
+    expect(jsonValid("{\"a\": 1, \"b\": [true, null, \"x\"]}"), "valid JSON object");
+    expect(!jsonValid("{\"a\":}"), "invalid JSON value");
+    expect(!jsonValid("{\"a\":1,}"), "trailing comma rejected");
+    String nested = "0";
+    int i = 0;
+    while (i < 127) {
+        nested = "[" + nested + "]";
+        i = i + 1;
+    }
+    List<String> one = [nested];
+    Map<String, String> field = {"": nested};
+    expectBool(jsonValid(jsonArray(one).value), true, "127 nested arrays encode");
+    expectBool(jsonValid(jsonObject(field).value), true, "127 nested object encode");
+    nested = "[" + nested + "]";
+    expect(jsonValid(nested), "128 levels accepted");
+    one[0] = nested;
+    field[""] = nested;
+    expectString(jsonArray(one).error, "invalid JSON value", "129 nested arrays rejected");
+    expectString(jsonObject(field).error, "invalid JSON value", "129 nested object rejected");
+    expect(!jsonValid("[" + nested + "]"), "129 nesting rejected");
+    expectString(jsonGet("{\"a\":1,\"\\u0061\": [ 2 ] }", "a").value, "[ 2 ]", "jsonGet last duplicate key");
+    expectString(jsonGet("{\"a\":1,\"b\":0.}", "a").error, "invalid JSON", "jsonGet validates document");
+    expectString(jsonGet("{\"a\":1}", "missing").error, "JSON item not found", "jsonGet missing key");
+    expectString(jsonAt("[true]", -1).error, "JSON item not found", "jsonAt negative index");
+    expectString(jsonAt("[true,null]", 1).value, "null", "jsonAt null fragment");
+    String decoded = jsonDecodeString(" \"\\u007f\\u0080\\u07ff\\u0800\\ud800\\udc00\\udbff\\udfff\" ").value;
+    expectString(decoded, "\u007f\u0080\u07ff\u0800\U00010000\U0010ffff", "JSON escapes and surrogate pairs");
+    expectString(jsonDecodeString("\"\\ud800\\u0041\"").error, "expected JSON string", "unpaired surrogate rejected");
+    expectString(jsonQuote("\x00\x1f\n/"), "\"\\u0000\\u001f\\u000a/\"", "jsonQuote control characters");
+    expectString(jsonDecodeString("\"秋\\n浪\"").value, "秋\n浪", "JSON string unescape");
+    Map<String, String> fields = {"name": jsonQuote("秋浪"), "age": "10"};
+    String object = jsonObject(fields).value;
+    expect(jsonValid(object), "jsonObject produces valid document");
+    expectString(jsonDecodeString(jsonGet(object, "name").value).value, "秋浪", "jsonObject field round trip");
+    Map<String, String> bad = {"x": "not-json"};
+    expect(!jsonObject(bad).ok, "jsonObject rejects invalid fragment");
+    List<String> items = ["1", "true", "\"x\""];
+    expectString(jsonArray(items).value, "[1,true,\"x\"]", "jsonArray output");
+    List<String> badItems = ["1", "{"];
+    expect(!jsonArray(badItems).ok, "jsonArray rejects invalid fragment");
+}
+
+void testTime() {
+    expect(isLeapYear(2000), "2000 leap year");
+    expect(!isLeapYear(1900), "1900 common year");
+    expect(isLeapYear(2024), "2024 leap year");
+    Result<int> stamp = parseTime("2024-02-29T00:00:00Z");
+    expect(stamp.ok, "parse leap day");
+    expectInt(stamp.value, 1709164800, "leap day timestamp");
+    expectString(formatTime(stamp.value).value, "2024-02-29T00:00:00Z", "format leap day");
+    expectInt(parseTime("1970-01-01").value, 0, "date-only epoch");
+    expectString(formatTime(0).value, "1970-01-01T00:00:00Z", "format epoch");
+    expectString(formatTime(1709164800 + 3661).value, "2024-02-29T01:01:01Z", "format time components");
+    expectString(formatTime(-1).value, "1969-12-31T23:59:59Z", "format before epoch");
+    expectInt(parseTime("2023-12-31T23:59:59Z").value, 1704067199, "parse year end");
+    expect(!parseTime("2023-02-29").ok, "common year leap day rejected");
+    expectString(parseTime("2024-13-01").error, "invalid UTC date", "month range rejected");
+    expect(!parseTime("2024-01-01T24:00:00Z").ok, "hour range rejected");
+    expect(!formatTime(253402300800).ok, "year 10000 out of range");
+    expect(now().ok, "system clock returns a timestamp");
+}

@@ -1,0 +1,238 @@
+// End-to-end language and runtime coverage for the independent toolchain.
+// Each test is compiled by ql and runs in its own process through ql test.
+import std.test;
+import std.strings;
+
+class Pair {
+    int left;
+    int right;
+}
+
+class Box<T> {
+    T value;
+}
+
+class Entry {
+    Box<String> name;
+    int count;
+}
+
+int _even(int n) {
+    if (n == 0) { return 1; }
+    return _odd(n - 1);
+}
+
+int _odd(int n) {
+    if (n == 0) { return 0; }
+    return _even(n - 1);
+}
+
+int _fib(int n) {
+    if (n < 2) { return n; }
+    return _fib(n - 1) + _fib(n - 2);
+}
+
+T _identity<T>(T value) {
+    return value;
+}
+
+T _first<T>(List<T> items) {
+    return items[0];
+}
+
+void _rename(mut Box<String> box, String text) {
+    box.value = text;
+}
+
+void _bump(mut Pair pair) {
+    pair.left = pair.left + 1;
+}
+
+Entry _update(Entry original) {
+    Entry copy = original;
+    _rename(copy.name, original.name.value + "浪");
+    copy.count = copy.count + 1;
+    return copy;
+}
+
+void testArithmeticAndControl() {
+    expectInt(2 + 3 * 4, 14, "operator precedence");
+    expectInt((2 + 3) * 4, 20, "parentheses");
+    expectInt(-7 / 2, -3, "division truncates toward zero");
+    expectInt(-7 % 2, -1, "remainder follows dividend");
+    expectInt(7 % -2, 1, "negative divisor remainder");
+    expectInt(9223372036854775807 - 1, 9223372036854775806, "integer boundary");
+    expectInt(-9223372036854775808 % -1, 0, "minimum remainder");
+    expect(!(false && 1 / 0 == 0), "short-circuit false");
+    expect(true || 1 / 0 == 0, "short-circuit true");
+    expectBool(1 < 2 && 2 <= 2 && 3 > 2 && 3 >= 3 && 1 != 2, true, "comparisons");
+    int total = 0;
+    int i = 0;
+    while (i < 10) {
+        total = total + i;
+        i = i + 1;
+    }
+    expectInt(total, 45, "while sum");
+    expectInt(_fib(15), 610, "recursive fibonacci");
+    expectInt(_even(12), 1, "mutual recursion even");
+    expectInt(_odd(12), 0, "mutual recursion odd");
+}
+
+void testArraysAndBytes() {
+    int[] literal = {9, 2, 3};
+    literal[1] = literal[0] + literal.length;
+    expectInt(literal[1], 12, "array literal assignment");
+    int[] dynamic = new int[4];
+    expectInt(dynamic[0], 0, "new array zero initializes");
+    dynamic[1] = 7;
+    dynamic[3] = 9;
+    expectInt(dynamic.length, 4, "dynamic array length");
+    expectInt(dynamic[1], 7, "dynamic array write");
+    expectInt(dynamic[3], 9, "dynamic array last element");
+
+    byte[] bytes = {231, 167, 139};
+    String autumn = String(bytes);
+    expectString(autumn, "秋", "bytes convert to string");
+    expectInt(autumn.byteLength, 3, "string byte length");
+    expectInt(autumn.length, 1, "string code point length");
+    expectInt(autumn.byteAt(0), 231, "string byte access");
+    expectString(autumn.substring(0, 1), "秋", "string substring");
+    byte[] mutable = {231, 167, 139};
+    String copied = String(mutable);
+    mutable[0] = 65;
+    mutable[1] = 66;
+    mutable[2] = 67;
+    expectString(copied, "秋", "String(byte[]) copies storage");
+    expectString(String(mutable), "ABC", "mutated bytes are visible after copy");
+
+    String text = "秋浪😀";
+    expectInt(text.length, 3, "emoji counts as one code point");
+    expectInt(text.byteLength, 10, "emoji is four UTF-8 bytes");
+    expectString(text.substring(1, 3), "浪😀", "unicode substring");
+    expectString(text.byteSlice(0, 3), "秋", "byte slice aligned at code points");
+    expect(text.contains("浪"), "contains substring");
+    expect(!text.contains("风"), "missing substring");
+    expect(!text.isEmpty(), "non-empty string");
+    expectString("", "", "empty literal");
+    expect("".isEmpty(), "empty string");
+    expectString("分数 " + 90 + true, "分数 90true", "string concat coercions");
+}
+
+void testClassesAndGenerics() {
+    Entry first = Entry(Box("秋"), 1);
+    Entry second = _update(first);
+    expectString(first.name.value, "秋", "value copy preserves original");
+    expectInt(first.count, 1, "original count");
+    expectString(second.name.value, "秋浪", "nested generic field update");
+    expectInt(second.count, 2, "updated count");
+
+    Pair pair = Pair(3, 4);
+    Pair copy = pair;
+    _bump(copy);
+    expectInt(pair.left, 3, "class assignment copies value");
+    expectInt(copy.left, 4, "mutating copy leaves original");
+
+    expectInt(_identity(42), 42, "generic int identity");
+    expectString(_identity<String>("秋浪"), "秋浪", "explicit generic string identity");
+    expectBool(_identity(true), true, "inferred generic bool identity");
+    Box<Pair> boxed = Box(Pair(8, 9));
+    Box<Pair> alias = boxed;
+    alias.value.right = 10;
+    expectInt(boxed.value.left, 8, "generic class copy keeps fields");
+    expectInt(alias.value.right, 10, "generic class field mutation");
+}
+
+void testCollections() {
+    List<int> values = [3, 1, 2];
+    values.add(5);
+    expectInt(values.length, 4, "list length after add");
+    values[1] = 7;
+    expectInt(values.get(1), 7, "list indexed write");
+    values.set(2, 8);
+    expectInt(values[2], 8, "list set");
+    expect(values.contains(8), "list contains");
+    expectInt(values.indexOf(8), 2, "list indexOf");
+    expectInt(values.indexOf(99), -1, "list missing indexOf");
+    List<int> snapshot = values;
+    values.add(9);
+    expectInt(snapshot.length, 4, "list assignment shares until write");
+    expectInt(values.length, 5, "list write does not mutate snapshot");
+    values.remove(0);
+    expectInt(values.length, 4, "list remove by index");
+    expectInt(values[0], 7, "list remove shifts left");
+    values.clear();
+    expect(values.isEmpty(), "list clear");
+    expectInt(values.size(), 0, "list size after clear");
+
+    Map<String, int> scores = {};
+    scores.put("秋浪", 90);
+    scores["小明"] = 95;
+    scores.put("小明", 96);
+    expectInt(scores.length, 2, "map length");
+    expect(scores.containsKey("秋浪"), "map contains key");
+    expectInt(scores["秋浪"], 90, "map index read");
+    expectInt(scores.get("小明"), 96, "map get after replacement");
+    expectInt(scores.getOrDefault("未知", 0), 0, "map fallback");
+    expect(scores.remove("秋浪"), "map remove existing");
+    expect(!scores.remove("秋浪"), "map remove missing");
+    expect(!scores.containsKey("秋浪"), "map removed key missing");
+    expectInt(scores.size(), 1, "map size after remove");
+    List<String> keys = scores.keys();
+    expect(keys.contains("小明"), "map keys snapshot");
+    List<int> mapValues = scores.values();
+    expect(mapValues.contains(96), "map values snapshot");
+    scores.clear();
+    expect(scores.isEmpty(), "map clear");
+
+    Map<int, String> byId = {};
+    byId[2] = "two";
+    byId[-1] = "minus";
+    expectString(byId[-1], "minus", "map negative int key");
+    Map<bool, String> flags = {};
+    flags[true] = "yes";
+    flags[false] = "no";
+    expectString(flags[true], "yes", "map bool key");
+
+    Map<String, List<int>> groups = {"A": [1]};
+    Map<String, List<int>> old = groups;
+    List<int> row = groups["A"];
+    row.add(2);
+    groups["A"] = row;
+    expectInt(old["A"].length, 1, "nested collection snapshot");
+    expectInt(groups["A"].length, 2, "nested collection write back");
+    List<Box<int>> boxes = [Box(1), Box(2)];
+    expectInt(_first(boxes).value, 1, "generic list of classes");
+}
+
+void testSharedObjects() {
+    Pair point = Pair(3, 4);
+    shared Pair snapshot = point;
+    _bump(point);
+    expectInt(point.left, 4, "ordinary value is mutable");
+    expectInt(snapshot.left, 3, "shared snapshot is independent");
+    shared Pair alias = snapshot;
+    Pair copy = alias;
+    _bump(copy);
+    expectInt(snapshot.left, 3, "shared object unchanged by copy");
+    expectInt(copy.left, 4, "copy of shared object is mutable");
+    expectInt(alias.right, 4, "shared alias observable fields");
+}
+
+void testStringHelpers() {
+    expectString(trim(" \t秋浪\r\n"), "秋浪", "trim ASCII whitespace");
+    expectString(toUpper("QiuLang 123"), "QIULANG 123", "toUpper ASCII");
+    expectString(toLower("QiuLang 123"), "qiulang 123", "toLower ASCII");
+    expect(startsWith("秋浪工具链", "秋浪"), "startsWith");
+    expect(!startsWith("秋浪", "浪"), "startsWith mismatch");
+    expect(endsWith("秋浪工具链", "工具链"), "endsWith");
+    expect(!endsWith("工具链", "秋"), "endsWith mismatch");
+    List<String> parts = split("a,,b,", ",");
+    expectInt(parts.length, 4, "split keeps trailing empty item");
+    expectString(join(parts, "|"), "a||b|", "join restores separators");
+    expectInt(split("秋浪", "").length, 2, "empty separator splits code points");
+    expectString(replace("秋浪秋浪", "秋", "夏"), "夏浪夏浪", "replace all");
+    expectString(replace("abc", "", "x"), "abc", "replace empty search");
+    expectInt(parseInt("-42").value, -42, "parseInt negative");
+    expect(!parseInt("12x").ok, "parseInt trailing text");
+    expectString(parseInt("abc").error, "invalid integer", "parseInt error message");
+}

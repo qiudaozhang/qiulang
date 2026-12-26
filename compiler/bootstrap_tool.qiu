@@ -1,0 +1,883 @@
+// Qiu-native bootstrap and release tool. It replaces the Go-dependent release
+// and test drivers after the first compiler has been built:
+//   verify    validates the published bootstrap binaries against SHA256SUMS
+//   manifest  regenerates SHA256SUMS from the published bootstrap binaries
+//   rebuild   reproduces the compiler with itself and compares stage 2/3
+//   test      runs the complete Qiu test, example, CLI and target suite
+//   all       verify + rebuild + test using the rebuilt compiler
+// Run it from the repository root after compiling it with a trusted previous
+// compiler (for example bootstrap/ql-darwin-arm64):
+//   bootstrap/ql-<target> build compiler/bootstrap_tool.qiu -o ql-bootstrap
+import std.args;
+import std.diagnostics;
+import std.files;
+import std.strings;
+import std.host;
+import local.sha256;
+
+String _hostTargetName() {
+    int target = hostTarget();
+    if (target == 0) { return "darwin/arm64"; }
+    if (target == 1) { return "linux/arm64"; }
+    if (target == 2) { return "linux/amd64"; }
+    return "";
+}
+
+List<String> _releaseTargets() {
+    return ["darwin/arm64", "linux/arm64", "linux/amd64"];
+}
+
+String _targetFileName(String target) {
+    if (target == "darwin/arm64") { return "ql-darwin-arm64"; }
+    if (target == "linux/arm64") { return "ql-linux-arm64"; }
+    if (target == "linux/amd64") { return "ql-linux-amd64"; }
+    return "";
+}
+
+String _targetSlug(String target) {
+    String out = "";
+    int i = 0;
+    while (i < target.byteLength) {
+        if (target.byteAt(i) == 47) { out = out + "-"; }
+        else { out = out + target.byteSlice(i, i + 1); }
+        i = i + 1;
+    }
+    return out;
+}
+
+String _joinPath(String dir, String name) {
+    if (dir == "") { return name; }
+    if (dir.byteAt(dir.byteLength - 1) == 47) { return dir + name; }
+    return dir + "/" + name;
+}
+
+void _fail(String message) {
+    reportError("", 0, 0, "bootstrap: " + message);
+}
+
+class Tool {
+    bool ok;
+    String work;
+    List<String> files;
+}
+
+String _makeWork() {
+    String base = hostEnv("TMPDIR");
+    if (base == "") { base = "/tmp"; }
+    while (base.byteLength > 1 && base.byteAt(base.byteLength - 1) == 47) {
+        base = base.byteSlice(0, base.byteLength - 1);
+    }
+    String pid = String(hostPid());
+    int n = 0;
+    while (n < 256) {
+        String path = _joinPath(base, ".qiu-bootstrap-" + pid + "-" + String(n));
+        if (hostMkdir(path, 448) == 0) { return path; }
+        n = n + 1;
+    }
+    return "";
+}
+
+Tool _newTool() {
+    List<String> files = [];
+    String work = _makeWork();
+    if (work == "") { return Tool(false, "", files); }
+    return Tool(true, work, files);
+}
+
+void _cleanup(mut Tool t) {
+    int i = 0;
+    while (i < t.files.length) {
+        hostUnlink(t.files[i]);
+        i = i + 1;
+    }
+    if (t.work != "") {
+        hostRmdir(t.work);
+        t.work = "";
+    }
+}
+
+String _workFile(mut Tool t, String name) {
+    String path = _joinPath(t.work, name);
+    if (!t.files.contains(path)) { t.files.add(path); }
+    return path;
+}
+
+List<int> _readFileList(String path) {
+    byte[] data = new byte[256];
+    Result<int> read = readBytes(path, data);
+    while (!read.ok && read.error == "buffer too small") {
+        int need = read.value;
+        if (need < 1) { need = 1; }
+        data.resize(need);
+        read = readBytes(path, data);
+    }
+    List<int> out = [];
+    if (!read.ok) { return out; }
+    data.resize(read.value);
+    int i = 0;
+    while (i < data.length) {
+        out.add(data[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+String _listText(List<int> data) {
+    if (data.length == 0) { return ""; }
+    byte[] buffer = new byte[data.length];
+    int i = 0;
+    while (i < data.length) {
+        buffer[i] = data[i];
+        i = i + 1;
+    }
+    return String(buffer);
+}
+
+bool _isFile(String path) {
+    int kind = hostFileKind(path);
+    return kind == 1 || kind == 2;
+}
+
+String _sha256Hex(List<int> data) {
+    List<int> digest = sha256Bytes(data);
+    String digits = "0123456789abcdef";
+    String out = "";
+    int i = 0;
+    while (i < digest.length) {
+        int b = digest[i];
+        out = out + digits.substring(b / 16, b / 16 + 1) + digits.substring(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+bool _sameBytes(List<int> a, List<int> b) {
+    if (a.length != b.length) { return false; }
+    int i = 0;
+    while (i < a.length) {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+int _le16(List<int> data, int at) {
+    return data[at] + data[at + 1] * 256;
+}
+
+int _le32(List<int> data, int at) {
+    return data[at] + data[at + 1] * 256 + data[at + 2] * 65536 + data[at + 3] * 16777216;
+}
+
+bool _isHex(String text) {
+    if (text.byteLength != 64) { return false; }
+    int i = 0;
+    while (i < text.byteLength) {
+        int c = text.byteAt(i);
+        bool digit = c >= 48 && c <= 57;
+        bool lower = c >= 97 && c <= 102;
+        if (!digit && !lower) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+class RunResult {
+    int status;
+    String out;
+    String err;
+}
+
+RunResult _run(mut Tool t, String program, List<String> commandArgs) {
+    String outPath = _workFile(t, "command.out");
+    String errPath = _workFile(t, "command.err");
+    byte[] payload = new byte[hostArgsLength(commandArgs)];
+    hostArgsFill(payload, commandArgs);
+    int status = hostRun(program, payload, 1, outPath, errPath);
+    List<int> outData = _readFileList(outPath);
+    List<int> errData = _readFileList(errPath);
+    String out = "";
+    String err = "";
+    if (outData.length > 0) { out = _listText(outData); }
+    if (errData.length > 0) { err = _listText(errData); }
+    return RunResult(status, out, err);
+}
+
+String _commandFailure(String label, RunResult r) {
+    String detail = label + " failed (status " + String(r.status) + ")";
+    if (r.out != "") { detail = detail + "\nstdout:\n" + r.out; }
+    if (r.err != "") { detail = detail + "\nstderr:\n" + r.err; }
+    return detail;
+}
+
+class ToolOptions {
+    bool ok;
+    String command;
+    String compiler;
+    String output;
+    String dir;
+    String error;
+}
+
+ToolOptions _parseArgs(List<String> argv) {
+    if (argv.length == 0) {
+        return ToolOptions(false, "", "", "", "", "missing command");
+    }
+    String command = argv[0];
+    if (command != "verify" && command != "manifest" && command != "rebuild" &&
+        command != "test" && command != "all") {
+        return ToolOptions(false, "", "", "", "", "unknown command " + command);
+    }
+    String compiler = "";
+    String output = "";
+    String dir = "bootstrap";
+    bool dirSet = false;
+    String error = "";
+    int i = 1;
+    while (i < argv.length && error == "") {
+        String a = argv[i];
+        if (a == "--compiler" && (command == "rebuild" || command == "test" || command == "all") &&
+            i + 1 < argv.length && compiler == "") {
+            i = i + 1;
+            compiler = argv[i];
+        } else {
+            if (a == "--out" && command == "rebuild" && i + 1 < argv.length && output == "") {
+                i = i + 1;
+                output = argv[i];
+            } else {
+                if (a == "--dir" && (command == "verify" || command == "manifest") &&
+                    i + 1 < argv.length && !dirSet) {
+                    i = i + 1;
+                    dir = argv[i];
+                    dirSet = true;
+                } else {
+                    error = "invalid option " + a + " for " + command;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (error == "" && dir == "") { error = "--dir must not be empty"; }
+    return ToolOptions(error == "", command, compiler, output, dir, error);
+}
+
+void _printUsage() {
+    println("用法: ql-bootstrap verify [--dir bootstrap]");
+    println("      ql-bootstrap manifest [--dir bootstrap]");
+    println("      ql-bootstrap rebuild [--compiler 引导编译器] [--out 输出路径]");
+    println("      ql-bootstrap test [--compiler 编译器]");
+    println("      ql-bootstrap all [--compiler 引导编译器]");
+}
+
+class SumLine {
+    bool ok;
+    String hash;
+    String name;
+}
+
+SumLine _parseSumLine(String line) {
+    if (line.byteLength < 68) { return SumLine(false, "", ""); }
+    if (line.byteAt(64) != 32 || line.byteAt(65) != 32) { return SumLine(false, "", ""); }
+    String hash = line.byteSlice(0, 64);
+    String name = line.byteSlice(66, line.byteLength);
+    if (!_isHex(hash)) { return SumLine(false, "", ""); }
+    if (!startsWith(name, "ql-") || name.contains("/")) { return SumLine(false, "", ""); }
+    return SumLine(true, hash, name);
+}
+
+class ManifestValue {
+    bool found;
+    String hash;
+    String error;
+}
+
+ManifestValue _manifestValue(String dir, String name) {
+    String sumPath = _joinPath(dir, "SHA256SUMS");
+    if (!_isFile(sumPath)) { return ManifestValue(false, "", "cannot read " + sumPath); }
+    List<int> data = _readFileList(sumPath);
+    if (data.length == 0) { return ManifestValue(false, "", "empty SHA256SUMS"); }
+    String text = _listText(data);
+    List<String> lines = split(text, "\n");
+    int i = 0;
+    while (i < lines.length) {
+        String line = lines[i];
+        if (line != "") {
+            SumLine parsed = _parseSumLine(line);
+            if (!parsed.ok) { return ManifestValue(false, "", "malformed SHA256SUMS line"); }
+            if (parsed.name == name) { return ManifestValue(true, parsed.hash, ""); }
+        }
+        i = i + 1;
+    }
+    return ManifestValue(false, "", "SHA256SUMS has no entry for " + name);
+}
+
+class VerifyResult {
+    bool ok;
+    String error;
+}
+
+VerifyResult _verifyRelease(String dir) {
+    String sumPath = _joinPath(dir, "SHA256SUMS");
+    if (!_isFile(sumPath)) { return VerifyResult(false, "cannot read " + sumPath); }
+    List<int> data = _readFileList(sumPath);
+    if (data.length == 0) { return VerifyResult(false, "empty " + sumPath); }
+    String text = _listText(data);
+    List<String> lines = split(text, "\n");
+    List<String> expectedTargets = _releaseTargets();
+    List<String> expectedNames = [];
+    int i = 0;
+    while (i < expectedTargets.length) {
+        expectedNames.add(_targetFileName(expectedTargets[i]));
+        i = i + 1;
+    }
+    List<String> seen = [];
+    i = 0;
+    while (i < lines.length) {
+        String line = lines[i];
+        i = i + 1;
+        if (line != "") {
+            SumLine parsed = _parseSumLine(line);
+            if (!parsed.ok) { return VerifyResult(false, "malformed SHA256SUMS line: " + line); }
+            if (!expectedNames.contains(parsed.name)) {
+                return VerifyResult(false, "unexpected bootstrap file " + parsed.name);
+            }
+            if (seen.contains(parsed.name)) {
+                return VerifyResult(false, "duplicate SHA256SUMS entry " + parsed.name);
+            }
+            seen.add(parsed.name);
+            String path = _joinPath(dir, parsed.name);
+            if (!_isFile(path)) { return VerifyResult(false, "cannot read " + path); }
+            List<int> binary = _readFileList(path);
+            String actual = _sha256Hex(binary);
+            if (actual != parsed.hash) {
+                return VerifyResult(false, "checksum mismatch for " + parsed.name +
+                    ": expected " + parsed.hash + ", got " + actual);
+            }
+            println("PASS bootstrap/" + parsed.name + " " + actual);
+        }
+    }
+    i = 0;
+    while (i < expectedNames.length) {
+        if (!seen.contains(expectedNames[i])) {
+            return VerifyResult(false, "SHA256SUMS is missing " + expectedNames[i]);
+        }
+        i = i + 1;
+    }
+    println("PASS bootstrap checksums (" + String(seen.length) + " files)");
+    return VerifyResult(true, "");
+}
+
+bool _writeManifest(String dir) {
+    List<String> targets = _releaseTargets();
+    String out = "";
+    int i = 0;
+    while (i < targets.length) {
+        String name = _targetFileName(targets[i]);
+        String path = _joinPath(dir, name);
+        if (!_isFile(path)) {
+            _fail("cannot read " + path);
+            return false;
+        }
+        List<int> data = _readFileList(path);
+        if (data.length == 0) {
+            _fail("cannot read " + path);
+            return false;
+        }
+        String hash = _sha256Hex(data);
+        out = out + hash + "  " + name + "\n";
+        i = i + 1;
+    }
+    String sumPath = _joinPath(dir, "SHA256SUMS");
+    Result<bool> wrote = writeFile(sumPath, out);
+    if (!wrote.ok) {
+        _fail("cannot write " + sumPath + ": " + wrote.error);
+        return false;
+    }
+    println("wrote " + sumPath);
+    return true;
+}
+
+String _dirtyBootstrapEnv() {
+    if (hostEnv("QIU_MEMORY_TEST") != "") { return "QIU_MEMORY_TEST"; }
+    if (hostEnv("QIU_TEST_LIMIT") != "") { return "QIU_TEST_LIMIT"; }
+    if (hostEnv("QIU_IO_FAULT") != "") { return "QIU_IO_FAULT"; }
+    return "";
+}
+
+class RebuildResult {
+    bool ok;
+    String stage2;
+    String stage3;
+    String hash;
+    int size;
+}
+
+RebuildResult _rebuild(mut Tool t, String compiler, String output) {
+    String target = _hostTargetName();
+    if (target == "") {
+        _fail("unsupported host target for self-hosting");
+        return RebuildResult(false, "", "", "", 0);
+    }
+    if (compiler == "") { compiler = _joinPath("bootstrap", _targetFileName(target)); }
+    if (hostFileKind(compiler) != 2) {
+        _fail("bootstrap compiler is missing or not executable: " + compiler);
+        return RebuildResult(false, "", "", "", 0);
+    }
+    String dirty = _dirtyBootstrapEnv();
+    if (dirty != "") {
+        _fail("refusing to rebuild with " + dirty + " set; use a clean environment");
+        return RebuildResult(false, "", "", "", 0);
+    }
+    String stage2 = output;
+    if (stage2 == "") { stage2 = _workFile(t, "ql-stage2"); }
+    String stage3 = _workFile(t, "ql-stage3");
+    String source = "compiler/cli_dump.qiu";
+    List<String> args2 = ["emit-exe", source, "--target", target, "-o", stage2];
+    RunResult r1 = _run(t, compiler, args2);
+    if (r1.status != 0 || r1.out != "" || r1.err != "") {
+        _fail(_commandFailure("generation 2 (" + compiler + ")", r1));
+        return RebuildResult(false, "", "", "", 0);
+    }
+    List<String> args3 = ["emit-exe", source, "--target", target, "-o", stage3];
+    RunResult r2 = _run(t, stage2, args3);
+    if (r2.status != 0 || r2.out != "" || r2.err != "") {
+        _fail(_commandFailure("generation 3 (" + stage2 + ")", r2));
+        return RebuildResult(false, "", "", "", 0);
+    }
+    List<int> second = _readFileList(stage2);
+    List<int> third = _readFileList(stage3);
+    if (second.length == 0 || third.length == 0) {
+        _fail("cannot read generation 2/3 outputs");
+        return RebuildResult(false, "", "", "", 0);
+    }
+    if (!_sameBytes(second, third)) {
+        _fail("generation 2 and 3 differ: gen2=" + _sha256Hex(second) +
+            " gen3=" + _sha256Hex(third));
+        return RebuildResult(false, "", "", "", 0);
+    }
+    String hash = _sha256Hex(second);
+    ManifestValue expected = _manifestValue("bootstrap", _targetFileName(target));
+    if (expected.error != "") {
+        _fail(expected.error);
+        return RebuildResult(false, "", "", "", 0);
+    }
+    if (expected.hash != hash) {
+        _fail("rebuilt compiler checksum differs from bootstrap manifest: expected " +
+            expected.hash + ", got " + hash);
+        return RebuildResult(false, "", "", "", 0);
+    }
+    return RebuildResult(true, stage2, stage3, hash, second.length);
+}
+
+class SuiteResult {
+    bool ok;
+    int testFiles;
+    int testFunctions;
+}
+
+List<String> _unitTests() {
+    return [
+        "compiler/lexer_test.qiu",
+        "compiler/parser_test.qiu",
+        "compiler/checker_test.qiu",
+        "compiler/ir_test.qiu",
+        "compiler/native_test.qiu",
+        "compiler/link_test.qiu",
+        "compiler/cli_test.qiu",
+        "tests/language_test.qiu",
+        "tests/stdlib_test.qiu",
+        "tests/files_test.qiu",
+        "examples/tests/strings_test.qiu"
+    ];
+}
+
+List<int> _unitCounts() {
+    return [7, 8, 8, 6, 4, 4, 7, 6, 5, 4, 3];
+}
+
+List<String> _exampleFiles() {
+    return [
+        "examples/hello.qiu",
+        "examples/scalar.qiu",
+        "examples/arrays.qiu",
+        "examples/strings.qiu",
+        "examples/classes.qiu",
+        "examples/points.qiu",
+        "examples/memory.qiu",
+        "examples/collections.qiu",
+        "examples/sum.qiu",
+        "examples/stdlib.qiu",
+        "examples/modules/main.qiu"
+    ];
+}
+
+List<String> _exampleOutputs() {
+    return [
+        "你好，秋浪！\n",
+        "6\n",
+        "3\n15\n",
+        "秋浪 1\n",
+        "秋1\n秋浪2\n",
+        "原点保持不变\n10\n",
+        "3\n4\n",
+        "秋浪的分数是 90\n0\n",
+        "88\n",
+        "{\"root\":9,\"name\":\"秋浪\",\"utc\":\"2024-02-29T00:00:00Z\"}\n",
+        "课程：秋浪，最高分：96\n"
+    ];
+}
+
+bool _runUnitTests(mut Tool t, String compiler) {
+    List<String> files = _unitTests();
+    List<int> counts = _unitCounts();
+    int i = 0;
+    while (i < files.length) {
+        List<String> argsList = ["test", files[i]];
+        RunResult r = _run(t, compiler, argsList);
+        String suffix = String(counts[i]) + " passed, 0 failed\n";
+        if (r.status != 0 || r.err != "" || !endsWith(r.out, suffix) || r.out.contains("FAIL ")) {
+            _fail("Qiu test file failed: " + files[i] + "\n" + _commandFailure("test " + files[i], r));
+            return false;
+        }
+        println("PASS test " + files[i] + " (" + String(counts[i]) + " passed)");
+        i = i + 1;
+    }
+    return true;
+}
+
+bool _runExamples(mut Tool t, String compiler) {
+    List<String> files = _exampleFiles();
+    List<String> wants = _exampleOutputs();
+    int i = 0;
+    while (i < files.length) {
+        String exe = _workFile(t, "example-" + String(i));
+        List<String> buildArgs = ["build", files[i], "-o", exe];
+        RunResult build = _run(t, compiler, buildArgs);
+        if (build.status != 0 || build.out != "" || build.err != "") {
+            _fail(_commandFailure("build " + files[i], build));
+            return false;
+        }
+        List<String> noArgs = [];
+        RunResult run = _run(t, exe, noArgs);
+        if (run.status != 0 || run.out != wants[i] || run.err != "") {
+            _fail("example mismatch: " + files[i] + "\n" + _commandFailure("run " + files[i], run));
+            return false;
+        }
+        println("PASS example " + files[i]);
+        i = i + 1;
+    }
+
+    String argsExe = _workFile(t, "example-args");
+    List<String> argsBuildArgs = ["build", "examples/args.qiu", "-o", argsExe];
+    RunResult argsBuild = _run(t, compiler, argsBuildArgs);
+    if (argsBuild.status != 0 || argsBuild.out != "" || argsBuild.err != "") {
+        _fail(_commandFailure("build examples/args.qiu", argsBuild));
+        return false;
+    }
+    List<String> programArgs = ["秋 浪😀", "", "--", "--release", "a\tb", "*", "$HOME"];
+    RunResult argsRun = _run(t, argsExe, programArgs);
+    String argsWant = "argv[0] = 秋 浪😀\nargv[1] = \nargv[2] = --\nargv[3] = --release\n" +
+        "argv[4] = a\tb\nargv[5] = *\nargv[6] = $HOME\n";
+    if (argsRun.status != 0 || argsRun.out != argsWant || argsRun.err != "") {
+        _fail("example args mismatch\n" + _commandFailure("run examples/args.qiu", argsRun));
+        return false;
+    }
+    println("PASS example examples/args.qiu");
+
+    String binaryExe = _workFile(t, "example-binary");
+    List<String> binaryBuildArgs = ["build", "examples/binary.qiu", "-o", binaryExe];
+    RunResult binaryBuild = _run(t, compiler, binaryBuildArgs);
+    if (binaryBuild.status != 0 || binaryBuild.out != "" || binaryBuild.err != "") {
+        _fail(_commandFailure("build examples/binary.qiu", binaryBuild));
+        return false;
+    }
+    String input = _workFile(t, "binary-input.bin");
+    String output = _workFile(t, "binary-output.bin");
+    List<int> payload = [0, 1, 254, 255, 0, 128, 17];
+    byte[] inputBytes = new byte[payload.length];
+    int pi = 0;
+    while (pi < payload.length) {
+        inputBytes[pi] = payload[pi];
+        pi = pi + 1;
+    }
+    Result<bool> wrote = writeBytes(input, inputBytes);
+    if (!wrote.ok) {
+        _fail("cannot write binary example input: " + wrote.error);
+        return false;
+    }
+    List<String> binaryArgs = [input, output];
+    RunResult binaryRun = _run(t, binaryExe, binaryArgs);
+    if (binaryRun.status != 0 || binaryRun.out != "7\n" || binaryRun.err != "") {
+        _fail("example binary mismatch\n" + _commandFailure("run examples/binary.qiu", binaryRun));
+        return false;
+    }
+    List<int> copied = _readFileList(output);
+    if (!_sameBytes(copied, payload)) {
+        _fail("example binary output bytes differ from input");
+        return false;
+    }
+    println("PASS example examples/binary.qiu");
+    return true;
+}
+
+bool _runCLIChecks(mut Tool t, String compiler) {
+    String allStd = _workFile(t, "all_std.qiu");
+    String stdSource = "import std.args;\nimport std.arrays;\nimport std.diagnostics;\n" +
+        "import std.errors;\nimport std.files;\nimport std.host;\nimport std.json;\n" +
+        "import std.math;\nimport std.strings;\nimport std.test;\nimport std.time;\n" +
+        "void main() {}\n";
+    Result<bool> wroteStd = writeFile(allStd, stdSource);
+    if (!wroteStd.ok) {
+        _fail("cannot write standard library import check: " + wroteStd.error);
+        return false;
+    }
+    List<String> stdArgs = ["check", allStd];
+    RunResult stdRun = _run(t, compiler, stdArgs);
+    if (stdRun.status != 0 || stdRun.out != "" || stdRun.err != "") {
+        _fail(_commandFailure("check all standard library imports", stdRun));
+        return false;
+    }
+    println("PASS standard library imports");
+
+    String bad = _workFile(t, "bad-check.qiu");
+    Result<bool> wroteBad = writeFile(bad, "void main(){ int x = true; }\n");
+    if (!wroteBad.ok) {
+        _fail("cannot write diagnostic check: " + wroteBad.error);
+        return false;
+    }
+    List<String> badArgs = ["check", bad];
+    RunResult badRun = _run(t, compiler, badArgs);
+    if (badRun.status != 1 || badRun.out != "" ||
+        !badRun.err.contains(bad + ":1:18: 需要 int，得到 bool") || !badRun.err.contains("^")) {
+        _fail("diagnostic check mismatch\n" + _commandFailure("check bad-check.qiu", badRun));
+        return false;
+    }
+    println("PASS compiler diagnostics");
+
+    String badOut = _workFile(t, "bad-output.txt");
+    Result<bool> wrotePlain = writeFile(badOut, "keep");
+    if (!wrotePlain.ok) {
+        _fail("cannot write output policy target: " + wrotePlain.error);
+        return false;
+    }
+    List<String> policyArgs = ["emit-exe", "examples/hello.qiu", "-o", badOut];
+    RunResult policy = _run(t, compiler, policyArgs);
+    if (policy.status != 1 || policy.out != "" || !policy.err.contains("拒绝覆盖 " + badOut)) {
+        _fail("output policy check mismatch\n" + _commandFailure("emit-exe output policy", policy));
+        return false;
+    }
+    List<int> kept = _readFileList(badOut);
+    List<int> keep = [107, 101, 101, 112];
+    if (!_sameBytes(kept, keep)) {
+        _fail("output policy changed the destination file");
+        return false;
+    }
+    println("PASS output policy");
+
+    String failing = _workFile(t, "failing_test.qiu");
+    String failingSource = "import std.test;\n" +
+        "void testGood() { expect(true, \"ok\"); }\n" +
+        "void testBad() { expect(false, \"intentional\"); }\n";
+    Result<bool> wroteFailing = writeFile(failing, failingSource);
+    if (!wroteFailing.ok) {
+        _fail("cannot write failing test fixture: " + wroteFailing.error);
+        return false;
+    }
+    List<String> failingArgs = ["test", failing];
+    RunResult failingRun = _run(t, compiler, failingArgs);
+    if (failingRun.status != 1 || failingRun.err != "" ||
+        !failingRun.out.contains("PASS testGood\n") ||
+        !failingRun.out.contains("FAIL testBad\n") ||
+        !failingRun.out.contains("intentional\n") ||
+        !failingRun.out.contains("1 passed, 1 failed\n")) {
+        _fail("test runner failure check mismatch\n" + _commandFailure("test failing_test.qiu", failingRun));
+        return false;
+    }
+    println("PASS test runner failures");
+    return true;
+}
+
+bool _checkArtifact(String target, List<int> data, bool object) {
+    if (target == "darwin/arm64") {
+        if (data.length < 32) { return false; }
+        if (_le32(data, 0) != 4277009103) { return false; }
+        if (_le32(data, 4) != 16777228) { return false; }
+        int wantType = 2;
+        if (object) { wantType = 1; }
+        return _le32(data, 12) == wantType;
+    }
+    if (data.length < 64) { return false; }
+    if (data[0] != 127 || data[1] != 69 || data[2] != 76 || data[3] != 70) { return false; }
+    int wantType = 2;
+    if (object) { wantType = 1; }
+    if (_le16(data, 16) != wantType) { return false; }
+    if (target == "linux/arm64") { return _le16(data, 18) == 183; }
+    if (target == "linux/amd64") { return _le16(data, 18) == 62; }
+    return false;
+}
+
+bool _runTargets(mut Tool t, String compiler) {
+    List<String> targets = _releaseTargets();
+    String host = _hostTargetName();
+    int i = 0;
+    while (i < targets.length) {
+        String target = targets[i];
+        String slug = _targetSlug(target);
+        String exeA = _workFile(t, "hello-" + slug + "-exe-a");
+        String exeB = _workFile(t, "hello-" + slug + "-exe-b");
+        String objA = _workFile(t, "hello-" + slug + "-obj-a");
+        String objB = _workFile(t, "hello-" + slug + "-obj-b");
+        List<String> exeArgsA = ["emit-exe", "examples/hello.qiu", "--target", target, "-o", exeA];
+        RunResult e1 = _run(t, compiler, exeArgsA);
+        if (e1.status != 0 || e1.out != "" || e1.err != "") {
+            _fail(_commandFailure("emit-exe " + target, e1));
+            return false;
+        }
+        List<String> exeArgsB = ["emit-exe", "examples/hello.qiu", "--target", target, "-o", exeB];
+        RunResult e2 = _run(t, compiler, exeArgsB);
+        if (e2.status != 0 || e2.out != "" || e2.err != "") {
+            _fail(_commandFailure("repeat emit-exe " + target, e2));
+            return false;
+        }
+        List<String> objArgsA = ["emit-obj", "examples/hello.qiu", "--target", target, "-o", objA];
+        RunResult o1 = _run(t, compiler, objArgsA);
+        if (o1.status != 0 || o1.out != "" || o1.err != "") {
+            _fail(_commandFailure("emit-obj " + target, o1));
+            return false;
+        }
+        List<String> objArgsB = ["emit-obj", "examples/hello.qiu", "--target", target, "-o", objB];
+        RunResult o2 = _run(t, compiler, objArgsB);
+        if (o2.status != 0 || o2.out != "" || o2.err != "") {
+            _fail(_commandFailure("repeat emit-obj " + target, o2));
+            return false;
+        }
+        List<int> exeFirst = _readFileList(exeA);
+        List<int> exeSecond = _readFileList(exeB);
+        List<int> objFirst = _readFileList(objA);
+        List<int> objSecond = _readFileList(objB);
+        if (exeFirst.length == 0 || !_sameBytes(exeFirst, exeSecond)) {
+            _fail("repeated emit-exe differs for " + target);
+            return false;
+        }
+        if (objFirst.length == 0 || !_sameBytes(objFirst, objSecond)) {
+            _fail("repeated emit-obj differs for " + target);
+            return false;
+        }
+        if (!_checkArtifact(target, exeFirst, false)) {
+            _fail("executable header check failed for " + target);
+            return false;
+        }
+        if (!_checkArtifact(target, objFirst, true)) {
+            _fail("object header check failed for " + target);
+            return false;
+        }
+        if (target == host) {
+            List<String> noArgs = [];
+            RunResult run = _run(t, exeA, noArgs);
+            if (run.status != 0 || run.out != "你好，秋浪！\n" || run.err != "") {
+                _fail("host executable run failed for " + target + "\n" + _commandFailure("run hello", run));
+                return false;
+            }
+        }
+        println("PASS target " + target + " deterministic executable/object");
+        i = i + 1;
+    }
+    return true;
+}
+
+SuiteResult _runSuite(mut Tool t, String compiler) {
+    if (hostFileKind(compiler) != 2) {
+        _fail("compiler is missing or not executable: " + compiler);
+        return SuiteResult(false, 0, 0);
+    }
+    if (!_runUnitTests(t, compiler)) { return SuiteResult(false, 0, 0); }
+    if (!_runExamples(t, compiler)) { return SuiteResult(false, 0, 0); }
+    if (!_runCLIChecks(t, compiler)) { return SuiteResult(false, 0, 0); }
+    if (!_runTargets(t, compiler)) { return SuiteResult(false, 0, 0); }
+    List<int> counts = _unitCounts();
+    int functions = 0;
+    int i = 0;
+    while (i < counts.length) {
+        functions = functions + counts[i];
+        i = i + 1;
+    }
+    println("PASS suite: " + String(counts.length) + " test files, " + String(functions) +
+        " Qiu tests, 13 examples, CLI checks, 3 targets");
+    return SuiteResult(true, counts.length, functions);
+}
+
+int _execute(ToolOptions options) {
+    if (options.command == "verify") {
+        VerifyResult result = _verifyRelease(options.dir);
+        if (!result.ok) {
+            _fail(result.error);
+            return 1;
+        }
+        return 0;
+    }
+    if (options.command == "manifest") {
+        if (!_writeManifest(options.dir)) { return 1; }
+        return 0;
+    }
+    Tool tool = _newTool();
+    if (!tool.ok) {
+        _fail("cannot create temporary work directory");
+        return 1;
+    }
+    if (options.command == "rebuild") {
+        RebuildResult result = _rebuild(tool, options.compiler, options.output);
+        if (!result.ok) {
+            _cleanup(tool);
+            return 1;
+        }
+        println("PASS generation 2 == generation 3 " + result.hash + " (" +
+            String(result.size) + " bytes)");
+        if (options.output != "") {
+            println("wrote " + result.stage2);
+        }
+        _cleanup(tool);
+        return 0;
+    }
+    if (options.command == "test") {
+        String compiler = options.compiler;
+        String host = _hostTargetName();
+        if (compiler == "" && host != "") {
+            compiler = _joinPath("bootstrap", _targetFileName(host));
+        }
+        SuiteResult result = _runSuite(tool, compiler);
+        _cleanup(tool);
+        if (!result.ok) { return 1; }
+        return 0;
+    }
+    // all: verify -> rebuild stage 2/3 -> test with rebuilt stage 2.
+    VerifyResult verified = _verifyRelease("bootstrap");
+    if (!verified.ok) {
+        _fail(verified.error);
+        _cleanup(tool);
+        return 1;
+    }
+    RebuildResult rebuilt = _rebuild(tool, options.compiler, "");
+    if (!rebuilt.ok) {
+        _cleanup(tool);
+        return 1;
+    }
+    println("PASS generation 2 == generation 3 " + rebuilt.hash + " (" +
+        String(rebuilt.size) + " bytes)");
+    SuiteResult tests = _runSuite(tool, rebuilt.stage2);
+    _cleanup(tool);
+    if (!tests.ok) { return 1; }
+    println("PASS bootstrap all");
+    return 0;
+}
+
+void main() {
+    List<String> argv = args();
+    ToolOptions options = _parseArgs(argv);
+    if (!options.ok) {
+        _fail(options.error);
+        _printUsage();
+        return;
+    }
+    int code = _execute(options);
+    if (code != 0) { hostSetExit(code); }
+}
