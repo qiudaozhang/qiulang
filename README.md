@@ -30,15 +30,18 @@ cp bootstrap/ql-darwin-arm64 ./ql   # 按宿主选择已发布引导二进制
 
 `check` 执行词法、语法、类型与借用检查以及 IR 验证，不启动外部进程。`emit-ir` 输出已验证的中间表示。`emit-exe` 和 `build` 直接写出可执行文件：macOS arm64 为 Mach-O，Linux arm64 和 x86-64 为静态 ELF；`run` 生成临时可执行文件并执行。原生构建路径不调用 C 编译器、汇编器、系统链接器或签名工具。`build` 默认在当前目录生成同名可执行文件，成功后会替换已有的同名可执行文件。`--release` 仍被接受；原生后端目前不区分优化级别。分发时只需将产物复制到兼容架构和内核的机器；Linux 静态产物不依赖 libc 或动态加载器，无需安装 Go、JVM 或秋浪编译器。
 
-编译器和测试/发布驱动本身也已由秋浪实现。用引导编译器构建 [`bootstrap_tool.qiu`](compiler/bootstrap_tool.qiu) 后，可以校验发布校验值、重建第二代/第三代并运行完整测试：
+编译器和测试/发布驱动本身也已由秋浪实现。用引导编译器构建 [`bootstrap_tool.qiu`](compiler/bootstrap_tool.qiu) 后，可以校验发布校验值、自检当前源码、重建第二代/第三代并运行完整测试：
 
 ```sh
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify
+./ql-bootstrap selfcheck
 ./ql-bootstrap rebuild
 ./ql-bootstrap test
 ./ql-bootstrap all
 ```
+
+`selfcheck` 用于日常开发：用上一版编译器（默认 `bootstrap/` 中当前宿主的引导编译器）编译当前源码，逐字节比较第二代与第三代并显示新摘要，再用第二代执行完整测试套件；它不要求与已发布的 `SHA256SUMS` 匹配，默认只写临时目录，`--out` 可在比较和测试都通过后保留第二代。`verify`、`rebuild` 和 `all` 仍保持发布复验语义：`rebuild` 额外要求重建结果与清单校验值一致，`all` 依次校验清单、重建并比较两代、用第二代运行完整测试。
 
 `emit-c`、磁盘缓存和 `cache` 子命令属于已归档的 Go 工具链。秋浪 CLI 为兼容仍解析 `--cache-dir`/`--cache-stats`，但每次执行完整检查，不读写缓存；`emit-c` 和 `cache` 子命令会报告当前不可用。
 
@@ -149,12 +152,13 @@ PASS testParseInt
 
 [CLI](compiler/cli.qiu) 复用已验证的词法、语法、检查、IR、机器码和链接模块，提供参数与选项校验、`check`、`emit-ir`、`emit-obj`、`emit-exe`、`build`、`run` 和 `test` 驱动、输出路径保护与临时文件原子替换、带源码摘录和关联位置的诊断输出，以及测试发现/分发、独立测试进程、日志缩进和汇总。[loader.qiu](compiler/loader.qiu) 复用统一加载规则（入口、本地模块、标准库隐式依赖、集合运行时、私有名称限定与 EOF 位置）。CLI 运行所需的宿主设施集中在 [std/host.qiu](std/host.qiu)：可执行文件路径与环境变量查询、宿主目标/进程号/退出状态、文件类型与同文件判断、目录/权限/重命名/删除操作，以及带参数和可选重定向的子进程启动与等待；秋浪的三个原生目标直接生成对应系统调用序列（Darwin `proc_info`/`lstat64`/`fork`，Linux `newfstatat`/`*at`/`clone`/`dup3` 及 x86-64 系统调用桥）；旧 Go 后端的逐字节对照测试保留在归档中。`--cache-dir`/`--cache-stats`、`cache` 子命令和 `emit-c` 属于旧 Go 工具链，相关实现和 C 头文件已归档到 [legacy/go](legacy/go/README.md)；秋浪 CLI 对缓存选项只做参数校验并执行完整检查，不读写缓存，也不生成 C。见[秋浪 CLI 测试](compiler/cli_test.qiu)、[宿主接口测试](legacy/go/native_host_test.go) 和[Go 差分测试](legacy/go/cli_rewrite_test.go)。
 
-第一代秋浪编译器由最后一版 Go 编译器从 `compiler/cli_dump.qiu` 生成，源码和 Go 工具链归档在 [legacy/go](legacy/go/README.md)。发布的可信引导二进制和校验值见 [bootstrap/README.md](bootstrap/README.md) 与 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，覆盖 `darwin/arm64`、`linux/arm64` 和 `linux/amd64`。[bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 用秋浪实现 `verify`、`manifest`、`rebuild`、`test` 和 `all`：固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>`，逐个生成第二代和第三代，逐字节比较并核对发布校验值，再运行完整 Qiu 测试套件。本次在 macOS arm64 上复验自举和完整套件，在 Linux arm64/amd64 容器中复验 Unicode 测试发现，详见[引导说明](bootstrap/README.md)。
+第一代秋浪编译器由最后一版 Go 编译器从 `compiler/cli_dump.qiu` 生成，源码和 Go 工具链归档在 [legacy/go](legacy/go/README.md)。发布的可信引导二进制和校验值见 [bootstrap/README.md](bootstrap/README.md) 与 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，覆盖 `darwin/arm64`、`linux/arm64` 和 `linux/amd64`。[bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 用秋浪实现 `verify`、`manifest`、`selfcheck`、`rebuild`、`test` 和 `all`：固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>`，共用两代构建与逐字节比较逻辑，按命令核对发布校验值或输出当前源码的新摘要，再运行完整 Qiu 测试套件。`selfcheck` 面向日常开发，不要求匹配 `bootstrap/SHA256SUMS`，默认只写临时目录；`rebuild` 和 `all` 保留发布校验语义。本次在 macOS arm64 上复验自举和完整套件，在 Linux arm64/amd64 容器中复验 Unicode 测试发现，详见[引导说明](bootstrap/README.md)。
 
 ```sh
 cp bootstrap/ql-darwin-arm64 ./ql
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify
+./ql-bootstrap selfcheck
 ./ql-bootstrap rebuild
 ./ql-bootstrap test --compiler ./ql
 ./ql-bootstrap all
@@ -504,18 +508,21 @@ void main() {
 
 ## 验证与测试
 
-所有当前验证都只需要已发布的秋浪引导编译器和项目源码，不需要 Go、C 编译器或 C 开发包。引导工具把校验、重建和完整测试串在一起：
+所有当前验证都只需要已发布的秋浪引导编译器和项目源码，不需要 Go、C 编译器或 C 开发包。引导工具把校验、自检、重建和完整测试串在一起：
 
 ```sh
 cp bootstrap/ql-darwin-arm64 ./ql
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify
+./ql-bootstrap selfcheck
 ./ql-bootstrap rebuild
 ./ql-bootstrap test
 ./ql-bootstrap all
 ```
 
-`all` 先核对 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，再用引导编译器生成第二代、第二代生成第三代，逐字节比较两者并确认与发布校验值一致，最后用第二代执行完整测试。生成时固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>` 和干净环境；工具会拒绝在 `QIU_MEMORY_TEST`、`QIU_TEST_LIMIT` 或 `QIU_IO_FAULT` 存在时重建。
+`selfcheck` 面向开发：用上一版编译器（默认 `bootstrap/` 中当前宿主的引导编译器）编译当前源码得到第二代，再用第二代编译得到第三代，逐字节比较并显示新摘要，然后用第二代执行完整测试套件。它不检查 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，所以修改源码导致产物摘要变化时仍能用于提交前验证。默认只在临时目录写出产物；`--out` 仅在两代比较和完整测试都通过后原子写出，并拒绝覆盖发布引导产物或正在使用的编译器。
+
+`all` 用于发布复验：先核对清单，再用引导编译器生成第二代、第二代生成第三代，逐字节比较两者并确认与发布校验值一致，最后用第二代执行完整测试。两代构建固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>` 和干净环境；工具会拒绝在 `QIU_MEMORY_TEST`、`QIU_TEST_LIMIT` 或 `QIU_IO_FAULT` 存在时执行自检或重建。
 
 当前完整测试由 [`compiler/bootstrap_tool.qiu`](compiler/bootstrap_tool.qiu) 驱动：
 

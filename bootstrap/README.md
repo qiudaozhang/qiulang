@@ -36,7 +36,8 @@
 cp bootstrap/ql-darwin-arm64 ./ql          # 按宿主选择 darwin/arm64 二进制
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify                       # 核对 bootstrap/SHA256SUMS
-./ql-bootstrap rebuild                      # 第二代生成第三代并逐字节比较
+./ql-bootstrap selfcheck                    # 当前源码两代比较 + 用第二代跑完整测试
+./ql-bootstrap rebuild                      # 第二代生成第三代、逐字节比较并核对清单
 ./ql-bootstrap test --compiler ./ql         # 完整测试套件
 ./ql-bootstrap all                          # verify + rebuild + 用第二代跑完整测试
 ```
@@ -57,6 +58,16 @@ cmp /tmp/ql-stage2 /tmp/ql-stage3
 ```
 
 重建前请清除 `QIU_MEMORY_TEST`、`QIU_TEST_LIMIT` 和 `QIU_IO_FAULT`；工具检测到这些变量会拒绝执行，以免改变编译器运行时行为。秋浪编译器的输出不依赖时钟、`TZ` 或 `SOURCE_DATE_EPOCH`。
+
+## 日常开发自检
+
+修改编译器源码后，用同一份引导编译器做两代构建、逐字节比较并运行完整测试套件：
+
+```sh
+./ql-bootstrap selfcheck [--compiler 上一版编译器] [--out 输出路径]
+```
+
+`selfcheck` 用上一版编译器（默认 `bootstrap/` 中当前宿主的引导二进制）编译当前源码得到第二代，再用第二代编译当前源码得到第三代；两份产物逐字节一致时输出新摘要，然后用第二代执行完整测试套件。它不读取 `bootstrap/SHA256SUMS`，因此源码改动导致产物摘要变化时仍能通过，适合提交前确认当前改动可以稳定自举且测试通过。默认只在临时目录写入产物；`--out` 可选保留第二代，且只有两代比较和完整测试都通过后才原子替换输出。自检不会修改 `bootstrap/` 下的发布产物；`verify`、`rebuild` 和 `all` 仍用于发布复验并强制核对 `SHA256SUMS`。
 
 ## Linux 容器复验
 

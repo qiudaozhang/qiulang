@@ -1,10 +1,11 @@
 // Qiu-native bootstrap and release tool. It replaces the Go-dependent release
 // and test drivers after the first compiler has been built:
-//   verify    validates the published bootstrap binaries against SHA256SUMS
-//   manifest  regenerates SHA256SUMS from the published bootstrap binaries
-//   rebuild   reproduces the compiler with itself and compares stage 2/3
-//   test      runs the complete Qiu test, example, CLI and target suite
-//   all       verify + rebuild + test using the rebuilt compiler
+//   verify     validates the published bootstrap binaries against SHA256SUMS
+//   manifest   regenerates SHA256SUMS from the published bootstrap binaries
+//   selfcheck  builds the current source twice, compares stages and tests stage 2
+//   rebuild    reproduces the compiler with itself and compares stage 2/3
+//   test       runs the complete Qiu test, example, CLI and target suite
+//   all        verify + rebuild + test using the rebuilt compiler
 // Run it from the repository root after compiling it with a trusted previous
 // compiler (for example bootstrap/ql-darwin-arm64):
 //   bootstrap/ql-<target> build compiler/bootstrap_tool.qiu -o ql-bootstrap
@@ -225,8 +226,8 @@ ToolOptions _parseArgs(List<String> argv) {
         return ToolOptions(false, "", "", "", "", "missing command");
     }
     String command = argv[0];
-    if (command != "verify" && command != "manifest" && command != "rebuild" &&
-        command != "test" && command != "all") {
+    if (command != "verify" && command != "manifest" && command != "selfcheck" &&
+        command != "rebuild" && command != "test" && command != "all") {
         return ToolOptions(false, "", "", "", "", "unknown command " + command);
     }
     String compiler = "";
@@ -237,12 +238,14 @@ ToolOptions _parseArgs(List<String> argv) {
     int i = 1;
     while (i < argv.length && error == "") {
         String a = argv[i];
-        if (a == "--compiler" && (command == "rebuild" || command == "test" || command == "all") &&
+        if (a == "--compiler" &&
+            (command == "selfcheck" || command == "rebuild" || command == "test" || command == "all") &&
             i + 1 < argv.length && argv[i + 1] != "" && compiler == "") {
             i = i + 1;
             compiler = argv[i];
         } else {
-            if (a == "--out" && command == "rebuild" && i + 1 < argv.length && argv[i + 1] != "" && output == "") {
+            if (a == "--out" && (command == "selfcheck" || command == "rebuild") &&
+                i + 1 < argv.length && argv[i + 1] != "" && output == "") {
                 i = i + 1;
                 output = argv[i];
             } else {
@@ -265,6 +268,7 @@ ToolOptions _parseArgs(List<String> argv) {
 void _printUsage() {
     println("用法: ql-bootstrap verify [--dir bootstrap]");
     println("      ql-bootstrap manifest [--dir bootstrap]");
+    println("      ql-bootstrap selfcheck [--compiler 上一版编译器] [--out 输出路径]");
     println("      ql-bootstrap rebuild [--compiler 引导编译器] [--out 输出路径]");
     println("      ql-bootstrap test [--compiler 编译器]");
     println("      ql-bootstrap all [--compiler 引导编译器]");
@@ -404,6 +408,86 @@ String _dirtyBootstrapEnv() {
     return "";
 }
 
+class CompilerChoice {
+    bool ok;
+    String path;
+    String target;
+}
+
+CompilerChoice _resolveCompiler(String compiler) {
+    String target = _hostTargetName();
+    if (target == "") {
+        _fail("unsupported host target for self-hosting");
+        return CompilerChoice(false, "", "");
+    }
+    if (compiler == "") { compiler = _joinPath("bootstrap", _targetFileName(target)); }
+    if (hostFileKind(compiler) != 2) {
+        _fail("bootstrap compiler is missing or not executable: " + compiler);
+        return CompilerChoice(false, "", "");
+    }
+    return CompilerChoice(true, compiler, target);
+}
+
+bool _checkCleanEnv(String action) {
+    String dirty = _dirtyBootstrapEnv();
+    if (dirty != "") {
+        _fail("refusing to " + action + " with " + dirty + " set; use a clean environment");
+        return false;
+    }
+    return true;
+}
+
+bool _isReleaseBinary(String path) {
+    List<String> targets = _releaseTargets();
+    int i = 0;
+    while (i < targets.length) {
+        String published = _joinPath("bootstrap", _targetFileName(targets[i]));
+        if (hostSameFile(path, published) > 0) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+class GenerationResult {
+    bool ok;
+    String stage2;
+    String stage3;
+    String hash;
+    int size;
+}
+
+// Builds the compiler source with the previous compiler (stage 2) and then
+// rebuilds it with stage 2 (stage 3). Both outputs stay in the work directory.
+GenerationResult _buildGenerations(mut Tool t, String compiler, String target) {
+    String stage2 = _workFile(t, "ql-stage2");
+    String stage3 = _workFile(t, "ql-stage3");
+    String source = "compiler/cli_dump.qiu";
+    List<String> args2 = ["emit-exe", source, "--target", target, "-o", stage2];
+    RunResult r1 = _run(t, compiler, args2);
+    if (r1.status != 0 || r1.out != "" || r1.err != "") {
+        _fail(_commandFailure("generation 2 (" + compiler + ")", r1));
+        return GenerationResult(false, "", "", "", 0);
+    }
+    List<String> args3 = ["emit-exe", source, "--target", target, "-o", stage3];
+    RunResult r2 = _run(t, stage2, args3);
+    if (r2.status != 0 || r2.out != "" || r2.err != "") {
+        _fail(_commandFailure("generation 3 (" + stage2 + ")", r2));
+        return GenerationResult(false, "", "", "", 0);
+    }
+    List<int> second = _readFileList(stage2);
+    List<int> third = _readFileList(stage3);
+    if (second.length == 0 || third.length == 0) {
+        _fail("cannot read generation 2/3 outputs");
+        return GenerationResult(false, "", "", "", 0);
+    }
+    if (!_sameBytes(second, third)) {
+        _fail("generation 2 and 3 differ: gen2=" + _sha256Hex(second) +
+            " gen3=" + _sha256Hex(third));
+        return GenerationResult(false, "", "", "", 0);
+    }
+    return GenerationResult(true, stage2, stage3, _sha256Hex(second), second.length);
+}
+
 class RebuildResult {
     bool ok;
     String stage2;
@@ -412,79 +496,58 @@ class RebuildResult {
     int size;
 }
 
+String _validateBuildOutput(String label, String output, String compiler) {
+    if (output == "") { return ""; }
+    String bad = cliCheckOutput(output, true);
+    if (bad != "" || hostSameFile(output, compiler) > 0 || _isReleaseBinary(output)) {
+        return "invalid " + label + " output: " + output;
+    }
+    return "";
+}
+
+bool _writeExecutable(String output, List<int> data) {
+    byte[] bytes = new byte[data.length];
+    cliImageBytes(data, bytes);
+    String error = cliWriteFileMode(output, bytes, true, 493);
+    if (error != "") {
+        _fail(error);
+        return false;
+    }
+    return true;
+}
+
 RebuildResult _rebuild(mut Tool t, String compiler, String output) {
-    String target = _hostTargetName();
-    if (target == "") {
-        _fail("unsupported host target for self-hosting");
-        return RebuildResult(false, "", "", "", 0);
-    }
-    if (compiler == "") { compiler = _joinPath("bootstrap", _targetFileName(target)); }
-    if (hostFileKind(compiler) != 2) {
-        _fail("bootstrap compiler is missing or not executable: " + compiler);
-        return RebuildResult(false, "", "", "", 0);
-    }
-    String dirty = _dirtyBootstrapEnv();
-    if (dirty != "") {
-        _fail("refusing to rebuild with " + dirty + " set; use a clean environment");
-        return RebuildResult(false, "", "", "", 0);
-    }
+    CompilerChoice choice = _resolveCompiler(compiler);
+    if (!choice.ok) { return RebuildResult(false, "", "", "", 0); }
+    if (!_checkCleanEnv("rebuild")) { return RebuildResult(false, "", "", "", 0); }
     Manifest manifest = _readManifest("bootstrap");
     if (manifest.error != "") {
         _fail(manifest.error);
         return RebuildResult(false, "", "", "", 0);
     }
     // Keep both generations private until the comparison and manifest check pass.
-    if (output != "") {
-        String bad = cliCheckOutput(output, true);
-        if (bad != "" || hostSameFile(output, compiler) > 0) {
-            _fail("invalid rebuild output: " + output);
-            return RebuildResult(false, "", "", "", 0);
-        }
-    }
-    String stage2 = _workFile(t, "ql-stage2");
-    String stage3 = _workFile(t, "ql-stage3");
-    String source = "compiler/cli_dump.qiu";
-    List<String> args2 = ["emit-exe", source, "--target", target, "-o", stage2];
-    RunResult r1 = _run(t, compiler, args2);
-    if (r1.status != 0 || r1.out != "" || r1.err != "") {
-        _fail(_commandFailure("generation 2 (" + compiler + ")", r1));
+    String badOutput = _validateBuildOutput("rebuild", output, choice.path);
+    if (badOutput != "") {
+        _fail(badOutput);
         return RebuildResult(false, "", "", "", 0);
     }
-    List<String> args3 = ["emit-exe", source, "--target", target, "-o", stage3];
-    RunResult r2 = _run(t, stage2, args3);
-    if (r2.status != 0 || r2.out != "" || r2.err != "") {
-        _fail(_commandFailure("generation 3 (" + stage2 + ")", r2));
-        return RebuildResult(false, "", "", "", 0);
-    }
-    List<int> second = _readFileList(stage2);
-    List<int> third = _readFileList(stage3);
-    if (second.length == 0 || third.length == 0) {
-        _fail("cannot read generation 2/3 outputs");
-        return RebuildResult(false, "", "", "", 0);
-    }
-    if (!_sameBytes(second, third)) {
-        _fail("generation 2 and 3 differ: gen2=" + _sha256Hex(second) +
-            " gen3=" + _sha256Hex(third));
-        return RebuildResult(false, "", "", "", 0);
-    }
-    String hash = _sha256Hex(second);
-    String expected = manifest.hashes[_targetFileName(target)];
-    if (expected != hash) {
+    GenerationResult built = _buildGenerations(t, choice.path, choice.target);
+    if (!built.ok) { return RebuildResult(false, "", "", "", 0); }
+    String expected = manifest.hashes[_targetFileName(choice.target)];
+    if (expected != built.hash) {
         _fail("rebuilt compiler checksum differs from bootstrap manifest: expected " +
-            expected + ", got " + hash);
+            expected + ", got " + built.hash);
         return RebuildResult(false, "", "", "", 0);
     }
+    String stage2 = built.stage2;
     if (output != "") {
-        byte[] bytes = new byte[second.length];
-        cliImageBytes(second, bytes);
-        String error = cliWriteFileMode(output, bytes, true, 493);
-        if (error != "") {
-            _fail(error);
+        List<int> rebuilt = _readFileList(built.stage2);
+        if (!_writeExecutable(output, rebuilt)) {
             return RebuildResult(false, "", "", "", 0);
         }
         stage2 = output;
     }
-    return RebuildResult(true, stage2, stage3, hash, second.length);
+    return RebuildResult(true, stage2, built.stage3, built.hash, built.size);
 }
 
 class SuiteResult {
@@ -824,6 +887,30 @@ SuiteResult _runSuite(mut Tool t, String compiler) {
     return SuiteResult(true, counts.length, functions);
 }
 
+int _selfcheck(mut Tool t, ToolOptions options) {
+    CompilerChoice choice = _resolveCompiler(options.compiler);
+    if (!choice.ok) { return 1; }
+    if (!_checkCleanEnv("selfcheck")) { return 1; }
+    String badOutput = _validateBuildOutput("selfcheck", options.output, choice.path);
+    if (badOutput != "") {
+        _fail(badOutput);
+        return 1;
+    }
+    GenerationResult built = _buildGenerations(t, choice.path, choice.target);
+    if (!built.ok) { return 1; }
+    println("PASS generation 2 == generation 3 " + built.hash + " (" +
+        String(built.size) + " bytes)");
+    SuiteResult tests = _runSuite(t, built.stage2);
+    if (!tests.ok) { return 1; }
+    if (options.output != "") {
+        List<int> rebuilt = _readFileList(built.stage2);
+        if (!_writeExecutable(options.output, rebuilt)) { return 1; }
+        println("wrote " + options.output);
+    }
+    println("PASS selfcheck");
+    return 0;
+}
+
 int _execute(ToolOptions options) {
     if (options.command == "verify") {
         VerifyResult result = _verifyRelease(options.dir);
@@ -841,6 +928,11 @@ int _execute(ToolOptions options) {
     if (!tool.ok) {
         _fail("cannot create temporary work directory");
         return 1;
+    }
+    if (options.command == "selfcheck") {
+        int code = _selfcheck(tool, options);
+        _cleanup(tool);
+        return code;
     }
     if (options.command == "rebuild") {
         RebuildResult result = _rebuild(tool, options.compiler, options.output);

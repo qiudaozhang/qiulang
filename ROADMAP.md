@@ -111,7 +111,7 @@
 
 [发布工具](compiler/bootstrap_tool.qiu) 的 `_rebuild` 先比较第二代与第三代，再核对已发布的 `SHA256SUMS`。这个流程可以复现一个版本。开发时，即使新源码已经稳定自举，只要生成的字节发生变化，旧清单就会让命令失败。
 
-- [ ] **6.1 首个改动**　提取两代构建和逐字节比较的公共逻辑。新增候选命令 `ql-bootstrap selfcheck`，用上一版编译器构建当前源码，比较两代产物，随后用第二代执行现有测试套件。默认只写临时目录。保留 `verify`、`rebuild` 和 `all` 的发布校验语义。
+- [x] **6.1 首个改动**　提取两代构建和逐字节比较的公共逻辑（`_resolveCompiler` 统一宿主目标、默认引导编译器和可执行性检查，`_checkCleanEnv` 统一拒绝测试/故障注入变量，`_buildGenerations` 只把两代产物写入临时目录并逐字节比较）。新增候选命令 `ql-bootstrap selfcheck [--compiler 上一版编译器] [--out 输出路径]`：用上一版编译器构建当前源码，比较两代产物并显示新摘要，随后用第二代执行现有完整测试套件；不读取或要求 `SHA256SUMS` 匹配。默认只写临时目录；`--out` 可选保留第二代，仅在两代比较和完整测试都通过后原子写出，并拒绝覆盖发布引导产物或正在使用的编译器。`verify`、`rebuild` 和 `all` 保留原有发布校验语义。
 - [ ] **6.2 发布工具回归测试**　在独立临时目录中测试缺项、重复项、格式错误、校验值不一致和输出写入失败。检查退出状态、诊断、原有输出内容和临时文件清理。将这些用例加入秋浪测试驱动。
 - [ ] **6.3 三平台复验**　对同一源码版本分别记录宿主、引导版本、两代产物摘要和测试结果。先补齐本版 Linux 两个宿主的 `all`，后续发布沿用[容器复验步骤](bootstrap/README.md#linux-容器复验)。交叉生成结果和宿主实际运行结果分栏记录。
 
@@ -123,6 +123,11 @@
 | 修改 CLI 帮助文本，两代相同、套件通过、与旧清单不同 | 通过并显示新摘要 | `rebuild` 报告不匹配，保留原有 `--out` |
 | 两代产物不同 | 失败，报告两份摘要 | 失败，保留原有 `--out` |
 | 两代和清单一致，测试失败 | 失败，定位到用例 | `all` 失败 |
+
+6.1 验证记录（macOS arm64 宿主，使用已发布的 `bootstrap/ql-darwin-arm64`，摘要 `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88`）：
+
+- 未修改源码运行 `selfcheck --out <新路径>`：第二代 == 第三代 == 引导产物，完整测试套件通过，`--out` 产物与引导产物逐字节一致，耗时约 2 分 46 秒，退出后没有遗留临时工作目录。
+- 临时修改 CLI 帮助文本后运行 `selfcheck --out <已存在可执行文件>`：第二代 == 第三代，显示新摘要 `eb0f226e54aec4b8c0755a06b72acbf5d4ad25c8065ab437bc56bacb74b76730`，完整测试套件通过并原子替换输出；同一 `--out` 上运行 `rebuild` 报告与发布清单不匹配并保留原有输出字节。执行前后 `bootstrap/` 中的引导产物和 `SHA256SUMS` 摘要保持不变；验证后已恢复源码。
 
 ## 7. 构建性能与资源开销
 
@@ -146,6 +151,7 @@
 cp bootstrap/ql-darwin-arm64 ./ql          # 按宿主选择已发布引导二进制
 ./ql build compiler/bootstrap_tool.qiu -o ql-bootstrap
 ./ql-bootstrap verify
+./ql-bootstrap selfcheck                   # 当前源码开发自检（不核对发布清单）
 ./ql-bootstrap rebuild
 ./ql-bootstrap test --compiler ./ql
 ./ql-bootstrap all
