@@ -119,7 +119,26 @@ void testArraysAndBytes() {
     expectString("分数 " + 90 + true, "分数 90true", "string concat coercions");
 }
 
+String _label(int n) {
+    return "slot-" + n;
+}
+
+Entry _entry(int n) {
+    return Entry(Box(_label(n)), n);
+}
+
 void testClassesAndGenerics() {
+    int i = 0;
+    while (i < 12) {
+        Entry item = _entry(i);
+        Entry saved = item;
+        String label = _label(i);
+        item.name.value = "changed";
+        expectString(saved.name.value, label, "returned value survives replacement");
+        label = "different";
+        expectString(saved.name.value, "slot-" + i, "local copy keeps ownership");
+        i = i + 1;
+    }
     Entry first = Entry(Box("秋"), 1);
     Entry second = _update(first);
     expectString(first.name.value, "秋", "value copy preserves original");
@@ -219,7 +238,24 @@ void testSharedObjects() {
     expectInt(alias.right, 4, "shared alias observable fields");
 }
 
+String _chooseText(String first, String second, bool early) {
+    if (early) { return first; }
+    return second + first;
+}
+
+String _replaceText(String text) {
+    text = text + "!";
+    return text;
+}
+
 void testStringHelpers() {
+    String original = _label(42);
+    String chosen = _chooseText(original, _label(1), true);
+    expectString(_replaceText(original), "slot-42!", "parameter replacement");
+    original = "changed";
+    expectString(chosen, "slot-42", "returned parameter outlives caller replacement");
+    expectString(_chooseText(_label(1), _label(2), false), "slot-2slot-1", "temporary arguments");
+
     expectString(trim(" \t秋浪\r\n"), "秋浪", "trim ASCII whitespace");
     expectString(toUpper("QiuLang 123"), "QIULANG 123", "toUpper ASCII");
     expectString(toLower("QiuLang 123"), "qiulang 123", "toLower ASCII");

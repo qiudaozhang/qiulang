@@ -136,3 +136,73 @@ python3 -B benchmarks/allocations.py /path/to/verified --root "$src"
 [15f437e 的 GitHub Actions](https://github.com/qiudaozhang/qiulang/actions/runs/51908546487) 从构建引导工具开始到自检结束，Linux AMD64 用时约 17 分 39 秒、Linux ARM64 约 5 分 50 秒、macOS ARM64 约 7 分 03 秒。旧版 AMD64 编译器摘要与该次 CI 的第二代摘要相同。新版未更换发布引导文件，CI 初次构建工具及 seed 仍使用旧编译器。
 
 新版在同机 Linux 容器使用各自的开发版 `./tool selfcheck --compiler ./ql`，两代逐字节一致，完整套件通过。AMD64 在 Alpine 容器的临时目录中加 `--out /tmp/stage2`，用时 7 分 19.44 秒，`cmp ql /tmp/stage2` 通过。ARM64 使用本地 scratch 镜像和挂载的源码副本，含 Docker 启动共 2 分 53.20 秒。两个容器的文件系统、执行架构和计时范围有差异。上述耗时不包括从发布引导文件构建工具，不能与 GitHub 托管任务直接对比。
+
+[17131b3 的三平台 CI](https://github.com/qiudaozhang/qiulang/actions/runs/51912396997) 已全部通过。从构建引导工具到自检结束，Linux AMD64 用时 8 分 10 秒、Linux ARM64 用时 5 分 11 秒、macOS ARM64 用时 5 分 44 秒。此处不含排队时间。AMD64 的生成与比对约 267 秒，测试约 126 秒。托管机器的负载会变化，不能将两轮时间差完全归因于代码优化。
+
+## 引用计数对照
+
+按分配统计一节的方法，在同一台 macOS ARM64 机器上使用 `a88017c` 输入。查看 [7.5](slabs-darwin-arm64.csv) 和 [7.6](ownership-darwin-arm64.csv) 的 `retains` 列。两版所有样本的 `live` 和 `live_bytes` 都为零。
+
+| 命令 | 7.5 | 7.6 | 降幅 |
+| --- | ---: | ---: | ---: |
+| `check examples/hello.qiu` | 61,524 | 49,683 | 19.25% |
+| `check compiler/cli_dump.qiu` | 692,229,424 | 641,448,117 | 7.34% |
+| `test compiler/cli_test.qiu` | 700,844,395 | 649,490,136 | 7.33% |
+
+[专项程序](ownership.qiu) 在循环中构造含动态字符串的对象，返回后复制并替换原对象的字段，最后只读访问副本。用各版编译器分别执行以下命令。
+
+```sh
+/path/to/verified build benchmarks/ownership.qiu -o /tmp/ql-ownership
+QIU_MEMORY_TEST=profile /tmp/ql-ownership
+```
+
+每轮输出总和为 7890，分配 1,000 次，存活峰值为 1。旧版 retain 7,000 次，仅移交临时值槽位后为 4,000 次，加上只读字符串借用后为 3,000 次。新版的 macOS ARM64 和两个 Linux 目标结果一致。专项程序集中触发可消除的操作，实际编译工作负载仍包含大量集合和对象复制。
+
+同机关闭统计，依次用 7.5、7.6、7.6、7.5 执行 `check compiler/cli_dump.qiu`，分别为 22.90、21.83、21.72、21.42 秒。样本少且区间重叠，暂时只能确认引用计数减少，尚不能确认稳定的耗时改善。
+
+## 标注和作用域开销
+
+在同一台 macOS ARM64 机器上，使用「分配统计」中的固定源码目录 `a88017c`，分别用 7.6、7.7 编译器执行 `check compiler/cli_dump.qiu`。关闭统计，每轮先运行旧版，再运行新版，独立启动进程，用 Python `time.monotonic_ns()` 记录端到端耗时。此处是专项对照，五轮全部计入中位数。期间有其他本地自检任务，结果仅用于同机对比。
+
+| 指标 | 7.6 | 7.7 |
+| --- | ---: | ---: |
+| check 中位数 | 20.815 秒 | 0.584 秒 |
+| 成功分配次数 | 8,840,673 | 872,743 |
+| retain 次数 | 641,448,117 | 41,730,876 |
+| 存活请求峰值 | 81,880,625 B | 81,880,625 B |
+
+[五轮耗时](check-darwin-arm64.csv)与分配统计分开采集。两个编译器的 SHA-256 和各项计数见 [7.6](ownership-darwin-arm64.csv) 和 [7.7](annotations-darwin-arm64.csv)。对同一输入运行 `emit-ir`，完整输出逐字节一致，SHA-256 均为 `cc5be3fbec7d7340d4aae7d062b2b95bda70d8becc8ed8b830f6f77fc31cf7ad`。
+
+另外在临时源码副本中，于调用 `loadProgram`、`checkModules`、`buildIR`、`verifyProgramIR` 前分别打印一行，宿主进程记录连续两行到达的时间差。启用 profile 时，单次类型检查阶段约为 19.74 秒。改为按模块区间直接写入标注、函数体检查完成后再保存快照，并将 IR 校验作用域改成记录栈偏移后，该阶段约为 0.84 秒。复用模块前缀并跳过不含下划线的名称后约为 0.20 秒。分段数据用于定位热点，正式编译器不输出计时标记。
+
+macOS 使用仓库引导编译器构建的工具自检。Linux ARM64 和 AMD64 使用本地离线 Docker 容器，交叉生成开发版编译器和工具，再运行 `selfcheck --compiler ./cli_dump`。三个目标都通过两代比对、完整测试套件及目标文件和可执行文件确定性检查。Linux 结果不含发布引导编译器的初始构建时间。
+
+## PR 检查耗时
+
+使用同一台 Apple Silicon 机器、同一份含 7.6 和 7.7 优化的源码、同一套发布引导文件。在两个干净的临时副本上使用离线 Linux ARM64 容器逐条运行 [CI](../.github/workflows/ci.yml) 的编译和测试命令。每条命令各启动一次容器，单次实测包含容器启动，不含排队、检出和校验文件耗时。
+
+| 路径 | 分步耗时（秒） | 合计 |
+| --- | --- | ---: |
+| 完整自检 | 发布编译器构建工具 34.400，执行 selfcheck 49.330 | 83.730 秒 |
+| 代码 PR | 构建 seed 37.129，第二代 5.151，第三代 1.856，第二代构建工具 1.065，测试 3.123 | 48.324 秒 |
+
+PR 路径将测试工具的构建移到两代比对之后，用第二代编译器完成。两条路径都通过了 62 个测试、13 个示例、CLI、发布工具与三目标确定性检查。两代编译器的 SHA-256 均为 `3660ee6c3062e231d0844f2fd9e5e0da5a1fbf86ffca7ce5651746bf3fce863e`。主分支保留从发布编译器直接构建工具的验证。以上数据仅反映本地单平台耗时，GitHub 托管运行器需要单独测量。
+
+## 引导构建耗时
+
+7.9 将 CLI 的输出路径保护、原子写入和字节转换移到 [cli_output.qiu](../compiler/cli_output.qiu)，[bootstrap_tool.qiu](../compiler/bootstrap_tool.qiu) 与 CLI 共用同一份规则，但引导工具不再通过 `local.cli` 导入编译器前端和后端。主分支仍先用发布编译器构建引导工具，再由工具执行完整 `selfcheck`：发布编译器构建一次 seed，seed 生成第二代，第二代生成第三代并逐字节比较，随后运行完整测试套件。可信引导文件校验和 `bootstrap/` 内容检查保持不变。
+
+在同一台 Apple M4（macOS 26.7.3 arm64；Linux 为同机离线 `qiu-scratch:test` arm64 容器）上，使用同一组发布引导文件测量 7.8 与 7.9 源码的墙钟时间。各命令在仓库根目录独立启动，Linux 各步均包含容器启动；单轮数据受系统负载影响，仅用于同机对比。
+
+| 平台 | 步骤 | 7.8 | 7.9 |
+| --- | --- | ---: | ---: |
+| macOS arm64 | 发布编译器构建引导工具 | 35.1 秒 | 2.6 秒 |
+| macOS arm64 | 完整 `selfcheck`（seed、两代、测试套件） | 91.4 秒 | 96.2 秒 |
+| macOS arm64 | 从构建工具到自检完成 | 126.6 秒 | 98.9 秒 |
+| Linux arm64 容器 | 发布编译器构建引导工具 | 34.8 秒 | 2.2 秒 |
+| Linux arm64 容器 | 完整 `selfcheck` | 52.5 秒 | 47.0 秒 |
+| Linux arm64 容器 | 从构建工具到自检完成 | 87.3 秒 | 49.2 秒 |
+
+Linux 工具构建为两轮热身后样本：7.8 为 33.98、35.52 秒，7.9 为 2.19、2.28 秒。macOS arm64 单轮分阶段耗时（7.8 → 7.9，秒）：发布编译器生成 seed 41.8 → 45.4，seed 生成第二代 15.0 → 15.6，第二代生成第三代 7.7 → 7.8，完整测试套件 23.9 → 27.5。非工具构建阶段没有代码或流程变化，波动来自同机负载。
+
+7.9 的两代编译器逐字节一致：macOS arm64 SHA-256 为 `a304400bbe12689ae9fc512add30246f1c7e98692bacddf9075c305cfd48319c`（1,634,800 字节），Linux arm64 为 `f40495ab0857135a001a5fe97ce8e15c1e9cc2c5b06587ecc5edfa20745943a5`（1,622,504 字节），Linux amd64 为 `e319e0cadc1613d8bc483d07dd0b0064de8e472617ad44b6c36d477fd954a343`（2,232,456 字节）。三个宿主的完整 `selfcheck` 均通过 62 个测试、13 个示例、CLI、发布工具与三目标确定性检查，发布引导文件未被修改。

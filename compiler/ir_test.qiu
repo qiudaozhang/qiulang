@@ -215,6 +215,34 @@ void testVerifierRejectsMalformed() {
     c7.add(_ins("store", "", "", "", "", _args2("t1", "t2")));
     IrFunction bad7 = _func("bad7", "void", pnames, ptypes, pmut, c7);
     expect(verifyFunctionIR(p, bad7) != "", "store through read-only class rejected");
+
+    List<IrInstr> branches = [];
+    branches.add(_ins("const", "cond", "bool", "", "", _args1("true")));
+    branches.add(_ins("if", "", "", "", "", _args1("cond")));
+    branches.add(_ins("const", "inner", "int", "", "", _args1("1")));
+    branches.add(_ins("else", "", "", "", "", noNames));
+    branches.add(_ins("const", "inner", "int", "", "", _args1("2")));
+    branches.add(_ins("end", "", "", "", "", noNames));
+    IrFunction good = _func("branches", "void", noNames, noTypes, noMut, branches);
+    expectString(verifyFunctionIR(p, good), "", "sibling branches may reuse a name");
+    branches.add(_ins("print", "", "", "", "", _args1("inner")));
+    IrFunction escaped = _func("escaped", "void", noNames, noTypes, noMut, branches);
+    expect(verifyFunctionIR(p, escaped) != "", "branch slot unavailable after end");
+
+    List<IrInstr> nested = [];
+    nested.add(_ins("const", "cond", "bool", "", "", _args1("true")));
+    nested.add(_ins("string.literal", "s", "String", "", "", _args1("\"a\"")));
+    nested.add(_ins("string.retain", "owned", "String", "", "", _args1("s")));
+    nested.add(_ins("if", "", "", "", "", _args1("cond")));
+    List<IrInstr> wrong = nested;
+    wrong.add(_ins("temp.drop", "", "", "", "", noNames));
+    wrong.add(_ins("end", "", "", "", "", noNames));
+    IrFunction badDrop = _func("badDrop", "void", noNames, noTypes, noMut, wrong);
+    expect(verifyFunctionIR(p, badDrop) != "", "branch cannot pop a parent temporary");
+    nested.add(_ins("end", "", "", "", "", noNames));
+    nested.add(_ins("temp.drop", "", "", "", "", noNames));
+    IrFunction outerDrop = _func("outerDrop", "void", noNames, noTypes, noMut, nested);
+    expectString(verifyFunctionIR(p, outerDrop), "", "parent temporary survives branch");
 }
 
 void testReachabilityCallbacksAndErrors() {

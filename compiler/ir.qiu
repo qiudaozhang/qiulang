@@ -1962,8 +1962,8 @@ class _Slot {
 class _Scope {
     String kind;
     int guards;
-    List<String> names;
-    List<String> temps;
+    int nameBase;
+    int tempBase;
     bool returned;
     bool thenReturned;
 }
@@ -1989,12 +1989,6 @@ _Slot _noSlot() {
 _Slot _getSlot(Map<String, _Slot> slots, String name) {
     if (slots.containsKey(name)) { return slots[name]; }
     return _noSlot();
-}
-
-_Scope _noScope() {
-    List<String> names = [];
-    List<String> temps = [];
-    return _Scope("", 0, names, temps, false, false);
 }
 
 _Storage _noStorage() {
@@ -2152,11 +2146,12 @@ String _verifyCore(_Ver v, IrFunction d) {
         pi = pi + 1;
     }
     List<_Scope> stack = [];
-    List<String> initNames = [];
-    List<String> initTemps = [];
-    stack.add(_Scope("function", 0, initNames, initTemps, false, false));
+    // Frame copies carry only stack offsets. Appending a name or popping
+    // a temporary must not detach a growing list owned by a copied frame.
+    List<String> names = [];
+    List<String> tempNames = [];
+    stack.add(_Scope("function", 0, 0, 0, false, false));
     int drops = 0;
-    int temps = 0;
     String local = "";
     String sharedLocal = "";
     String ret = "";
@@ -2191,7 +2186,7 @@ String _verifyCore(_Ver v, IrFunction d) {
         if (ret.length > 0 && x.op != "temp.drop" && x.op != "guard.drop" && x.op != "return") {
             return _badIR(d, x);
         }
-        if (temps != 0) {
+        if (tempNames.length != 0) {
             if (x.op == "guard.drop" || x.op == "return" || x.op == "array.alloc.guarded"
                 || x.op == "string.guard" || x.op == "class.guard" || x.op == "shared.guard"
                 || x.op == "loop" || x.op == "while") {
@@ -2312,15 +2307,11 @@ String _verifyCore(_Ver v, IrFunction d) {
             out = "int";
             if (op == "string.isEmpty") { out = "bool"; }
         } else { if (op == "temp.drop") {
-            int n = scope.temps.length;
-            if (!_m0(x) || n == 0) { return _badIR(d, x); }
-            String tn = scope.temps[n - 1];
-            List<String> nt = scope.temps;
-            nt.remove(nt.length - 1);
-            scope.temps = nt;
-            stack[last] = scope;
+            int n = tempNames.length;
+            if (!_m0(x) || n <= scope.tempBase) { return _badIR(d, x); }
+            String tn = tempNames[n - 1];
+            tempNames.remove(n - 1);
             slots[tn] = _noSlot();
-            temps = temps - 1;
         } else { if (op == "array.alloc.guarded") {
             if (!_isArrayType(x.typ) || !_m1(x, slots, "int") || scope.kind == "loop") { return _badIR(d, x); }
             scope.guards = scope.guards + 1;
@@ -2456,35 +2447,29 @@ String _verifyCore(_Ver v, IrFunction d) {
             stack[last] = scope;
         } else { if (op == "if" || op == "unless") {
             if (!_m1(x, slots, "bool")) { return _badIR(d, x); }
-            List<String> nn = [];
-            List<String> nt = [];
-            stack.add(_Scope(op, 0, nn, nt, false, false));
+            stack.add(_Scope(op, 0, names.length, tempNames.length, false, false));
         } else { if (op == "loop") {
             if (!_m0(x)) { return _badIR(d, x); }
-            List<String> nn = [];
-            List<String> nt = [];
-            stack.add(_Scope("loop", 0, nn, nt, false, false));
+            stack.add(_Scope("loop", 0, names.length, tempNames.length, false, false));
         } else { if (op == "while") {
             if (scope.kind != "loop" || !_m1(x, slots, "bool")) { return _badIR(d, x); }
             scope.kind = "while";
             stack[last] = scope;
         } else { if (op == "else" || op == "end") {
-            if (scope.temps.length != 0 || !_m0(x) || stack.length == 1 || scope.kind == "loop") {
+            if (tempNames.length != scope.tempBase || !_m0(x) || stack.length == 1 || scope.kind == "loop") {
                 return _badIR(d, x);
             }
             if (!scope.returned && drops != scope.guards) { return _badIR(d, x); }
             drops = 0;
-            int k = 0;
-            while (k < scope.names.length) {
-                String nm = scope.names[k];
+            while (names.length > scope.nameBase) {
+                int k = names.length - 1;
+                String nm = names[k];
                 if (slots.containsKey(nm)) { slots.remove(nm); }
-                k = k + 1;
+                names.remove(k);
             }
             if (op == "else") {
                 if (scope.kind != "if") { return _badIR(d, x); }
-                List<String> nn = [];
-                List<String> nt = [];
-                stack[last] = _Scope("else", 0, nn, nt, false, scope.returned);
+                stack[last] = _Scope("else", 0, names.length, tempNames.length, false, scope.returned);
             } else {
                 bool childReturned = scope.returned;
                 bool childThen = scope.thenReturned;
@@ -2521,11 +2506,7 @@ String _verifyCore(_Ver v, IrFunction d) {
         if (x.dst.length > 0) {
             if (slots.containsKey(x.dst)) { return _badIR(d, x); }
             if (_temporary2(v, x.op, out)) {
-                List<String> nt = scope.temps;
-                nt.add(x.dst);
-                scope.temps = nt;
-                stack[last] = scope;
-                temps = temps + 1;
+                tempNames.add(x.dst);
             }
             _Slot res = _Slot(out, "", x.op == "collection.empty" || x.op == "class.local"
                 || x.op == "string.local.retain" || x.op == "local" || _isArrayType(out),
@@ -2541,17 +2522,13 @@ String _verifyCore(_Ver v, IrFunction d) {
                 res.generation = first.generation;
             }
             slots[x.dst] = res;
-            _Scope sc2 = stack[last];
-            List<String> ns = sc2.names;
-            ns.add(x.dst);
-            sc2.names = ns;
-            stack[last] = sc2;
+            names.add(x.dst);
         }
         xi = xi + 1;
     }
     bool finalReturned = stack[0].returned;
     if (params.length != 0 || local.length > 0 || sharedLocal.length > 0 || ret.length > 0
-        || taken.length > 0 || temps != 0 || stack.length != 1
+        || taken.length > 0 || tempNames.length != 0 || stack.length != 1
         || (!finalReturned && drops != stack[0].guards)
         || (d.ret != "void" && !finalReturned)) {
         return _posText(d.file, d.line, d.column) + ": invalid IR control flow";

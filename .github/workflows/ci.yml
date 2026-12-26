@@ -11,12 +11,59 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  pull-request:
+    if: github.event.repository.private == false && github.event_name == 'pull_request'
+    name: PR checks (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check bootstrap binaries
+        working-directory: bootstrap
+        run: shasum -a 256 -c SHA256SUMS
+      - name: Classify the merged changes
+        id: changes
+        shell: bash
+        run: |
+          # Compare the PR merge commit with its base parent. Treat both
+          # sides of renames as changes. Unknown paths require compilation.
+          if git diff --quiet --no-renames HEAD^1 HEAD -- . \
+            ':(top,exclude,literal)README.md' \
+            ':(top,exclude,literal)ROADMAP.md' \
+            ':(top,exclude,literal)bootstrap/README.md' \
+            ':(top,exclude,literal)benchmarks/README.md'; then
+            git diff --check HEAD^1 HEAD
+            echo 'docs=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'docs=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the current compiler
+        if: steps.changes.outputs.docs != 'true'
+        run: |
+          ./bootstrap/ql-linux-arm64 build compiler/seed.qiu -o ./ql-seed
+          ./ql-seed emit-exe compiler/cli_dump.qiu --target linux/arm64 -o ./ql-stage2
+      - name: Compare compiler generations
+        if: steps.changes.outputs.docs != 'true'
+        run: |
+          ./ql-stage2 emit-exe compiler/cli_dump.qiu --target linux/arm64 -o ./ql-stage3
+          cmp ./ql-stage2 ./ql-stage3
+      - name: Build the test driver and run the full suite
+        if: steps.changes.outputs.docs != 'true'
+        run: |
+          ./ql-stage2 build compiler/bootstrap_tool.qiu -o ./ql-bootstrap
+          ./ql-bootstrap test --compiler ./ql-stage2
+      - name: Check that bootstrap files are unchanged
+        run: git diff --exit-code HEAD -- bootstrap/
+
   selfcheck:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && github.event_name != 'pull_request'
     name: selfcheck (${{ matrix.host }})
     strategy:
       fail-fast: false

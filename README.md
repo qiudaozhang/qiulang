@@ -153,9 +153,9 @@ PASS testParseInt
 
 [链接](compiler/native_link.qiu) 消费 `NativeImage`，在秋浪中完成 Mach-O/ELF 布局、符号与重定位表、ADRP/ADD 与 PC 相对地址修补、节区/段/加载命令写出以及 macOS ad-hoc 签名。`darwin/arm64` 与 `linux/arm64` 的文本段（含对象和可执行文件）按 4 KiB 对齐，保证内部 ADRP/ADD 标签页相对寻址在链接后仍与分页边界一致。[sha256.qiu](compiler/sha256.qiu) 用纯秋浪实现 SHA-256（以 32 位算术和半字节查表轮函数适配无位运算的整数模型），用于可执行文件 UUID 和按 4 KiB 页的 CodeDirectory 摘要。[native_link.qiu](compiler/native_link.qiu) 覆盖 `darwin/arm64` 目标文件与可执行文件（`__PAGEZERO`/`__TEXT`/`__LINKEDIT`、`LC_MAIN`、`LC_LOAD_DYLINKER`、`LC_UUID`、`LC_CODE_SIGNATURE` 与 SuperBlob）以及 `linux/arm64`/`linux/amd64` 静态 ELF 可执行文件与可重定位目标文件（程序头/节头、`.rela.text` 重定位、符号表、GNU 栈标记与字符串地址修补）。`link_dump` 差分工具加载、检查、构建 IR 和机器码镜像后直接写出二进制产物。见[秋浪链接测试](compiler/link_test.qiu)、[Go 差分测试](legacy/go/link_rewrite_test.go) 和[差分输出工具](compiler/link_dump.qiu)。
 
-[CLI](compiler/cli.qiu) 复用已验证的词法、语法、检查、IR、机器码和链接模块，提供参数与选项校验、`check`、`emit-ir`、`emit-obj`、`emit-exe`、`build`、`run` 和 `test` 驱动、输出路径保护与临时文件原子替换、带源码摘录和关联位置的诊断输出，以及测试发现/分发、独立测试进程、日志缩进和汇总。[loader.qiu](compiler/loader.qiu) 复用统一加载规则（入口、本地模块、标准库隐式依赖、集合运行时、私有名称限定与 EOF 位置）。CLI 运行所需的宿主设施集中在 [std/host.qiu](std/host.qiu)：可执行文件路径与环境变量查询、宿主目标/进程号/退出状态、文件类型与同文件判断、目录/权限/重命名/删除操作，以及带参数和可选重定向的子进程启动与等待；秋浪的三个原生目标直接生成对应系统调用序列（Darwin `proc_info`/`lstat64`/`fork`，Linux `newfstatat`/`*at`/`clone`/`dup3` 及 x86-64 系统调用桥）；旧 Go 后端的逐字节对照测试保留在归档中。`--cache-dir`/`--cache-stats`、`cache` 子命令和 `emit-c` 属于旧 Go 工具链，相关实现和 C 头文件已归档到 [legacy/go](legacy/go/README.md)；秋浪 CLI 对缓存选项只做参数校验并执行完整检查，不读写缓存，也不生成 C。见[秋浪 CLI 测试](compiler/cli_test.qiu)、[宿主接口测试](legacy/go/native_host_test.go) 和[Go 差分测试](legacy/go/cli_rewrite_test.go)。
+[CLI](compiler/cli.qiu) 复用已验证的词法、语法、检查、IR、机器码和链接模块，并通过独立的 [cli_output.qiu](compiler/cli_output.qiu) 与引导工具共享输出路径保护、临时文件原子替换和字节转换规则；CLI 提供参数与选项校验、`check`、`emit-ir`、`emit-obj`、`emit-exe`、`build`、`run` 和 `test` 驱动、带源码摘录和关联位置的诊断输出，以及测试发现/分发、独立测试进程、日志缩进和汇总。[loader.qiu](compiler/loader.qiu) 复用统一加载规则（入口、本地模块、标准库隐式依赖、集合运行时、私有名称限定与 EOF 位置）。CLI 运行所需的宿主设施集中在 [std/host.qiu](std/host.qiu)：可执行文件路径与环境变量查询、宿主目标/进程号/退出状态、文件类型与同文件判断、目录/权限/重命名/删除操作，以及带参数和可选重定向的子进程启动与等待；秋浪的三个原生目标直接生成对应系统调用序列（Darwin `proc_info`/`lstat64`/`fork`，Linux `newfstatat`/`*at`/`clone`/`dup3` 及 x86-64 系统调用桥）；旧 Go 后端的逐字节对照测试保留在归档中。`--cache-dir`/`--cache-stats`、`cache` 子命令和 `emit-c` 属于旧 Go 工具链，相关实现和 C 头文件已归档到 [legacy/go](legacy/go/README.md)；秋浪 CLI 对缓存选项只做参数校验并执行完整检查，不读写缓存，也不生成 C。见[秋浪 CLI 测试](compiler/cli_test.qiu)、[宿主接口测试](legacy/go/native_host_test.go) 和[Go 差分测试](legacy/go/cli_rewrite_test.go)。
 
-第一代秋浪编译器由最后一版 Go 编译器从 `compiler/cli_dump.qiu` 生成，源码和 Go 工具链归档在 [legacy/go](legacy/go/README.md)。发布的可信引导二进制和校验值见 [bootstrap/README.md](bootstrap/README.md) 与 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，覆盖 `darwin/arm64`、`linux/arm64` 和 `linux/amd64`。[bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 用秋浪实现 `verify`、`manifest`、`selfcheck`、`rebuild`、`test` 和 `all`：固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>`，共用两代构建与逐字节比较逻辑，按命令核对发布校验值或输出当前源码的新摘要，再运行完整 Qiu 测试套件。`selfcheck` 面向日常开发，不要求匹配 `bootstrap/SHA256SUMS`，默认只写临时目录；`rebuild` 和 `all` 保留发布校验语义。本版已在 macOS arm64 宿主、Linux arm64 和 Linux amd64 容器中完成完整 `all` 复验，详见[三平台复验记录](bootstrap/README.md#三平台复验记录)。
+第一代秋浪编译器由最后一版 Go 编译器从 `compiler/cli_dump.qiu` 生成，源码和 Go 工具链归档在 [legacy/go](legacy/go/README.md)。发布的可信引导二进制和校验值见 [bootstrap/README.md](bootstrap/README.md) 与 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，覆盖 `darwin/arm64`、`linux/arm64` 和 `linux/amd64`。[bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 用秋浪实现 `verify`、`manifest`、`selfcheck`、`rebuild`、`test` 和 `all`：只依赖 [cli_output.qiu](compiler/cli_output.qiu)、SHA-256 和标准库，不加载编译器前端和后端；固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>`，共用两代构建与逐字节比较逻辑，按命令核对发布校验值或输出当前源码的新摘要，再运行完整 Qiu 测试套件。`selfcheck` 面向日常开发，不要求匹配 `bootstrap/SHA256SUMS`，默认只写临时目录；`rebuild` 和 `all` 保留发布校验语义。本版已在 macOS arm64 宿主、Linux arm64 和 Linux amd64 容器中完成完整 `all` 复验，详见[三平台复验记录](bootstrap/README.md#三平台复验记录)。
 
 ```sh
 cp bootstrap/ql-darwin-arm64 ./ql
@@ -501,7 +501,7 @@ void main() {
 
 ## 实现与边界
 
-秋浪编译器完全由秋浪源码实现：[cli_dump.qiu](compiler/cli_dump.qiu) 是入口，[lexer.qiu](compiler/lexer.qiu)、[parser.qiu](compiler/parser.qiu)、[checker.qiu](compiler/checker.qiu)、[ir.qiu](compiler/ir.qiu)、[native_codegen.qiu](compiler/native_codegen.qiu)、[native_link.qiu](compiler/native_link.qiu) 和 [cli.qiu](compiler/cli.qiu) 依次完成加载、检查、IR 构造与验证、可达性裁剪、机器码生成、链接和命令行驱动；[loader.qiu](compiler/loader.qiu) 读取仓库中的 `std/` 与 `runtime/` 源码。编译器不调用 Go、C 编译器、汇编器或系统链接器，也不需要下载第三方包。
+秋浪编译器完全由秋浪源码实现：[cli_dump.qiu](compiler/cli_dump.qiu) 是入口，[lexer.qiu](compiler/lexer.qiu)、[parser.qiu](compiler/parser.qiu)、[checker.qiu](compiler/checker.qiu)、[ir.qiu](compiler/ir.qiu)、[native_codegen.qiu](compiler/native_codegen.qiu)、[native_link.qiu](compiler/native_link.qiu)、[cli.qiu](compiler/cli.qiu) 和 [cli_output.qiu](compiler/cli_output.qiu) 依次完成加载、检查、IR 构造与验证、可达性裁剪、机器码生成、链接和命令行驱动；[loader.qiu](compiler/loader.qiu) 读取仓库中的 `std/` 与 `runtime/` 源码。编译器不调用 Go、C 编译器、汇编器或系统链接器，也不需要下载第三方包。
 
 程序先加载本次用户源码、本地模块、标准库依赖和按需集合运行时，再为每个函数实例生成并验证 IR，按 `main` 可达性裁剪，最后直接写出 Mach-O 或静态 ELF。macOS arm64、Linux arm64 和 Linux x86-64 使用同一套秋浪运行时与平台代码生成；宿主设施集中在 [std/host.qiu](std/host.qiu)，由原生后端直接生成系统调用序列。旧 Go 编译器、C 过渡实现、缓存和差分测试只作为归档保留在 [legacy/go](legacy/go/README.md)，不参与当前构建和测试。
 
@@ -511,7 +511,13 @@ void main() {
 
 ## 验证与测试
 
-推送到 `main` 或向 `main` 提交 PR 时，[CI](.github/workflows/ci.yml) 在 Linux amd64、Linux arm64 和 macOS arm64 上分别校验引导文件、构建工具并运行 `selfcheck`。开发中的源码允许生成与引导版本不同的编译器，但第二代和第三代必须逐字节一致。
+[CI](.github/workflows/ci.yml) 按触发事件选择检查范围。所有任务都校验三份引导文件，结束时检查 `bootstrap/` 中已跟踪的文件是否被修改。
+
+- 推送到 `main` 或手动运行 CI 时，Linux amd64、Linux arm64 和 macOS arm64 分别构建引导工具并运行完整 `selfcheck`。
+- 向 `main` 提交 PR 时，`PR checks (linux-arm64)` 用发布引导编译器构建 seed，再生成第二代编译器。第二代生成第三代并通过 `cmp` 逐字节比对后，用第二代构建测试工具并执行完整 `test` 套件。该任务会检查三目标产物的确定性，仅在 Linux arm64 上执行生成的程序。需要在合并前实测另两个平台时，可以在仓库对应分支上手动运行 CI。
+- 如果 PR 的合并结果相对目标分支只改动 `README.md`、`ROADMAP.md`、`bootstrap/README.md` 或 `benchmarks/README.md`，则额外运行 `git diff --check` 并跳过编译和测试。任何其他路径的变更都运行代码检查。
+
+开发中的源码允许生成与引导版本不同的编译器，但第二代和第三代必须逐字节一致。若分支保护要求 PR 检查通过，请将必需检查配置为 `PR checks (linux-arm64)`。
 
 [Benchmark](.github/workflows/benchmark.yml) 仅手动运行，使用 Linux amd64 上从当前源码构建的编译器。原始数据写入运行日志，汇总表显示在任务摘要中。两个工作流只在公开仓库中运行，不创建版本或上传构建产物。
 

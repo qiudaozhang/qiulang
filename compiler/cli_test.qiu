@@ -1,6 +1,7 @@
 import std.test;
 import std.strings;
 import local.cli;
+import local.cli_output;
 
 void _expectLine(String src, int line, int column, String wantText, int wantCaret) {
     byte[] bytes = new byte[src.byteLength];

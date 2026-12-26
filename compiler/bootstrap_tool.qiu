@@ -15,7 +15,7 @@ import std.files;
 import std.strings;
 import std.host;
 import local.sha256;
-import local.cli;
+import local.cli_output;
 
 String _hostTargetName() {
     int target = hostTarget();

@@ -236,7 +236,14 @@ class _Checker {
     Map<String, int> defining;
     Map<String, int> managed;
     List<String> nativeFunctions;
-    List<ModuleResult> results;
+    // One writable range per module. Publishing ModuleResult copies only
+    // at the end avoids detaching all node lists on every annotation.
+    List<String> privatePrefixes;
+    List<int> offsets;
+    List<String> nodeTypes;
+    List<String> nodeTargets;
+    List<String> nodeRoots;
+    List<int> nodeFlags;
     int runtimeModule;
     int depth;
     int module;
@@ -248,28 +255,21 @@ class _Checker {
     int stringReturnNode;
     _Diag diag;
     List<_BodyAnn> bodyAnns;
-    int currentBody;
+    _BodyAnn currentBody;
 }
 
 _Diag _noDiag() {
     return _Diag(false, -1, "", 0, 0, 0, "", false, -1, "", 0, 0, 0, "");
 }
 
-ModuleResult _newModuleResult(ModuleInput m) {
+_BodyAnn _newBodyAnn(int fi, int mi) {
+    List<int> nodes = [];
     List<String> types = [];
     List<String> targets = [];
     List<String> roots = [];
     List<int> flags = [];
-    int i = 0;
-    int n = m.program.nodes.length;
-    while (i < n) {
-        types.add("");
-        targets.add("");
-        roots.add("");
-        flags.add(0);
-        i = i + 1;
-    }
-    return ModuleResult(m.id, m.file, m.program, types, targets, roots, flags);
+    Map<String, int> index = {};
+    return _BodyAnn(fi, mi, nodes, types, targets, roots, flags, index);
 }
 
 _Checker _newChecker(List<ModuleInput> modules) {
@@ -288,10 +288,24 @@ _Checker _newChecker(List<ModuleInput> modules) {
     Map<String, int> defining = {};
     Map<String, int> managed = {};
     List<String> nativeFunctions = [];
-    List<ModuleResult> results = [];
+    List<String> privatePrefixes = [];
+    List<int> offsets = [];
+    List<String> nodeTypes = [];
+    List<String> nodeTargets = [];
+    List<String> nodeRoots = [];
+    List<int> nodeFlags = [];
     int i = 0;
     while (i < modules.length) {
-        results.add(_newModuleResult(modules[i]));
+        String prefix = modules[i].prefix;
+        if (prefix.length > 0) { privatePrefixes.add(prefix + "_"); }
+        offsets.add(nodeTypes.length);
+        int end = nodeTypes.length + modules[i].program.nodes.length;
+        while (nodeTypes.length < end) {
+            nodeTypes.add("");
+            nodeTargets.add("");
+            nodeRoots.add("");
+            nodeFlags.add(0);
+        }
         i = i + 1;
     }
     Map<String, String> env = {};
@@ -300,8 +314,9 @@ _Checker _newChecker(List<ModuleInput> modules) {
     List<_BodyAnn> bodyAnns = [];
     return _Checker(modules, classes, funcs, order, queue, checked,
         definedOrder, managedOrder, classTemplates, classMap, funcTemplates,
-        instances, defined, defining, managed, nativeFunctions, results, -1, 0,
-        0, env, "", -1, scopes, loans, -1, _noDiag(), bodyAnns, -1);
+        instances, defined, defining, managed, nativeFunctions, privatePrefixes, offsets,
+        nodeTypes, nodeTargets, nodeRoots, nodeFlags, -1, 0,
+        0, env, "", -1, scopes, loans, -1, _noDiag(), bodyAnns, _newBodyAnn(-1, -1));
 }
 
 int _flagReadonly() { return 1; }
@@ -370,13 +385,14 @@ String _modulePrefix(_Checker c, int mi) {
 }
 
 String _stripAllPrefixes(_Checker c, String s) {
+    // Every qualified private name contains an ASCII underscore.
+    int pos = 0;
+    while (pos < s.byteLength && s.byteAt(pos) != 95) { pos = pos + 1; }
+    if (pos == s.byteLength) { return s; }
     String out = s;
     int i = 0;
-    while (i < c.modules.length) {
-        String prefix = c.modules[i].prefix;
-        if (prefix.length > 0) {
-            out = _replaceAll(out, prefix + "_", "_");
-        }
+    while (i < c.privatePrefixes.length) {
+        out = _replaceAll(out, c.privatePrefixes[i], "_");
         i = i + 1;
     }
     return out;
@@ -514,56 +530,39 @@ void _failNodeRelated(mut _Checker c, int mi, int ni, int rmi, int rni, String m
 }
 
 void _annotate(mut _Checker c, int mi, int ni, _Value v, String target) {
-    if (mi < 0 || mi >= c.results.length || ni < 0) { return; }
-    ModuleResult r = c.results[mi];
-    if (ni >= r.types.length) { return; }
-    List<String> types = r.types;
-    List<String> targets = r.targets;
-    List<String> roots = r.roots;
-    List<int> flags = r.flags;
-    types[ni] = v.typ;
-    if (target.length > 0) { targets[ni] = target; }
-    roots[ni] = v.root;
+    if (mi < 0 || mi >= c.modules.length || ni < 0 ||
+        ni >= c.modules[mi].program.nodes.length) { return; }
+    int at = c.offsets[mi] + ni;
+    c.nodeTypes[at] = v.typ;
+    if (target.length > 0) { c.nodeTargets[at] = target; }
+    c.nodeRoots[at] = v.root;
     int f = 0;
     if (v.readonly) { f = f + _flagReadonly(); }
     if (v.isShared) { f = f + _flagShared(); }
     if (v.localBytes) { f = f + _flagLocalBytes(); }
-    flags[ni] = f;
-    r.types = types;
-    r.targets = targets;
-    r.roots = roots;
-    r.flags = flags;
-    c.results[mi] = r;
-    if (c.currentBody >= 0 && c.bodyAnns[c.currentBody].module == mi) {
-        _BodyAnn a = c.bodyAnns[c.currentBody];
-        Map<String, int> idx = a.index;
-        String key = String(ni);
-        int pos = -1;
-        if (idx.containsKey(key)) { pos = idx[key]; }
-        if (pos < 0) {
-            pos = a.nodes.length;
-            a.nodes.add(ni);
-            a.types.add(v.typ);
-            a.targets.add(target);
-            a.roots.add(v.root);
-            a.flags.add(f);
-            idx[key] = pos;
-        } else {
-            List<String> atypes = a.types;
-            List<String> atargets = a.targets;
-            List<String> aroots = a.roots;
-            List<int> aflags = a.flags;
-            atypes[pos] = v.typ;
-            if (target.length > 0) { atargets[pos] = target; }
-            aroots[pos] = v.root;
-            aflags[pos] = f;
-            a.types = atypes;
-            a.targets = atargets;
-            a.roots = aroots;
-            a.flags = aflags;
-        }
-        a.index = idx;
-        c.bodyAnns[c.currentBody] = a;
+    c.nodeFlags[at] = f;
+    if (c.currentBody.module == mi) {
+        _annotateBody(c.currentBody, ni, v, target, f);
+    }
+}
+
+// Generic instantiations share AST indices but own separate annotations.
+void _annotateBody(mut _BodyAnn a, int ni, _Value v, String target, int flags) {
+    String key = String(ni);
+    if (!a.index.containsKey(key)) {
+        int pos = a.nodes.length;
+        a.nodes.add(ni);
+        a.types.add(v.typ);
+        a.targets.add(target);
+        a.roots.add(v.root);
+        a.flags.add(flags);
+        a.index[key] = pos;
+    } else {
+        int pos = a.index[key];
+        a.types[pos] = v.typ;
+        if (target.length > 0) { a.targets[pos] = target; }
+        a.roots[pos] = v.root;
+        a.flags[pos] = flags;
     }
 }
 
@@ -2801,16 +2800,7 @@ void _checkFunctionBody(mut _Checker c, int fi) {
     c.scopes = [];
     c.loans = [];
     c.stringReturnNode = -1;
-    List<int> annNodes = [];
-    List<String> annTypes = [];
-    List<String> annTargets = [];
-    List<String> annRoots = [];
-    List<int> annFlags = [];
-    Map<String, int> annIndex = {};
-    _BodyAnn ann = _BodyAnn(fi, d.module, annNodes, annTypes, annTargets,
-        annRoots, annFlags, annIndex);
-    c.bodyAnns.add(ann);
-    c.currentBody = c.bodyAnns.length - 1;
+    c.currentBody = _newBodyAnn(fi, d.module);
     _pushScope(c);
     int i = 0;
     while (i < d.paramNames.length) {
@@ -2831,7 +2821,8 @@ void _checkFunctionBody(mut _Checker c, int fi) {
     }
     c.scopes = [];
     c.loans = [];
-    c.currentBody = -1;
+    c.bodyAnns.add(c.currentBody);
+    c.currentBody = _newBodyAnn(-1, -1);
 }
 
 void _checkQueue(mut _Checker c) {
@@ -2878,26 +2869,29 @@ CheckResult _errorResult(mut _Checker c) {
         _successProgram(c));
 }
 
-ModuleResult _finalizeModule(mut _Checker c, ModuleResult r) {
-    List<String> types = r.types;
-    List<String> targets = r.targets;
-    List<String> roots = r.roots;
-    int i = 0;
-    while (i < types.length) {
-        types[i] = _stripAllPrefixes(c, types[i]);
-        targets[i] = _stripAllPrefixes(c, targets[i]);
-        roots[i] = _stripAllPrefixes(c, roots[i]);
+ModuleResult _finalizeModule(mut _Checker c, int mi) {
+    ModuleInput m = c.modules[mi];
+    List<String> types = [];
+    List<String> targets = [];
+    List<String> roots = [];
+    List<int> flags = [];
+    int i = c.offsets[mi];
+    int end = i + m.program.nodes.length;
+    while (i < end) {
+        types.add(_stripAllPrefixes(c, c.nodeTypes[i]));
+        targets.add(_stripAllPrefixes(c, c.nodeTargets[i]));
+        roots.add(_stripAllPrefixes(c, c.nodeRoots[i]));
+        flags.add(c.nodeFlags[i]);
         i = i + 1;
     }
-    return ModuleResult(r.id, r.file, r.program, types, targets, roots, r.flags);
+    return ModuleResult(m.id, m.file, m.program, types, targets, roots, flags);
 }
 
 CheckedProgram _successProgram(mut _Checker c) {
     List<ModuleResult> mods = [];
     int i = 0;
-    while (i < c.results.length) {
-        ModuleResult mr = c.results[i];
-        mods.add(_finalizeModule(c, mr));
+    while (i < c.modules.length) {
+        mods.add(_finalizeModule(c, i));
         i = i + 1;
     }
     List<String> checked = [];

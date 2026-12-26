@@ -1,0 +1,143 @@
+// Output policy shared by the CLI and the bootstrap driver. Keep this
+// module independent of the compiler front end and native backends.
+import std.files;
+import std.host;
+import std.strings;
+
+String cliBaseName(String path) {
+    int slash = -1;
+    int i = 0;
+    while (i < path.byteLength) {
+        if (path.byteAt(i) == 47) { slash = i; }
+        i = i + 1;
+    }
+    if (slash < 0) { return path; }
+    return path.byteSlice(slash + 1, path.byteLength);
+}
+
+String cliDirName(String path) {
+    int slash = -1;
+    int i = 0;
+    while (i < path.byteLength) {
+        if (path.byteAt(i) == 47) { slash = i; }
+        i = i + 1;
+    }
+    if (slash < 0) { return "."; }
+    if (slash == 0) { return "/"; }
+    return path.byteSlice(0, slash);
+}
+
+String cliJoin(String dir, String rel) {
+    if (dir == "." || dir == "") { return rel; }
+    if (dir.byteAt(dir.byteLength - 1) == 47) { return dir + rel; }
+    return dir + "/" + rel;
+}
+
+// Go strconv.Quote for the path characters used in error messages.
+String cliQuote(String text) {
+    String out = "\"";
+    int i = 0;
+    while (i < text.byteLength) {
+        int c = text.byteAt(i);
+        if (c == 34) {
+            out = out + "\\\"";
+        } else {
+            if (c == 92) {
+                out = out + "\\\\";
+            } else {
+                if (c == 10) {
+                    out = out + "\\n";
+                } else {
+                    if (c == 9) {
+                        out = out + "\\t";
+                    } else {
+                        if (c == 13) {
+                            out = out + "\\r";
+                        } else {
+                            if (c < 32 || c == 127) {
+                                String hex = "0123456789abcdef";
+                                out = out + "\\x" + hex.byteSlice(c / 16, c / 16 + 1) + hex.byteSlice(c % 16, c % 16 + 1);
+                            } else {
+                                out = out + text.byteSlice(i, i + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+String cliCheckOutput(String out, bool executable) {
+    if (out == "" || endsWith(toLower(out), ".qiu")) {
+        return "无效输出路径 " + cliQuote(out);
+    }
+    int kind = hostFileKind(out);
+    if (kind > 0) {
+        bool allowed = (kind == 1 && !executable) || (kind == 2 && executable);
+        if (!allowed) { return "拒绝覆盖 " + out; }
+        String self = hostSelf();
+        if (hostSameFile(out, self) != 0) { return "拒绝覆盖 " + out; }
+    } else {
+        if (kind < 0) { return "无法检查输出路径 " + out; }
+    }
+    return "";
+}
+
+String cliTempBase() {
+    String dir = hostEnv("TMPDIR");
+    if (dir == "") { dir = "/tmp"; }
+    while (dir.byteLength > 1 && dir.byteAt(dir.byteLength - 1) == 47) {
+        dir = dir.byteSlice(0, dir.byteLength - 1);
+    }
+    return dir;
+}
+
+String cliMkdirUnique(String base, String prefix) {
+    String pid = String(hostPid());
+    int n = 0;
+    while (n < 256) {
+        String path = cliJoin(base, prefix + pid + "-" + String(n));
+        if (hostMkdir(path, 448) == 0) { return path; }
+        n = n + 1;
+    }
+    return "";
+}
+
+String cliWriteFileMode(String out, byte[] data, bool executable, int mode) {
+    String bad = cliCheckOutput(out, executable);
+    if (bad != "") { return bad; }
+    String dir = cliDirName(out);
+    String tmp = cliMkdirUnique(dir, ".qiu-");
+    if (tmp == "") { return "创建临时文件失败"; }
+    String bin = cliJoin(tmp, "program");
+    Result<bool> wrote = writeBytes(bin, data);
+    if (!wrote.ok) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        return "写入输出失败";
+    }
+    if (hostChmod(bin, mode) != 0) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        return "写入输出失败";
+    }
+    if (hostRename(bin, out) != 0) {
+        hostUnlink(bin);
+        hostRmdir(tmp);
+        return "写入输出失败";
+    }
+    hostRmdir(tmp);
+    return "";
+}
+
+// Copies a native linked image list into a caller-provided byte array.
+void cliImageBytes(List<int> data, mut byte[] out) {
+    int i = 0;
+    while (i < data.length) {
+        out[i] = data[i];
+        i = i + 1;
+    }
+}

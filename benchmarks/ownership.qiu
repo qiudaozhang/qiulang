@@ -1,0 +1,29 @@
+class Record {
+    String text;
+    int id;
+}
+
+String label(int n) {
+    return "slot-" + n;
+}
+
+Record make(int n) {
+    return Record(label(n), n);
+}
+
+int width(String text) {
+    return text.byteLength;
+}
+
+void main() {
+    int i = 0;
+    int total = 0;
+    while (i < 1000) {
+        Record item = make(i);
+        Record saved = item;
+        item.text = "updated";
+        total = total + width(saved.text);
+        i = i + 1;
+    }
+    println(total);
+}

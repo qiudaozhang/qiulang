@@ -260,16 +260,46 @@ int argBlockSize(NativeTypes t, IrFunction callee) {
     return n;
 }
 
+// Verified IR drops the newest temporary first and invalidates its name.
+// A direct local/return copy immediately followed by that drop can take
+// ownership of the producer's slot. No other use or call may intervene.
+String _moveTarget(List<IrInstr> code, int i, IrInstr producer) {
+    if (i + 2 >= code.length) { return ""; }
+    IrInstr copy = code[i + 1];
+    if (copy.op != "class.local" && copy.op != "class.return" &&
+        copy.op != "string.local.retain" && copy.op != "string.return.retain") {
+        return "";
+    }
+    if (copy.typ != producer.typ || copy.args.length != 1 ||
+        copy.args[0] != producer.dst || code[i + 2].op != "temp.drop") {
+        return "";
+    }
+    return copy.dst;
+}
+
 NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     List<NativePlannedInstr> instrs = [];
     List<NativeParamPlan> params = [];
     List<NativeSlot> slots = [];
     NativePlan plan = NativePlan(instrs, params, 0, 0, 0, 0, false, slots);
     String fkey = f.key;
+    // String arguments remain owned by the caller through the synchronous
+    // call. Only omit guard.drop when every non-temporary guard belongs
+    // to a parameter. Mutable aliases or replacements require ownership.
+    bool borrowStrings = f.code.length > 0 && f.code[0].op == "string.param.retain";
+    int mi = 0;
+    while (borrowStrings && mi < f.paramMut.length) {
+        if (f.paramMut[mi] != 0) { borrowStrings = false; }
+        mi = mi + 1;
+    }
     int maxArgs = 0;
     int ci = 0;
     while (ci < f.code.length) {
         IrInstr x = f.code[ci];
+        if (borrowStrings && (x.op == "string.replace" ||
+            (x.op != "string.param.retain" && nativeManualGuard(x.op)))) {
+            borrowStrings = false;
+        }
         if (x.op == "call") {
             int fi = findNativeFunc(p, x.callee);
             if (fi < 0) { return _planFail("native 调用目标 " + x.callee + " 缺少声明"); }
@@ -343,7 +373,8 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             }
         }
         pni.args = argIdx;
-        if (nativeManualGuard(x.op)) {
+        bool borrowed = borrowStrings && (x.op == "string.param.retain" || x.op == "guard.drop");
+        if (!borrowed && nativeManualGuard(x.op)) {
             next = _alignNative8(next);
             if (32 > 1048576 - next) {
                 return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
@@ -351,7 +382,11 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             pni.guardOff = next;
             next = next + 32;
         }
-        if (pni.guardOff < 0 && x.dst.length > 0 && nativeGenericTail(x.op) && _nativeTemporary(t, x.op, x.typ)) {
+        String moveTarget = "";
+        bool temporary = pni.guardOff < 0 && x.dst.length > 0 &&
+            nativeGenericTail(x.op) && _nativeTemporary(t, x.op, x.typ);
+        if (temporary) { moveTarget = _moveTarget(f.code, xi, x); }
+        if (temporary && moveTarget == "") {
             next = _alignNative8(next);
             if (32 > 1048576 - next) {
                 return _planFail("native 函数 " + fkey + " 栈帧超过 " + String(1048576) + " 字节");
@@ -442,9 +477,14 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             plan.slots.add(NativeSlot(x.typ, kind, off, sz));
             int didx = plan.slots.length - 1;
             pni.dst = didx;
-            slotMap[x.dst] = didx;
+            if (moveTarget != "") {
+                slotMap[moveTarget] = didx;
+                xi = xi + 2; // Keep the local guard or return that follows.
+            } else {
+                slotMap[x.dst] = didx;
+            }
         }
-        plan.instrs.add(pni);
+        if (!borrowed) { plan.instrs.add(pni); }
         xi = xi + 1;
     }
     plan.frame = _alignNative16(next);

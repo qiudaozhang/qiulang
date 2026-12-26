@@ -166,6 +166,11 @@ void testGenericsAndInstances() {
     expectString(r.program.checkedFunctions[0], "main", "main checked first");
     expectString(r.program.checkedFunctions[1], "id<int>", "int instance second");
     expectString(r.program.checkedFunctions[2], "id<String>", "string instance third");
+    CheckedFunction intBody = r.program.bodies[1];
+    CheckedFunction textBody = r.program.bodies[2];
+    expectInt(intBody.annNodes[0], textBody.annNodes[0], "instances share syntax");
+    expectString(intBody.annTypes[0], "int", "first instance retains its annotation");
+    expectString(textBody.annTypes[0], "String", "second instance has independent annotations");
     expectString(r.program.definedOrder[0], "Box<bool>", "box bool defined");
     expectInt(r.program.managedOrder.length, 1, "only String managed for Box<bool>");
     expectString(r.program.managedOrder[0], "String", "String managed");
@@ -298,6 +303,11 @@ void testModulesPrivacyAndErrors() {
     List<ModuleInput> modules = [mainMod, libMod];
     CheckResult ok = checkModules(modules);
     expect(ok.ok, "multi-module check: " + ok.message);
+    expectInt(ok.program.modules[0].types.length, mainMod.program.nodes.length, "entry node range");
+    expectInt(ok.program.modules[1].types.length, libMod.program.nodes.length, "library node range");
+    expect(ok.program.modules[0].targets.contains("publicFn"), "entry call annotation");
+    expect(ok.program.modules[1].targets.contains("_secret"), "private target display name");
+    expect(!ok.program.modules[0].targets.contains("_secret"), "module ranges isolated");
     expectInt(ok.program.checkedFunctions.length, 3, "three checked functions");
     expectString(ok.program.checkedFunctions[0], "main", "main first");
     expectString(ok.program.checkedFunctions[1], "publicFn", "public function second");
