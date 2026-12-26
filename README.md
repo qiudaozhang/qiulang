@@ -152,7 +152,7 @@ PASS testParseInt
 
 [CLI](compiler/cli.qiu) 复用已验证的词法、语法、检查、IR、机器码和链接模块，提供参数与选项校验、`check`、`emit-ir`、`emit-obj`、`emit-exe`、`build`、`run` 和 `test` 驱动、输出路径保护与临时文件原子替换、带源码摘录和关联位置的诊断输出，以及测试发现/分发、独立测试进程、日志缩进和汇总。[loader.qiu](compiler/loader.qiu) 复用统一加载规则（入口、本地模块、标准库隐式依赖、集合运行时、私有名称限定与 EOF 位置）。CLI 运行所需的宿主设施集中在 [std/host.qiu](std/host.qiu)：可执行文件路径与环境变量查询、宿主目标/进程号/退出状态、文件类型与同文件判断、目录/权限/重命名/删除操作，以及带参数和可选重定向的子进程启动与等待；秋浪的三个原生目标直接生成对应系统调用序列（Darwin `proc_info`/`lstat64`/`fork`，Linux `newfstatat`/`*at`/`clone`/`dup3` 及 x86-64 系统调用桥）；旧 Go 后端的逐字节对照测试保留在归档中。`--cache-dir`/`--cache-stats`、`cache` 子命令和 `emit-c` 属于旧 Go 工具链，相关实现和 C 头文件已归档到 [legacy/go](legacy/go/README.md)；秋浪 CLI 对缓存选项只做参数校验并执行完整检查，不读写缓存，也不生成 C。见[秋浪 CLI 测试](compiler/cli_test.qiu)、[宿主接口测试](legacy/go/native_host_test.go) 和[Go 差分测试](legacy/go/cli_rewrite_test.go)。
 
-第一代秋浪编译器由最后一版 Go 编译器从 `compiler/cli_dump.qiu` 生成，源码和 Go 工具链归档在 [legacy/go](legacy/go/README.md)。发布的可信引导二进制和校验值见 [bootstrap/README.md](bootstrap/README.md) 与 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，覆盖 `darwin/arm64`、`linux/arm64` 和 `linux/amd64`。[bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 用秋浪实现 `verify`、`manifest`、`selfcheck`、`rebuild`、`test` 和 `all`：固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>`，共用两代构建与逐字节比较逻辑，按命令核对发布校验值或输出当前源码的新摘要，再运行完整 Qiu 测试套件。`selfcheck` 面向日常开发，不要求匹配 `bootstrap/SHA256SUMS`，默认只写临时目录；`rebuild` 和 `all` 保留发布校验语义。本次在 macOS arm64 上复验自举和完整套件，在 Linux arm64/amd64 容器中复验 Unicode 测试发现，详见[引导说明](bootstrap/README.md)。
+第一代秋浪编译器由最后一版 Go 编译器从 `compiler/cli_dump.qiu` 生成，源码和 Go 工具链归档在 [legacy/go](legacy/go/README.md)。发布的可信引导二进制和校验值见 [bootstrap/README.md](bootstrap/README.md) 与 [bootstrap/SHA256SUMS](bootstrap/SHA256SUMS)，覆盖 `darwin/arm64`、`linux/arm64` 和 `linux/amd64`。[bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 用秋浪实现 `verify`、`manifest`、`selfcheck`、`rebuild`、`test` 和 `all`：固定相对输入 `compiler/cli_dump.qiu`、仓库根工作目录、显式 `--target <host>`，共用两代构建与逐字节比较逻辑，按命令核对发布校验值或输出当前源码的新摘要，再运行完整 Qiu 测试套件。`selfcheck` 面向日常开发，不要求匹配 `bootstrap/SHA256SUMS`，默认只写临时目录；`rebuild` 和 `all` 保留发布校验语义。本版已在 macOS arm64 宿主、Linux arm64 和 Linux amd64 容器中完成完整 `all` 复验，详见[三平台复验记录](bootstrap/README.md#三平台复验记录)。
 
 ```sh
 cp bootstrap/ql-darwin-arm64 ./ql
@@ -535,11 +535,13 @@ cp bootstrap/ql-darwin-arm64 ./ql
 
 ### 引导复验记录
 
-| 目标 | 验证环境 | 引导产物 SHA-256 |
-| --- | --- | --- |
-| `darwin/arm64` | macOS arm64 宿主直接运行 | `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` |
-| `linux/arm64` | Linux arm64 `qiu-scratch:test` 容器（测试发现） | `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` |
-| `linux/amd64` | Linux x86-64 `alpine:3.20` 容器（测试发现） | `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` |
+本版源码 `f677deb` 使用同一组已发布引导二进制在三平台完成完整 `all` 复验，详细记录见 [bootstrap/README.md 的三平台复验记录](bootstrap/README.md#三平台复验记录)。
+
+| 目标 | 复验宿主 | 引导版本 SHA-256 | 第二代 SHA-256 | 第三代 SHA-256 | 交叉生成（macOS arm64 宿主） | 宿主实际运行 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `darwin/arm64` | macOS arm64 宿主直接运行 | `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` | `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` | `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` | 与发布产物一致 | `selfcheck`、`all` 通过 |
+| `linux/arm64` | Linux arm64 `qiu-scratch:test` 容器（无 Go/C/libc） | `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` | `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` | `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` | 与发布产物一致 | `all` 通过（约 2 分 40 秒） |
+| `linux/amd64` | Linux x86-64 `alpine:3.20` 容器（无 Go/C 工具链，QEMU 模拟） | `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` | `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` | `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` | 与发布产物一致 | `all` 通过（约 10 分 54 秒） |
 
 Linux 容器中的工具和被测程序都是静态 ELF；Docker `/tmp` tmpfs 需要显式 `exec` 选项，完整复验命令见 [bootstrap/README.md](bootstrap/README.md)。
 

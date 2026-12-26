@@ -2,7 +2,7 @@
 
 目标是在没有 Go、C 编译器和 C 开发包的机器上，用已发布的 `ql` 编译秋浪应用、标准库和下一版 `ql`。优先保留简单语法、无追踪式 GC、快速构建和可预测的资源开销。以下阶段按验收结果推进，暂不承诺日期。
 
-阶段 1–5 已完成首次独立自举。下一步从[阶段 6](#6-日常开发与发布复验)开始，先让编译器改动可以独立验证，再按实测结果优化构建和多模块开发。阶段 6–8 是建议计划，未勾选的命令和功能尚未实现。
+阶段 1–6 已完成首次独立自举、日常开发自检、发布工具回归测试和三平台复验。下一步从[阶段 7](#7-构建性能与资源开销)开始，按实测结果优化构建和多模块开发。阶段 7–8 是建议计划，未勾选的命令和功能尚未实现。
 
 ## 当前进度
 
@@ -103,9 +103,9 @@
 
 首次验收结果（`ea8c797`）：`darwin/arm64`、`linux/arm64`、`linux/amd64` 的发布引导二进制均通过秋浪 `verify`，第二代和第三代逐字节一致且与对应 `SHA256SUMS` 一致；完整秋浪测试套件（11 个测试文件、62 个测试函数、13 个示例、CLI/诊断/输出保护和三目标产物检查）在 macOS arm64 宿主、Linux arm64 空白容器和 Linux amd64 容器中通过。首次引导来源固定为提交 `63f60f4` 的 Go 编译器与 `compiler/cli_dump.qiu`，归档源码和引导说明保留长期复验流程。
 
-### 最近一次复验（`78f3152`）
+### 修复与历史复验（`78f3152`）
 
-本次修复了 Unicode 测试发现、空参数处理、清单校验和输出替换。macOS arm64 上 `ql-bootstrap all` 通过，第二代、第三代和引导产物逐字节一致。三个目标分别由归档 Go 编译器、上一版和新版秋浪编译器生成，同一目标的产物一致。Linux arm64 和 amd64 容器已运行 Unicode 测试发现用例，仍需在两种 Linux 宿主上复验本版完整套件。
+本次修复了 Unicode 测试发现、空参数处理、清单校验和输出替换。macOS arm64 上 `ql-bootstrap all` 通过，第二代、第三代和引导产物逐字节一致。三个目标分别由归档 Go 编译器、上一版和新版秋浪编译器生成，同一目标的产物一致。当时的 Linux 容器复验仅覆盖 Unicode 测试发现，完整三平台记录见下方 6.3。
 
 ## 6. 日常开发与发布复验
 
@@ -113,7 +113,7 @@
 
 - [x] **6.1 首个改动**　提取两代构建和逐字节比较的公共逻辑（`_resolveCompiler` 统一宿主目标、默认引导编译器和可执行性检查，`_checkCleanEnv` 统一拒绝测试/故障注入变量，`_buildGenerations` 只把两代产物写入临时目录并逐字节比较）。新增候选命令 `ql-bootstrap selfcheck [--compiler 上一版编译器] [--out 输出路径]`：用上一版编译器构建当前源码，比较两代产物并显示新摘要，随后用第二代执行现有完整测试套件；不读取或要求 `SHA256SUMS` 匹配。默认只写临时目录；`--out` 可选保留第二代，仅在两代比较和完整测试都通过后原子写出，并拒绝覆盖发布引导产物或正在使用的编译器。`verify`、`rebuild` 和 `all` 保留原有发布校验语义。
 - [x] **6.2 发布工具回归测试**　在 [compiler/bootstrap_tool.qiu](compiler/bootstrap_tool.qiu) 增加 `_runReleaseToolChecks` 并接入 `_runSuite`（`test`、`selfcheck`、`all` 均执行）：在独立临时目录中用三个目标的模拟产物和 `SHA256SUMS` 覆盖清单缺项、产物缺失、重复项、格式错误、校验值不一致、`manifest` 写入失败（保留原有可执行输出）、`selfcheck`/`rebuild` 非法输出路径（保留已有文件或目录），并确认成功 `manifest` 重写后 `verify` 通过且 `.qiu-*` 临时目录已清理；另直接验证 `_newTool`/`_cleanup` 不遗留临时工作目录。每个用例核对退出状态、完整 stdout/stderr 诊断、原有输出内容和目录清理。
-- [ ] **6.3 三平台复验**　对同一源码版本分别记录宿主、引导版本、两代产物摘要和测试结果。先补齐本版 Linux 两个宿主的 `all`，后续发布沿用[容器复验步骤](bootstrap/README.md#linux-容器复验)。交叉生成结果和宿主实际运行结果分栏记录。
+- [x] **6.3 三平台复验**　对同一源码版本（`f677deb`，同一组 `bootstrap/` 引导文件和 `SHA256SUMS`）分别记录宿主、引导版本、第二代/第三代产物摘要和测试结果：[bootstrap/README.md](bootstrap/README.md#三平台复验记录) 与 [README.md](README.md#引导复验记录) 用独立列记录 macOS arm64 交叉生成结果和各宿主实际运行结果。macOS arm64 宿主以及 Linux arm64 `qiu-scratch:test`、Linux amd64 `alpine:3.20` 两个容器均完成完整 `all`（含完整测试套件、13 个示例、发布工具回归检查、三目标确定性检查和宿主产物实际运行）；交叉生成三个目标编译器与已发布引导产物逐字节一致。后续发布沿用[容器复验步骤](bootstrap/README.md#linux-容器复验)。
 
 **验收**　用同一份引导文件验证下表，执行前后 `bootstrap/` 内容保持不变。
 
@@ -130,6 +130,13 @@
 - 临时修改 CLI 帮助文本后运行 `selfcheck --out <已存在可执行文件>`：第二代 == 第三代，显示新摘要 `eb0f226e54aec4b8c0755a06b72acbf5d4ad25c8065ab437bc56bacb74b76730`，完整测试套件通过并原子替换输出；同一 `--out` 上运行 `rebuild` 报告与发布清单不匹配并保留原有输出字节。执行前后 `bootstrap/` 中的引导产物和 `SHA256SUMS` 摘要保持不变；验证后已恢复源码。
 
 6.2 验证记录（macOS arm64）：`ql-bootstrap test --compiler ./ql` 完整套件通过（约 1 分 24 秒），`ql-bootstrap selfcheck` 通过（约 2 分 38 秒，第二代 == 第三代 == 引导产物 `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88`，套件中 9 项发布工具检查全部通过，退出后无临时工作目录残留）。检查过程只使用独立临时目录，不修改 `bootstrap/` 中的发布产物和 `SHA256SUMS`。
+
+6.3 验证记录（源码 `f677deb`，同一组 `bootstrap/` 引导文件和 `SHA256SUMS`）：
+
+- 三平台完整 `all`：macOS arm64 宿主（约 3 分 12 秒）、Linux arm64 `qiu-scratch:test` 容器（约 2 分 40 秒）、Linux amd64 `alpine:3.20` 容器（QEMU 模拟约 10 分 54 秒）均通过；每个目标第二代 == 第三代 == 已发布引导产物，完整测试套件（含 9 项发布工具回归）、13 个示例、三目标确定性检查和宿主原生/静态 ELF 实际运行全部通过；执行前后 `bootstrap/` 中发布产物和 `SHA256SUMS` 不变。具体宿主、引导版本、两代摘要、交叉生成与宿主实际运行结果见 [三平台复验记录](bootstrap/README.md#三平台复验记录)。
+- 交叉生成：在 macOS arm64 宿主用 `bootstrap/ql-darwin-arm64 emit-exe compiler/cli_dump.qiu --target <target>` 生成的 `darwin/arm64`、`linux/arm64`、`linux/amd64` 编译器，摘要分别与三个已发布引导产物一致。
+- 场景 3（两代不同）：用临时伪编译器使两代返回不同字节，`selfcheck`、`rebuild`、`all` 均以状态 1 失败并报告 `gen2=1e0f477820f5c0283dd8d2d8e56a23f5bb03c1717b437fd5e0c159528d97b5bb gen3=11f999e7bfd273c894cea803746a68e3f4d99b121b9bc29b12fed30b2598e616`；`selfcheck` 和 `rebuild` 的原有 `--out` 内容保持不变，`all` 在清单校验后失败。
+- 场景 4（两代与清单一致、套件失败）：在独立临时工作树中临时改错 `tests/language_test.qiu` 一个断言，`selfcheck` 与 `all` 均完成两代比较并通过发布清单校验，随后在 `tests/language_test.qiu` 报告 `FAIL testArithmeticAndControl`（`intentional suite failure`）并以状态 1 失败；`selfcheck --out` 保留原有输出。验证后已清理临时工作树并恢复源码。
 
 ## 7. 构建性能与资源开销
 

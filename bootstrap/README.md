@@ -26,7 +26,7 @@
   ```
 
 - 校验值只能防止传输和存储损坏，不能替代首次信任。请把 `SHA256SUMS` 中的值与独立发布记录核对后再执行首次引导。
-- 可信引导二进制只用于启动链条。用上一版秋浪编译器生成下一代、下一代再生成第三代，两次都固定为相对输入 `compiler/cli_dump.qiu`、仓库根工作目录和显式 `--target <host>`；工具会逐字节比较第二代与第三代，并要求结果与 `SHA256SUMS` 中对应引导产物的校验值一致。本次在 macOS arm64 验证第二代、第三代和引导产物逐字节一致。
+- 可信引导二进制只用于启动链条。用上一版秋浪编译器生成下一代、下一代再生成第三代，两次都固定为相对输入 `compiler/cli_dump.qiu`、仓库根工作目录和显式 `--target <host>`；工具会逐字节比较第二代与第三代，并要求结果与 `SHA256SUMS` 中对应引导产物的校验值一致。本版在 macOS arm64、Linux arm64 和 Linux amd64 均验证第二代、第三代和引导产物逐字节一致。
 
 ## 重建与完整测试
 
@@ -90,7 +90,19 @@ docker run --rm --platform linux/amd64 -w /work \
   alpine:3.20 /tool all
 ```
 
-镜像可以替换为任一能运行静态 ELF 的空容器（`qiu-scratch:test` 是本地空 scratch 镜像）；工具和被测程序本身不依赖镜像中的 Go、libc 或 C 工具链。`bootstrap/ql-*` 本身由宿主的秋浪编译器生成测试工具后运行；提交 `ea8c797` 中 Linux arm64 的 `rebuild` 与 `test` 已在空 `qiu-scratch:test` 容器中通过，Linux amd64 的 `rebuild` 与 `test` 已在 `alpine:3.20` 容器中通过，本次更新在这两个容器中复验了 Unicode 测试发现，完整 `all` 在 macOS arm64 宿主运行。
+镜像可以替换为任一能运行静态 ELF 的空容器（`qiu-scratch:test` 是本地空 scratch 镜像）；工具和被测程序本身不依赖镜像中的 Go、libc 或 C 工具链。`bootstrap/ql-*` 本身由宿主的秋浪编译器生成测试工具后运行，然后由工具调用对应目标的已发布引导编译器完成 `all`。
+
+## 三平台复验记录
+
+本版源码（`f677deb`，编译器源码与 `78f3152` 一致）使用同一组已发布引导二进制和 `SHA256SUMS` 在三类宿主上执行完整 `all`。每个宿主的 `all` 均依次核对清单、用已发布引导编译器生成第二代和第三代、逐字节比较、核对发布摘要，再运行完整测试套件；执行期间 `bootstrap/` 内容保持不变。
+
+| 目标 | 复验宿主 | 引导版本（SHA-256） | 第二代 SHA-256 | 第三代 SHA-256 | 交叉生成结果（macOS arm64 宿主） | 宿主实际运行结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `darwin/arm64` | macOS arm64 宿主直接运行 | `ql-darwin-arm64` `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` | `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` | `2c79f2bbcfd374ac9501de01deb2e9c2de26644c0c68420205ad2cd408ee9c88` | 交叉生成 `darwin/arm64` 编译器摘要与发布产物一致 | `selfcheck` 通过（约 2 分 38 秒）；`all` 通过，含完整套件、13 个示例和宿主 `hello` 运行 |
+| `linux/arm64` | Linux arm64 `qiu-scratch:test` 容器（无 Go/C/libc） | `ql-linux-arm64` `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` | `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` | `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb` | macOS 交叉生成 `linux/arm64` 编译器摘要 `9f339e1f9320a4e76136c2ad0fae16b5e94fb014739e5b252f0249ed8e9b64eb`，与发布一致 | `all` 通过（约 2 分 40 秒）；容器内完整套件、13 个示例、三目标确定性检查和宿主静态 ELF 实际运行 |
+| `linux/amd64` | Linux x86-64 `alpine:3.20` 容器（无 Go/C 工具链，QEMU 模拟） | `ql-linux-amd64` `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` | `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` | `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f` | macOS 交叉生成 `linux/amd64` 编译器摘要 `745ed8adb0644e9fc500f603a7ea105a9c99c84ae203377137d9576b0d41b57f`，与发布一致 | `all` 通过（约 10 分 54 秒）；容器内完整套件、13 个示例、三目标确定性检查和宿主静态 ELF 实际运行 |
+
+交叉生成列的复现命令为 `./bootstrap/ql-darwin-arm64 emit-exe compiler/cli_dump.qiu --target <target> -o <临时路径>`；宿主实际运行列是在对应平台执行 `all`（macOS 直接运行，Linux 使用上面的容器命令）。本次 Linux 容器中的 `/tool` 由本版 `compiler/bootstrap_tool.qiu` 生成：`linux/arm64` 摘要 `960ce4a5f264d92cfbe52b64e4e0ceab020f0500df044685a327ce0ac28503c7`，`linux/amd64` 摘要 `725f7756385edd04869b013d0da0715782c44fd956fdfc8c859b8afc36699e4a`。
 
 维护者在更新引导二进制后运行：
 
