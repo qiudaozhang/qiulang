@@ -284,6 +284,7 @@ class NativeSlot {
     int kind;
     int off;
     int size;
+    int reg;
 }
 
 

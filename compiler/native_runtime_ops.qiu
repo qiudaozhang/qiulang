@@ -31,13 +31,9 @@ void emitNativeStringHelpers(mut Asm a, NativeRuntime rt) {
     asmStrImm(a, 3, 0, 8);
     asmStrImm(a, 4, 0, 16);
     asmCbz(a, 4, doneKeep);
-    asmSubImm(a, regSP(), regSP(), 16);
-    asmStrImm(a, 30, regSP(), 8);
     asmMovReg(a, 0, 4);
     asmMovImm(a, 1, 0);
-    asmBl(a, rt.retain);
-    asmLdrImm(a, 30, regSP(), 8);
-    asmAddImm(a, regSP(), regSP(), 16);
+    asmB(a, rt.retain);
     asmBind(a, doneKeep);
     asmRet(a);
 
@@ -160,98 +156,107 @@ void emitNativeStringHelpers(mut Asm a, NativeRuntime rt) {
 
     // appendInt(dst, prefix, signed value, line)
     asmBind(a, rt.appendInt);
-    int appendFrame = 128;
-    List<int> appendRegs = [19, 112, 20, 104, 21, 96, 22, 88, 23, 80, 24, 72, 25, 64, 26, 56, 27, 48];
-    asmSaveFrame(a, appendFrame, appendRegs, 120);
-    asmMovReg(a, 19, 0);
-    asmMovReg(a, 20, 1);
-    asmMovReg(a, 21, 2);
-    asmMovReg(a, 22, 3);
-    asmMovReg(a, 23, 21);
-    asmMovImm(a, 24, 0);
+    asmSubImm(a, regSP(), regSP(), 96);
+    asmStrImm(a, 30, regSP(), 80);
+    asmMovReg(a, 5, 0);
+    asmMovReg(a, 6, 1);
+    asmMovReg(a, 7, 2);
+    asmMovReg(a, 8, 3);
+    asmMovImm(a, 13, 0);
     int pos = asmNewLabel(a);
-    asmCmpImm(a, 23, 0);
+    asmCmpImm(a, 7, 0);
     asmBCond(a, condGE(), pos);
-    asmMovImm(a, 24, 1);
-    asmNegReg(a, 23, 23);
+    asmMovImm(a, 13, 1);
+    asmNegReg(a, 7, 7);
     asmBind(a, pos);
-    // Format decimal digits backwards into [SP+16, SP+48).
-    asmAddImm(a, 26, regSP(), 48);
-    asmMovReg(a, 25, 23);
-    asmMovImm(a, 27, 10);
+    // Format decimal digits backwards into [SP+32, SP+64).
+    asmAddImm(a, 9, regSP(), 64);
+    asmMovReg(a, 11, 7);
+    asmMovImm(a, 15, 10);
     int digits = asmNewLabel(a);
     asmBind(a, digits);
-    asmUdiv(a, 5, 25, 27);
-    asmMsub(a, 6, 5, 27, 25);
-    asmAddImm(a, 6, 6, 48);
-    asmSubImm(a, 26, 26, 1);
-    asmStrbImm(a, 6, 26, 0);
-    asmMovReg(a, 25, 5);
-    asmCbnz(a, 25, digits);
+    asmUdiv(a, 12, 11, 15);
+    asmMsub(a, 14, 12, 15, 11);
+    asmAddImm(a, 14, 14, 48);
+    asmSubImm(a, 9, 9, 1);
+    asmStrbImm(a, 14, 9, 0);
+    asmMovReg(a, 11, 12);
+    asmCbnz(a, 11, digits);
     int noSign = asmNewLabel(a);
-    asmCbz(a, 24, noSign);
-    asmSubImm(a, 26, 26, 1);
-    asmMovImm(a, 6, 45);
-    asmStrbImm(a, 6, 26, 0);
+    asmCbz(a, 13, noSign);
+    asmSubImm(a, 9, 9, 1);
+    asmMovImm(a, 14, 45);
+    asmStrbImm(a, 14, 9, 0);
     asmBind(a, noSign);
-    asmAddImm(a, 27, regSP(), 48);
-    asmSubReg(a, 27, 27, 26); // digit count including sign
-    asmMovImm(a, 5, pointerLimit());
-    asmSubImm(a, 5, 5, 8);
-    asmCmpReg(a, 27, 5);
+    asmAddImm(a, 10, regSP(), 64);
+    asmSubReg(a, 10, 10, 9);
+    asmMovImm(a, 11, pointerLimit());
+    asmSubImm(a, 11, 11, 8);
+    asmCmpReg(a, 10, 11);
     int okDigits = asmNewLabel(a);
     asmBCond(a, condLS(), okDigits);
-    asmJumpFail(a, rt, 22, "string too large");
+    asmJumpFail(a, rt, 8, "string too large");
     asmBind(a, okDigits);
-    asmSubReg(a, 5, 5, 27);
-    asmLdrImm(a, 24, 20, 8); // prefix length
-    asmCmpReg(a, 24, 5);
+    asmSubReg(a, 11, 11, 10);
+    asmLdrImm(a, 12, 6, 8); // prefix length
+    asmCmpReg(a, 12, 11);
     int okPrefix = asmNewLabel(a);
     asmBCond(a, condLS(), okPrefix);
-    asmJumpFail(a, rt, 22, "string too large");
+    asmJumpFail(a, rt, 8, "string too large");
     asmBind(a, okPrefix);
-    asmAddReg(a, 5, 24, 27);
-    asmMovReg(a, 0, 5);
-    asmMovReg(a, 1, 22);
+    asmAddReg(a, 11, 12, 10);
+    asmStrImm(a, 5, regSP(), 0);
+    asmStrImm(a, 6, regSP(), 8);
+    asmStrImm(a, 12, regSP(), 16);
+    asmStrImm(a, 9, regSP(), 24);
+    asmMovReg(a, 0, 11);
+    asmMovReg(a, 1, 8);
     asmBl(a, rt.stringAlloc);
-    asmMovReg(a, 23, 0); // owner
+    asmMovReg(a, 5, 0); // owner
+    asmLdrImm(a, 6, regSP(), 0);
+    asmLdrImm(a, 7, regSP(), 8);
+    asmLdrImm(a, 12, regSP(), 16);
+    asmLdrImm(a, 9, regSP(), 24);
+    asmAddImm(a, 10, regSP(), 64);
+    asmSubReg(a, 10, 10, 9);
     // Copy prefix.
-    asmMovImm(a, 6, 0);
-    asmLdrImm(a, 7, 20, 0);
-    asmAddImm(a, 8, 23, 8);
+    asmMovImm(a, 11, 0);
+    asmLdrImm(a, 13, 7, 0);
+    asmAddImm(a, 14, 5, 8);
     int loopP = asmNewLabel(a);
     int doneP = asmNewLabel(a);
     asmBind(a, loopP);
-    asmCmpReg(a, 6, 24);
+    asmCmpReg(a, 11, 12);
     asmBCond(a, condHS(), doneP);
-    asmAddReg(a, 5, 7, 6);
-    asmLdrbImm(a, 9, 5, 0);
-    asmAddReg(a, 10, 8, 6);
-    asmStrbImm(a, 9, 10, 0);
-    asmAddImm(a, 6, 6, 1);
+    asmAddReg(a, 15, 13, 11);
+    asmLdrbImm(a, 0, 15, 0);
+    asmAddReg(a, 17, 14, 11);
+    asmStrbImm(a, 0, 17, 0);
+    asmAddImm(a, 11, 11, 1);
     asmB(a, loopP);
     asmBind(a, doneP);
     // Copy digits after prefix.
-    asmAddReg(a, 8, 8, 24);
-    asmMovImm(a, 6, 0);
+    asmAddReg(a, 14, 14, 12);
+    asmMovImm(a, 11, 0);
     int loopD = asmNewLabel(a);
     int doneD = asmNewLabel(a);
     asmBind(a, loopD);
-    asmCmpReg(a, 6, 27);
+    asmCmpReg(a, 11, 10);
     asmBCond(a, condHS(), doneD);
-    asmAddReg(a, 5, 26, 6);
-    asmLdrbImm(a, 9, 5, 0);
-    asmAddReg(a, 10, 8, 6);
-    asmStrbImm(a, 9, 10, 0);
-    asmAddImm(a, 6, 6, 1);
+    asmAddReg(a, 15, 9, 11);
+    asmLdrbImm(a, 0, 15, 0);
+    asmAddReg(a, 17, 14, 11);
+    asmStrbImm(a, 0, 17, 0);
+    asmAddImm(a, 11, 11, 1);
     asmB(a, loopD);
     asmBind(a, doneD);
-    asmAddImm(a, 5, 23, 8);
-    asmStrImm(a, 5, 19, 0);
-    asmAddReg(a, 5, 24, 27);
-    asmStrImm(a, 5, 19, 8);
-    asmStrImm(a, 23, 19, 16);
-    asmRestoreFrame(a, appendFrame, appendRegs, 120);
+    asmAddImm(a, 0, 5, 8);
+    asmStrImm(a, 0, 6, 0);
+    asmAddReg(a, 0, 12, 10);
+    asmStrImm(a, 0, 6, 8);
+    asmStrImm(a, 5, 6, 16);
+    asmLdrImm(a, 30, regSP(), 80);
+    asmAddImm(a, regSP(), regSP(), 96);
     asmRet(a);
 
     // stringInt(dst, value, line): decimal conversion via appendInt.
@@ -547,24 +552,21 @@ void emitNativeStringHelpers(mut Asm a, NativeRuntime rt) {
 
     // stringSub(dst, str, first rune, end rune, line)
     asmBind(a, rt.stringSub);
-    int subFrame = 112;
-    List<int> subRegs = [19, 96, 20, 88, 21, 80, 22, 72, 23, 64, 24, 56, 25, 48, 26, 40, 27, 32];
-    asmSaveFrame(a, subFrame, subRegs, 104);
-    asmMovReg(a, 19, 0);
-    asmMovReg(a, 20, 1);
-    asmMovReg(a, 21, 2);
-    asmMovReg(a, 22, 3);
-    asmMovReg(a, 23, 4);
+    asmMovReg(a, 5, 0);
+    asmMovReg(a, 6, 1);
+    asmMovReg(a, 7, 2);
+    asmMovReg(a, 8, 3);
+    asmMovReg(a, 9, 4);
     int badRange = asmNewLabel(a);
-    asmCmpImm(a, 21, 0);
+    asmCmpImm(a, 7, 0);
     asmBCond(a, condLT(), badRange);
-    asmCmpReg(a, 21, 22);
+    asmCmpReg(a, 7, 8);
     asmBCond(a, condGT(), badRange);
-    asmLdrImm(a, 24, 20, 0);     // data
-    asmLdrImm(a, 25, 20, 8);     // len
-    asmStrImm(a, 31, regSP(), 0);  // i
-    asmStrImm(a, 31, regSP(), 8);  // pos
-    asmStrImm(a, 31, regSP(), 16); // start
+    asmLdrImm(a, 10, 6, 0);     // data
+    asmLdrImm(a, 11, 6, 8);     // len
+    asmMovImm(a, 12, 0);        // i
+    asmMovImm(a, 13, 0);        // pos
+    asmMovImm(a, 14, 0);        // start
     int subLoop = asmNewLabel(a);
     int boundary = asmNewLabel(a);
     int subSkip = asmNewLabel(a);
@@ -572,108 +574,105 @@ void emitNativeStringHelpers(mut Asm a, NativeRuntime rt) {
     int subFound = asmNewLabel(a);
     int subNoOwner = asmNewLabel(a);
     asmBind(a, subLoop);
-    asmLdrImm(a, 5, regSP(), 0);
-    asmCmpReg(a, 5, 25);
+    asmCmpReg(a, 12, 11);
     asmBCond(a, condHI(), badRange);
-    asmCmpReg(a, 5, 25);
+    asmCmpReg(a, 12, 11);
     asmBCond(a, condHS(), boundary);
-    asmAddReg(a, 6, 24, 5);
-    asmLdrbImm(a, 6, 6, 0);
-    asmMovImm(a, 7, 192);
-    asmAndReg(a, 6, 6, 7);
-    asmMovImm(a, 7, 128);
-    asmCmpReg(a, 6, 7);
+    asmAddReg(a, 0, 10, 12);
+    asmLdrbImm(a, 1, 0, 0);
+    asmMovImm(a, 2, 192);
+    asmAndReg(a, 1, 1, 2);
+    asmMovImm(a, 2, 128);
+    asmCmpReg(a, 1, 2);
     asmBCond(a, condEQ(), subSkip);
     asmBind(a, boundary);
-    asmLdrImm(a, 7, regSP(), 8);
-    asmCmpReg(a, 7, 21);
+    asmCmpReg(a, 13, 7);
     asmBCond(a, condNE(), notFirst);
-    asmStrImm(a, 5, regSP(), 16);
+    asmMovReg(a, 14, 12);
     asmBind(a, notFirst);
-    asmCmpReg(a, 7, 22);
+    asmCmpReg(a, 13, 8);
     asmBCond(a, condEQ(), subFound);
-    asmAddImm(a, 7, 7, 1);
-    asmStrImm(a, 7, regSP(), 8);
+    asmAddImm(a, 13, 13, 1);
     asmBind(a, subSkip);
-    asmAddImm(a, 5, 5, 1);
-    asmStrImm(a, 5, regSP(), 0);
+    asmAddImm(a, 12, 12, 1);
     asmB(a, subLoop);
     asmBind(a, subFound);
-    asmLdrImm(a, 8, regSP(), 16);
-    asmAddReg(a, 27, 24, 8); // data+start
-    asmSubReg(a, 7, 5, 8);   // len
-    asmLdrImm(a, 26, 20, 16);
-    asmCbz(a, 26, subNoOwner);
-    asmMovReg(a, 0, 26);
+    asmAddReg(a, 15, 10, 14);   // data+start
+    asmSubReg(a, 16, 12, 14);   // len
+    asmLdrImm(a, 17, 6, 16);
+    asmCbz(a, 17, subNoOwner);
+    asmSubImm(a, regSP(), regSP(), 16);
+    asmStrImm(a, 30, regSP(), 8);
+    asmMovReg(a, 0, 17);
     asmMovImm(a, 1, 0);
     asmBl(a, rt.retain);
+    asmLdrImm(a, 30, regSP(), 8);
+    asmAddImm(a, regSP(), regSP(), 16);
     asmBind(a, subNoOwner);
-    asmStrImm(a, 27, 19, 0);
-    asmStrImm(a, 7, 19, 8);
-    asmStrImm(a, 26, 19, 16);
-    asmRestoreFrame(a, subFrame, subRegs, 104);
+    asmStrImm(a, 15, 5, 0);
+    asmStrImm(a, 16, 5, 8);
+    asmStrImm(a, 17, 5, 16);
     asmRet(a);
     asmBind(a, badRange);
-    asmJumpFail(a, rt, 23, "invalid substring range");
+    asmJumpFail(a, rt, 9, "invalid substring range");
 
     // stringByteSlice(dst, str, start byte, end byte, line)
     asmBind(a, rt.stringByteSlice);
-    int sliceFrame = 96;
-    List<int> sliceRegs = [19, 80, 20, 72, 21, 64, 22, 56, 23, 48, 24, 40, 25, 32, 26, 24, 27, 16];
-    asmSaveFrame(a, sliceFrame, sliceRegs, 88);
-    asmMovReg(a, 19, 0);
-    asmMovReg(a, 20, 1);
-    asmMovReg(a, 21, 2);
-    asmMovReg(a, 22, 3);
-    asmMovReg(a, 23, 4);
+    asmMovReg(a, 5, 0);
+    asmMovReg(a, 6, 1);
+    asmMovReg(a, 7, 2);
+    asmMovReg(a, 8, 3);
+    asmMovReg(a, 9, 4);
     int invalid = asmNewLabel(a);
-    asmCmpImm(a, 21, 0);
+    asmCmpImm(a, 7, 0);
     asmBCond(a, condLT(), invalid);
-    asmCmpReg(a, 21, 22);
+    asmCmpReg(a, 7, 8);
     asmBCond(a, condGT(), invalid);
-    asmLdrImm(a, 24, 20, 8);
-    asmCmpReg(a, 22, 24);
+    asmLdrImm(a, 10, 6, 8);     // byte length
+    asmCmpReg(a, 8, 10);
     asmBCond(a, condHI(), invalid);
-    asmLdrImm(a, 25, 20, 0);
-    asmMovImm(a, 26, 192);
-    // start boundary when start<len
+    asmLdrImm(a, 11, 6, 0);     // data
     int checkStart = asmNewLabel(a);
-    asmCmpReg(a, 21, 24);
+    asmCmpReg(a, 7, 10);
     asmBCond(a, condHS(), checkStart);
-    asmAddReg(a, 5, 25, 21);
-    asmLdrbImm(a, 6, 5, 0);
-    asmAndReg(a, 6, 6, 26);
-    asmMovImm(a, 7, 128);
-    asmCmpReg(a, 6, 7);
+    asmAddReg(a, 0, 11, 7);
+    asmLdrbImm(a, 1, 0, 0);
+    asmMovImm(a, 2, 192);
+    asmAndReg(a, 1, 1, 2);
+    asmMovImm(a, 2, 128);
+    asmCmpReg(a, 1, 2);
     asmBCond(a, condEQ(), invalid);
     asmBind(a, checkStart);
     int checkEnd = asmNewLabel(a);
-    asmCmpReg(a, 22, 24);
+    asmCmpReg(a, 8, 10);
     asmBCond(a, condHS(), checkEnd);
-    asmAddReg(a, 5, 25, 22);
-    asmLdrbImm(a, 6, 5, 0);
-    asmAndReg(a, 6, 6, 26);
-    asmMovImm(a, 7, 128);
-    asmCmpReg(a, 6, 7);
+    asmAddReg(a, 0, 11, 8);
+    asmLdrbImm(a, 1, 0, 0);
+    asmMovImm(a, 2, 192);
+    asmAndReg(a, 1, 1, 2);
+    asmMovImm(a, 2, 128);
+    asmCmpReg(a, 1, 2);
     asmBCond(a, condEQ(), invalid);
     asmBind(a, checkEnd);
-    asmAddReg(a, 26, 25, 21);
-    asmSubReg(a, 27, 22, 21);
-    asmLdrImm(a, 10, 20, 16);
+    asmAddReg(a, 15, 11, 7);
+    asmSubReg(a, 16, 8, 7);
+    asmLdrImm(a, 17, 6, 16);
     int sliceNoOwner = asmNewLabel(a);
-    asmCbz(a, 10, sliceNoOwner);
-    asmMovReg(a, 0, 10);
+    asmCbz(a, 17, sliceNoOwner);
+    asmSubImm(a, regSP(), regSP(), 16);
+    asmStrImm(a, 30, regSP(), 8);
+    asmMovReg(a, 0, 17);
     asmMovImm(a, 1, 0);
     asmBl(a, rt.retain);
+    asmLdrImm(a, 30, regSP(), 8);
+    asmAddImm(a, regSP(), regSP(), 16);
     asmBind(a, sliceNoOwner);
-    asmLdrImm(a, 10, 20, 16);
-    asmStrImm(a, 26, 19, 0);
-    asmStrImm(a, 27, 19, 8);
-    asmStrImm(a, 10, 19, 16);
-    asmRestoreFrame(a, sliceFrame, sliceRegs, 88);
+    asmStrImm(a, 15, 5, 0);
+    asmStrImm(a, 16, 5, 8);
+    asmStrImm(a, 17, 5, 16);
     asmRet(a);
     asmBind(a, invalid);
-    asmJumpFail(a, rt, 23, "invalid UTF-8 slice");
+    asmJumpFail(a, rt, 9, "invalid UTF-8 slice");
 }
 
 void emitNativeArrayHelpers(mut Asm a, NativeRuntime rt) {

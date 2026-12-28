@@ -411,25 +411,40 @@ void _emitNativeGuardHelpers(mut Asm a, NativeRuntime rt) {
     asmStrImm(a, 0, 28, stateGuardTop());
     asmRet(a);
 
-    // popGuard(): pop the most recent cleanup record.
+    // popGuard(): pop the most recent cleanup record. Stack-owned guards
+    // (refs == 0) take a small frame-free path; shared-box guards keep the
+    // general reference-counted path.
     asmBind(a, rt.popGuard);
-    asmSaveFrame(a, 48, _rtRegs4(), 40);
-    int bad = asmNewLabel(a);
+    int fastBad = asmNewLabel(a);
+    int fastFree = asmNewLabel(a);
+    int slow = asmNewLabel(a);
     int done = asmNewLabel(a);
-    int noRefs = asmNewLabel(a);
     int freePtr = asmNewLabel(a);
-    asmLdrImm(a, 19, 28, stateGuardTop());
-    asmCbz(a, 19, bad);
-    asmLdrImm(a, 0, 19, 0);
-    asmStrImm(a, 0, 28, stateGuardTop());
+    asmLdrImm(a, 4, 28, stateGuardTop());
+    asmCbz(a, 4, fastBad);
+    asmLdrImm(a, 5, 4, 0);
+    asmStrImm(a, 5, 28, stateGuardTop());
+    asmLdrImm(a, 6, 4, 16);
+    asmCbnz(a, 6, slow);
+    asmLdrImm(a, 7, 4, 24);
+    asmCbz(a, 7, fastFree);
+    asmLdrImm(a, 0, 4, 8);
+    asmBr(a, 7);
+    asmBind(a, fastBad);
+    asmMovImm(a, 0, 1);
+    asmB(a, rt.sysExit);
+    asmBind(a, fastFree);
+    asmLdrImm(a, 0, 4, 8);
+    asmB(a, rt.dealloc);
+    asmBind(a, slow);
+    asmSaveFrame(a, 48, _rtRegs4(), 40);
+    asmMovReg(a, 19, 4);
     asmLdrImm(a, 20, 19, 8);
     asmLdrImm(a, 21, 19, 16);
-    asmCbz(a, 21, noRefs);
     asmLdrImm(a, 1, 21, 0);
     asmSubImm(a, 1, 1, 1);
     asmStrImm(a, 1, 21, 0);
     asmCbnz(a, 1, done);
-    asmBind(a, noRefs);
     asmLdrImm(a, 22, 19, 24);
     asmCbz(a, 22, freePtr);
     asmMovReg(a, 0, 20);
@@ -440,9 +455,6 @@ void _emitNativeGuardHelpers(mut Asm a, NativeRuntime rt) {
     asmMovReg(a, 0, 20);
     asmBl(a, rt.dealloc);
     asmB(a, done);
-    asmBind(a, bad);
-    asmMovImm(a, 0, 1);
-    asmBl(a, rt.sysExit);
     asmBind(a, done);
     asmRestoreFrame(a, 48, _rtRegs4(), 40);
     asmRet(a);

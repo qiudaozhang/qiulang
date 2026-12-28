@@ -257,6 +257,13 @@ void _armLdrbImm(mut Asm a, int rt, int rn, int offset) {
     a.words.add(word);
 }
 
+void _armLdp(mut Asm a, int rt, int rt2, int rn, int offset) {
+    int imm = offset / 8;
+    int word = bor(2839543808, bor(shl(imm, 15),
+        bor(shl(rt2, 10), bor(shl(rn, 5), rt))));
+    a.words.add(word);
+}
+
 void _armLslImm(mut Asm a, int rd, int rn, int shift) {
     if (shift == 0) {
         _armMovReg(a, rd, rn);
@@ -876,6 +883,15 @@ void asmLdrbImm(mut Asm a, int rt, int rn, int offset) {
     }
 }
 
+void asmLdp(mut Asm a, int rt, int rt2, int rn, int offset) {
+    if (a.kind == kindArm()) {
+        _armLdp(a, rt, rt2, rn, offset);
+    } else {
+        x86LdrImm(a, rt, rn, offset);
+        x86LdrImm(a, rt2, rn, offset + 8);
+    }
+}
+
 void asmAndReg(mut Asm a, int rd, int rn, int rm) {
     if (a.kind == kindArm()) {
         _armAndReg(a, rd, rn, rm);
@@ -937,6 +953,14 @@ void asmBlr(mut Asm a, int rn) {
         _armBlr(a, rn);
     } else {
         x86Blr(a, rn);
+    }
+}
+
+void asmBr(mut Asm a, int rn) {
+    if (a.kind == kindArm()) {
+        _armBr(a, rn);
+    } else {
+        x86Br(a, rn);
     }
 }
 

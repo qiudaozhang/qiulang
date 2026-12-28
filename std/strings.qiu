@@ -5,8 +5,18 @@ bool _space(int c) {
 String trim(String s) {
     int left = 0;
     int right = s.byteLength;
-    while (left < right && _space(s.byteAt(left))) { left = left + 1; }
-    while (right > left && _space(s.byteAt(right - 1))) { right = right - 1; }
+    bool leading = true;
+    while (leading && left < right) {
+        int c = s.byteAt(left);
+        if (c == 32 || (c >= 9 && c <= 13)) { left = left + 1; }
+        else { leading = false; }
+    }
+    bool trailing = true;
+    while (trailing && right > left) {
+        int c = s.byteAt(right - 1);
+        if (c == 32 || (c >= 9 && c <= 13)) { right = right - 1; }
+        else { trailing = false; }
+    }
     return s.byteSlice(left, right);
 }
 

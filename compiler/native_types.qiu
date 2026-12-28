@@ -368,59 +368,121 @@ String emitClass(NativeTypes t, mut Asm a, String name) {
 
     // retain_Class(addr): retain managed fields without copying.
     asmBind(a, t.retainLabel[name]);
-    bool needsRetain = false;
+    int retainCount = 0;
+    int retainOff = 0;
+    String retainTyp = "";
     int i = 0;
+    int fldOff = 0;
     while (i < c.fieldTypes.length) {
-        if (managedType(t, c.fieldTypes[i])) { needsRetain = true; }
+        String ftyp = c.fieldTypes[i];
+        if (managedType(t, ftyp)) {
+            if (retainCount == 0) { retainOff = fldOff; retainTyp = ftyp; }
+            retainCount = retainCount + 1;
+        }
+        int sz0 = layout(t, ftyp);
+        if (sz0 > 0) { fldOff = fldOff + sz0; }
         i = i + 1;
     }
-    if (needsRetain) {
-        asmSubImm(a, regSP(), regSP(), 16);
-        asmStrImm(a, 30, regSP(), 8);
-        asmStrImm(a, 19, regSP(), 0);
-        asmMovReg(a, 19, 0);
-        emitRetainManaged(t, a, 19, name);
-        asmLdrImm(a, 19, regSP(), 0);
-        asmLdrImm(a, 30, regSP(), 8);
-        asmAddImm(a, regSP(), regSP(), 16);
+    if (retainCount == 0) {
+        asmRet(a);
+    } else {
+        if (retainCount == 1 && retainTyp == "String") {
+            if (retainOff > 0) { asmAddImmWide(a, 0, 0, retainOff); }
+            asmLdrImm(a, 1, 0, 16);
+            int doneR = asmNewLabel(a);
+            asmCbz(a, 1, doneR);
+            asmMovReg(a, 0, 1);
+            asmMovImm(a, 1, 0);
+            asmB(a, t.rt.retain);
+            asmBind(a, doneR);
+            asmRet(a);
+        } else {
+            if (retainCount == 1 && isNativeContainer(retainTyp)) {
+                if (retainOff > 0) { asmAddImmWide(a, 0, 0, retainOff); }
+                asmLdrImm(a, 1, 0, 0);
+                int doneC = asmNewLabel(a);
+                asmCbz(a, 1, doneC);
+                asmMovReg(a, 0, 1);
+                asmMovImm(a, 1, 0);
+                asmB(a, t.rt.retain);
+                asmBind(a, doneC);
+                asmRet(a);
+            } else {
+                if (retainCount == 1 && isClass(t, retainTyp)) {
+                    if (retainOff > 0) { asmAddImmWide(a, 0, 0, retainOff); }
+                    if (!t.retainLabel.containsKey(retainTyp)) { return "native 缺少类 " + retainTyp; }
+                    asmB(a, t.retainLabel[retainTyp]);
+                } else {
+                    asmSubImm(a, regSP(), regSP(), 16);
+                    asmStrImm(a, 30, regSP(), 8);
+                    asmStrImm(a, 19, regSP(), 0);
+                    asmMovReg(a, 19, 0);
+                    emitRetainManaged(t, a, 19, name);
+                    asmLdrImm(a, 19, regSP(), 0);
+                    asmLdrImm(a, 30, regSP(), 8);
+                    asmAddImm(a, regSP(), regSP(), 16);
+                    asmRet(a);
+                }
+            }
+        }
     }
-    asmRet(a);
 
     // drop_Class(addr): drop managed fields.
     asmBind(a, t.dropLabel[name]);
-    bool mustDrop = false;
+    int dropCount = 0;
+    int dropOff = 0;
+    String dropTyp = "";
     i = 0;
+    fldOff = 0;
     while (i < c.fieldTypes.length) {
-        if (needsDrop(t, c.fieldTypes[i])) { mustDrop = true; }
+        String ftyp = c.fieldTypes[i];
+        if (needsDrop(t, ftyp)) {
+            if (dropCount == 0) { dropOff = fldOff; dropTyp = ftyp; }
+            dropCount = dropCount + 1;
+        }
+        int sz1 = layout(t, ftyp);
+        if (sz1 > 0) { fldOff = fldOff + sz1; }
         i = i + 1;
     }
-    if (mustDrop) {
-        asmSubImm(a, regSP(), regSP(), 16);
-        asmStrImm(a, 30, regSP(), 8);
-        asmStrImm(a, 19, regSP(), 0);
-        asmMovReg(a, 19, 0);
-        int off = 0;
-        i = 0;
-        while (i < c.fieldTypes.length) {
-            String ftyp = c.fieldTypes[i];
-            if (needsDrop(t, ftyp)) {
-                asmAddImmWide(a, 0, 19, off);
-                if (ftyp == "String") {
-                    asmBl(a, t.rt.dropString);
-                } else {
-                    if (!t.dropLabel.containsKey(ftyp)) { return "native 缺少 " + ftyp + " 清理助手"; }
-                    asmBl(a, t.dropLabel[ftyp]);
-                }
+    if (dropCount == 0) {
+        asmRet(a);
+    } else {
+        if (dropCount == 1) {
+            if (dropOff > 0) { asmAddImmWide(a, 0, 0, dropOff); }
+            if (dropTyp == "String") {
+                asmB(a, t.rt.dropString);
+            } else {
+                if (!t.dropLabel.containsKey(dropTyp)) { return "native 缺少 " + dropTyp + " 清理助手"; }
+                asmB(a, t.dropLabel[dropTyp]);
             }
-            int sz = layout(t, ftyp);
-            if (sz > 0) { off = off + sz; }
-            i = i + 1;
+        } else {
+            asmSubImm(a, regSP(), regSP(), 16);
+            asmStrImm(a, 30, regSP(), 8);
+            asmStrImm(a, 19, regSP(), 0);
+            asmMovReg(a, 19, 0);
+            int off = 0;
+            i = 0;
+            while (i < c.fieldTypes.length) {
+                String ftyp = c.fieldTypes[i];
+                if (needsDrop(t, ftyp)) {
+                    asmAddImmWide(a, 0, 19, off);
+                    if (ftyp == "String") {
+                        asmBl(a, t.rt.dropString);
+                    } else {
+                        if (!t.dropLabel.containsKey(ftyp)) { return "native 缺少 " + ftyp + " 清理助手"; }
+                        asmBl(a, t.dropLabel[ftyp]);
+                    }
+                }
+                int sz = layout(t, ftyp);
+                if (sz > 0) { off = off + sz; }
+                i = i + 1;
+            }
+            asmLdrImm(a, 19, regSP(), 0);
+            asmLdrImm(a, 30, regSP(), 8);
+            asmAddImm(a, regSP(), regSP(), 16);
+            asmRet(a);
         }
-        asmLdrImm(a, 19, regSP(), 0);
-        asmLdrImm(a, 30, regSP(), 8);
-        asmAddImm(a, regSP(), regSP(), 16);
     }
-    asmRet(a);
 
     // release_Class(box): drop the item stored after the refcount word.
     asmBind(a, t.releaseLabel[name]);

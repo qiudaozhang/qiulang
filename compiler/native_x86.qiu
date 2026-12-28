@@ -735,6 +735,13 @@ String x86LeaString(mut Asm a, int rd, String s) {
     return "";
 }
 
+void x86Br(mut Asm a, int rn) {
+    int r = _source(a, rn, RAX());
+    _amdRex(a, false, 0, 0, r, false);
+    _x86Emit8(a, 255);
+    _amdModrmReg(a, 4, r);
+}
+
 void x86Blr(mut Asm a, int rn) {
     _x86LoadV(a, rn, RAX());
     _amdCallReg(a, RAX());

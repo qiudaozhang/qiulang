@@ -1,16 +1,17 @@
 // Only these embedded helpers can allocate and edit individual storage slots.
 // Build each replacement in a guarded local before publishing it to the caller.
 void _prepareList<T>(mut List<T> items, bool grow, int line) {
+    int count = items.length;
     int capacity = items._capacity();
-    if (capacity == 0) { capacity = 4; }
+    if (capacity == 0) { capacity = 8; }
     else {
-        if (grow && items.length == capacity) { capacity = capacity * 2; }
+        if (grow && count == capacity) { capacity = capacity * 2; }
         else { if (items._unique()) { return; } }
     }
     List<T> next = [];
     next._allocate(capacity, line);
     int i = 0;
-    while (i < items.length) {
+    while (i < count) {
         next._append(items[i]);
         i = i + 1;
     }
@@ -18,6 +19,11 @@ void _prepareList<T>(mut List<T> items, bool grow, int line) {
 }
 
 void _add<T>(mut List<T> items, T value, int line) {
+    int capacity = items._capacity();
+    if (capacity != 0 && items.length < capacity && items._unique()) {
+        items._append(value);
+        return;
+    }
     _prepareList(items, true, line);
     items._append(value);
 }
@@ -72,7 +78,8 @@ int _probe<K,V>(Map<K,V> table, K key) {
 // At 75% occupied (including tombstones) compact in place of doubling
 // when fewer than half the slots are live. Shared writes always detach.
 bool _prepareMap<K,V>(mut Map<K,V> table, bool insert, int line) {
-    int capacity = table._capacity();
+    int oldCapacity = table._capacity();
+    int capacity = oldCapacity;
     if (capacity == 0) { capacity = 8; }
     else {
         if (insert && table._used() >= capacity - capacity / 4) {
@@ -82,10 +89,14 @@ bool _prepareMap<K,V>(mut Map<K,V> table, bool insert, int line) {
     Map<K,V> next = {};
     next._allocate(capacity, line);
     int i = 0;
-    while (i < table._capacity()) {
+    while (i < oldCapacity) {
         if (table._state(i) == 1) {
             K key = table._key(i);
-            int slot = _probe(next, key);
+            int slot = next._bucket(key);
+            while (next._state(slot) != 0) {
+                slot = slot + 1;
+                if (slot == capacity) { slot = 0; }
+            }
             next._store(slot, key, table._value(i));
         }
         i = i + 1;
@@ -95,8 +106,54 @@ bool _prepareMap<K,V>(mut Map<K,V> table, bool insert, int line) {
 }
 
 void _put<K,V>(mut Map<K,V> table, K key, V value, int line) {
-    int slot = _probe(table, key);
-    bool insert = slot < 0 || table._state(slot) != 1;
+    int capacity = table._capacity();
+    if (capacity == 0) {
+        _prepareMap(table, true, line);
+        int slot = _probe(table, key);
+        table._store(slot, key, value);
+        return;
+    }
+    int i = table._bucket(key);
+    int deleted = -1;
+    int visited = 0;
+    int slot = -1;
+    bool found = false;
+    bool done = false;
+    while (!done && visited < capacity) {
+        int state = table._state(i);
+        if (state == 0) {
+            if (deleted >= 0) { slot = deleted; } else { slot = i; }
+            done = true;
+        } else {
+            if (state == 1) {
+                if (table._key(i) == key) {
+                    slot = i;
+                    found = true;
+                    done = true;
+                }
+            } else {
+                if (deleted < 0) { deleted = i; }
+            }
+        }
+        if (!done) {
+            i = i + 1;
+            if (i == capacity) { i = 0; }
+            visited = visited + 1;
+        }
+    }
+    if (!done) { slot = deleted; }
+    if (!found) {
+        if (table._unique() && table._used() < capacity - capacity / 4) {
+            table._store(slot, key, value);
+            return;
+        }
+    } else {
+        if (table._unique()) {
+            table._store(slot, key, value);
+            return;
+        }
+    }
+    bool insert = !found;
     if (_prepareMap(table, insert, line)) { slot = _probe(table, key); }
     table._store(slot, key, value);
 }
@@ -140,7 +197,19 @@ V _get<K,V>(Map<K,V> table, K key, int line) {
 }
 
 V _getOrDefault<K,V>(Map<K,V> table, K key, V fallback) {
-    int slot = _probe(table, key);
-    if (slot < 0 || table._state(slot) != 1) { return fallback; }
-    return table._value(slot);
+    int capacity = table._capacity();
+    if (capacity == 0) { return fallback; }
+    int i = table._bucket(key);
+    int visited = 0;
+    while (visited < capacity) {
+        int state = table._state(i);
+        if (state == 0) { return fallback; }
+        if (state == 1) {
+            if (table._key(i) == key) { return table._value(i); }
+        }
+        i = i + 1;
+        if (i == capacity) { i = 0; }
+        visited = visited + 1;
+    }
+    return fallback;
 }
