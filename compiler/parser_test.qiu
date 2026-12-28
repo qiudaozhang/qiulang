@@ -388,3 +388,11 @@ void testErrors() {
     _checkError(parseSource("bad.qiu", "void main(){ class A { int x; } }", false), 1, 14, "保留字 class 不能用作名称");
     _checkError(parseSource("bad.qiu", "void main(){ println(1 == == 2); }", false), 1, 27, "需要表达式，得到 \"==\"");
 }
+
+void testTypeCloseBoundaries() {
+    expect(!parseSource("bad.qiu", "void f(List<int>> x){}", false).ok, "extra type close");
+    expect(!parseSource("bad.qiu", "class Box<T>> { T x; }", false).ok, "extra parameter close");
+    ParseResult r = parseSource("ok.qiu", "void f(List<List<int>> x, List<int> y){" +
+        "List<int> z = id<List<int>>(y); int n = 8 >> 1; }", false);
+    expect(r.ok, "nested type, generic call and shift: " + r.message);
+}

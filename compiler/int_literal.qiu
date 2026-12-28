@@ -87,18 +87,19 @@ IntLiteral parseIntLiteral(String text) {
                 i = i + 1;
             } else {
                 if (c < 48 || c > 57) { return _invalidIntLiteral(); }
-                raw = raw + _intDigitChar(c - 48);
+                // Bound copying to the 19 significant digits of a signed int.
+                if (c != 48 || raw.byteLength > 0) {
+                    if (raw.byteLength == 19) { return _invalidIntLiteral(); }
+                    raw = raw + _intDigitChar(c - 48);
+                }
                 any = true;
                 prevDigit = true;
                 i = i + 1;
             }
         }
         if (!any || !prevDigit) { return _invalidIntLiteral(); }
-        int z = 0;
-        while (z < raw.byteLength && raw.byteAt(z) == 48) { z = z + 1; }
-        String digits = "0";
-        if (z < raw.byteLength) { digits = raw.byteSlice(z, raw.byteLength); }
-        return _finishIntLiteral(digits);
+        if (raw.byteLength == 0) { raw = "0"; }
+        return _finishIntLiteral(raw);
     }
     int i = start;
     List<int> acc = [0];

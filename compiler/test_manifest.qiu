@@ -1,0 +1,22 @@
+class UnitTestEntry {
+    String path;
+    int count;
+}
+
+List<UnitTestEntry> unitTestManifest() {
+    return [
+        UnitTestEntry("compiler/lexer_test.qiu", 7),
+        UnitTestEntry("compiler/parser_test.qiu", 9),
+        UnitTestEntry("compiler/checker_test.qiu", 9),
+        UnitTestEntry("compiler/ir_test.qiu", 6),
+        UnitTestEntry("compiler/native_test.qiu", 6),
+        UnitTestEntry("compiler/link_test.qiu", 4),
+        UnitTestEntry("compiler/cli_test.qiu", 8),
+        UnitTestEntry("compiler/loader_test.qiu", 5),
+        UnitTestEntry("tests/language_test.qiu", 6),
+        UnitTestEntry("tests/stdlib_test.qiu", 5),
+        UnitTestEntry("tests/files_test.qiu", 4),
+        UnitTestEntry("examples/tests/strings_test.qiu", 3),
+        UnitTestEntry("examples/modules/tests.qiu", 2)
+    ];
+}

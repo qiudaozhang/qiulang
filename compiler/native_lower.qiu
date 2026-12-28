@@ -114,12 +114,6 @@ bool _nativeControlOp(String op) {
     return false;
 }
 
-bool _irInstrWritesName(IrInstr x, String name) {
-    if (x.op == "store" && x.args.length > 0 && x.args[0] == name) { return true; }
-    if (x.dst == name) { return true; }
-    return false;
-}
-
 int _nativePow2Shift(int v) {
     if (v <= 1) { return -1; }
     int k = 0;
@@ -130,19 +124,6 @@ int _nativePow2Shift(int v) {
         k = k + 1;
     }
     return k;
-}
-
-bool _nativeLoadAliasSafe(List<IrInstr> code, int xi, IrInstr x, int lastUse) {
-    if (lastUse <= xi) { return false; }
-    String src = x.args[0];
-    int i = xi + 1;
-    while (i <= lastUse) {
-        IrInstr y = code[i];
-        if (_nativeControlOp(y.op)) { return false; }
-        if (_irInstrWritesName(y, src)) { return false; }
-        i = i + 1;
-    }
-    return true;
 }
 
 int findNativeFunc(IrProgram p, String key) {
@@ -358,9 +339,24 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     if (maxArgs > 0) { plan.outBytes = _alignNative16(maxArgs); }
     Map<String, int> useCount = {};
     Map<String, int> lastUse = {};
-    int ciUse = 0;
-    while (ciUse < f.code.length) {
+    // Scan backwards so the nearest write and control boundary are known
+    // for every load. A barrier at the last use also prevents aliasing.
+    Map<String, int> nextWrite = {};
+    Map<int, bool> safeLoads = {};
+    int nextControl = f.code.length;
+    int ciUse = f.code.length - 1;
+    while (ciUse >= 0) {
         IrInstr ux = f.code[ciUse];
+        if (ux.op == "load" && ux.args.length == 1 && lastUse.containsKey(ux.dst)) {
+            String src = ux.args[0];
+            int last = lastUse[ux.dst];
+            if (last < nextControl && (!nextWrite.containsKey(src) || last < nextWrite[src])) {
+                safeLoads[ciUse] = true;
+            }
+        }
+        if (_nativeControlOp(ux.op)) { nextControl = ciUse; }
+        if (ux.dst.length > 0) { nextWrite[ux.dst] = ciUse; }
+        if (ux.op == "store" && ux.args.length > 0) { nextWrite[ux.args[0]] = ciUse; }
         if (ux.op != "const" && ux.op != "string.literal") {
             int ui = 0;
             while (ui < ux.args.length) {
@@ -368,11 +364,11 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
                 int uc = 0;
                 if (useCount.containsKey(uname)) { uc = useCount[uname]; }
                 useCount[uname] = uc + 1;
-                lastUse[uname] = ciUse;
+                if (uc == 0) { lastUse[uname] = ciUse; }
                 ui = ui + 1;
             }
         }
-        ciUse = ciUse + 1;
+        ciUse = ciUse - 1;
     }
     if (plan.outBytes > 1048560) {
         return _planFail("native 函数 " + fkey + " 参数区过大");
@@ -453,11 +449,7 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             _nativeScalarType(x.typ)) {
             int sidx = argIdx[0];
             NativeSlot ssl = _planSlot(plan, sidx);
-            int lu = -1;
-            if (lastUse.containsKey(x.dst)) { lu = lastUse[x.dst]; }
-            bool used = useCount.containsKey(x.dst) && useCount[x.dst] > 0;
-            if (used && _nativeLoadAliasSafe(f.code, xi, x, lu) && ssl.kind == slotValue() &&
-                ssl.typ == x.typ) {
+            if (safeLoads.containsKey(xi) && ssl.kind == slotValue() && ssl.typ == x.typ) {
                 aliasDst = true;
                 aliasSlot = sidx;
                 aliased[x.dst] = true;
@@ -601,11 +593,15 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
                 slotMap[x.dst] = didx;
             }
             if (x.op == "const" && _nativeScalarType(x.typ)) {
+                if (x.args.length != 1) { return _planFail("native 常量参数数量无效"); }
                 int cv = 0;
                 if (x.typ == "int") {
                     cv = _parseNativeInt(x.args[0]);
                 } else {
                     if (x.args[0] == "true") { cv = 1; }
+                    else { if (x.args[0] != "false") {
+                        return _planFail("native bool 常量无效 " + x.args[0]);
+                    } }
                 }
                 plan.consts[didx] = cv;
             }

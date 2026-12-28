@@ -16,6 +16,7 @@ import std.strings;
 import std.host;
 import local.sha256;
 import local.cli_output;
+import local.test_manifest;
 
 String _hostTargetName() {
     int target = hostTarget();
@@ -574,28 +575,6 @@ class SuiteResult {
     int testFunctions;
 }
 
-List<String> _unitTests() {
-    return [
-        "compiler/lexer_test.qiu",
-        "compiler/parser_test.qiu",
-        "compiler/checker_test.qiu",
-        "compiler/ir_test.qiu",
-        "compiler/native_test.qiu",
-        "compiler/link_test.qiu",
-        "compiler/cli_test.qiu",
-        "compiler/loader_test.qiu",
-        "tests/language_test.qiu",
-        "tests/stdlib_test.qiu",
-        "tests/files_test.qiu",
-        "examples/tests/strings_test.qiu",
-        "examples/modules/tests.qiu"
-    ];
-}
-
-List<int> _unitCounts() {
-    return [7, 8, 8, 6, 4, 4, 7, 5, 6, 5, 4, 3, 2];
-}
-
 List<String> _exampleFiles() {
     return [
         "examples/hello.qiu",
@@ -628,19 +607,17 @@ List<String> _exampleOutputs() {
     ];
 }
 
-bool _runUnitTests(mut Tool t, String compiler) {
-    List<String> files = _unitTests();
-    List<int> counts = _unitCounts();
+bool _runUnitTests(mut Tool t, String compiler, List<UnitTestEntry> units) {
     int i = 0;
-    while (i < files.length) {
-        List<String> argsList = ["test", files[i]];
+    while (i < units.length) {
+        List<String> argsList = ["test", units[i].path];
         RunResult r = _run(t, compiler, argsList);
-        String suffix = "\n" + String(counts[i]) + " passed, 0 failed\n";
+        String suffix = "\n" + String(units[i].count) + " passed, 0 failed\n";
         if (r.status != 0 || r.err != "" || !endsWith(r.out, suffix) || r.out.contains("FAIL ")) {
-            _fail("Qiu test file failed: " + files[i] + "\n" + _commandFailure("test " + files[i], r));
+            _fail("Qiu test file failed: " + units[i].path + "\n" + _commandFailure("test " + units[i].path, r));
             return false;
         }
-        println("PASS test " + files[i] + " (" + String(counts[i]) + " passed)");
+        println("PASS test " + units[i].path + " (" + String(units[i].count) + " passed)");
         i = i + 1;
     }
     return true;
@@ -1314,21 +1291,21 @@ SuiteResult _runSuite(mut Tool t, String compiler) {
         _fail("compiler is missing or not executable: " + compiler);
         return SuiteResult(false, 0, 0);
     }
-    if (!_runUnitTests(t, compiler)) { return SuiteResult(false, 0, 0); }
+    List<UnitTestEntry> units = unitTestManifest();
+    if (!_runUnitTests(t, compiler, units)) { return SuiteResult(false, 0, 0); }
     if (!_runExamples(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runCLIChecks(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runReleaseToolChecks(t, compiler)) { return SuiteResult(false, 0, 0); }
     if (!_runTargets(t, compiler)) { return SuiteResult(false, 0, 0); }
-    List<int> counts = _unitCounts();
     int functions = 0;
     int i = 0;
-    while (i < counts.length) {
-        functions = functions + counts[i];
+    while (i < units.length) {
+        functions = functions + units[i].count;
         i = i + 1;
     }
-    println("PASS suite: " + String(counts.length) + " test files, " + String(functions) +
+    println("PASS suite: " + String(units.length) + " test files, " + String(functions) +
         " Qiu tests, 13 examples, CLI checks, release tool checks, 3 targets");
-    return SuiteResult(true, counts.length, functions);
+    return SuiteResult(true, units.length, functions);
 }
 
 int _selfcheck(mut Tool t, ToolOptions options) {

@@ -3,6 +3,7 @@ import local.ast;
 import local.lexer;
 import local.parser;
 import local.checker;
+import local.int_literal;
 
 CheckResult _check(String src) {
     return checkSource("check.qiu", src, false);
@@ -409,4 +410,16 @@ void testSourcesBytesAndSharedAnnotations() {
     expectInt(_flagsOf(r, sharedAlias), 3, "shared alias flags");
     int letB = _findNode(r, "Let", "b", 0);
     expectInt(_flagsOf(r, letB), 4, "local new byte array resizable");
+}
+
+void testDecimalSignificantDigits() {
+    String zeros = "0";
+    while (zeros.byteLength < 4096) { zeros = zeros + zeros; }
+    expectString(intLiteralNormalize(zeros), "0", "all zeros");
+    expectString(intLiteralNormalize(zeros + "_9_223_372_036_854_775_807"),
+        "9223372036854775807", "leading zeros before maximum");
+    expect(intLiteralIsMinMagnitude(zeros + "9223372036854775808"), "minimum magnitude");
+    expect(!parseIntLiteral("9223372036854775809").valid, "19 digit overflow");
+    expect(!parseIntLiteral("1" + zeros).valid, "too many significant digits");
+    expect(!parseIntLiteral(zeros + "__1").valid, "invalid separator after zeros");
 }

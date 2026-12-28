@@ -2,6 +2,7 @@ import std.test;
 import std.strings;
 import local.cli;
 import local.cli_output;
+import local.test_manifest;
 
 void _expectLine(String src, int line, int column, String wantText, int wantCaret) {
     byte[] bytes = new byte[src.byteLength];
@@ -171,4 +172,20 @@ void testDiagnosticLines() {
     bytes[2] = 99;
     CliDiagLine missing = cliDiagnosticLine(bytes, 0, 1);
     expect(!missing.found, "line zero missing");
+}
+
+void testUnitTestManifest() {
+    List<UnitTestEntry> entries = unitTestManifest();
+    Map<String, bool> seen = {};
+    expect(entries.length > 0, "nonempty test manifest");
+    int i = 0;
+    while (i < entries.length) {
+        UnitTestEntry entry = entries[i];
+        expect(endsWith(entry.path, ".qiu"), "test source path: " + entry.path);
+        expect(entry.count > 0, "positive test count: " + entry.path);
+        expect(!seen.containsKey(entry.path), "unique test path: " + entry.path);
+        seen[entry.path] = true;
+        i = i + 1;
+    }
+    expect(seen.containsKey("compiler/cli_test.qiu"), "manifest includes its own check");
 }

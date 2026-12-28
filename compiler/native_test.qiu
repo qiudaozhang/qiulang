@@ -2,6 +2,9 @@ import std.test;
 import local.native_state;
 import local.native_asm;
 import local.native_x86;
+import local.ir;
+import local.native_types;
+import local.native_lower;
 
 void testBitHelpers() {
     expectInt(band(12, 10), 8, "band");
@@ -121,4 +124,58 @@ void testLinuxSyscallEmission() {
     expectInt(x.code[9], 5, "syscall opcode");
     expectString(asmResolve(x), "", "x86 syscall resolve");
     expectInt(x.code.length, size, "no runtime dispatch bridge");
+}
+
+IrInstr _instruction(String op, String dst, String typ, String first, String second) {
+    List<String> args = [];
+    if (first != "") { args.add(first); }
+    if (second != "") { args.add(second); }
+    return IrInstr("plan.qiu", 1, 1, 0, op, dst, typ, "", "", args);
+}
+
+NativePlanResult _plan(List<IrInstr> code) {
+    List<String> names = ["x"];
+    List<String> types = ["int"];
+    List<int> flags = [0];
+    IrFunction f = IrFunction("f", "void", "plan.qiu", 1, 1, 0, false, true, names, types, flags, code);
+    List<IrFunction> funcs = [f];
+    List<IrFunction> natives = [];
+    List<IrClass> classes = [];
+    List<String> empty = [];
+    IrProgram p = IrProgram(funcs, natives, funcs, classes, empty, empty);
+    return planNativeFunction(p, f, newNativeTypes(p, newNativeRuntime(), funcs));
+}
+
+void testBooleanConstantPlan() {
+    List<IrInstr> code = [
+        _instruction("const", "a", "bool", "true", ""),
+        _instruction("const", "b", "bool", "false", "")
+    ];
+    NativePlanResult r = _plan(code);
+    expect(r.ok, r.message);
+    expectInt(r.plan.consts[r.plan.instrs[0].dst], 1, "true constant");
+    expectInt(r.plan.consts[r.plan.instrs[1].dst], 0, "false constant");
+    code.add(_instruction("const", "c", "bool", "unknown", ""));
+    NativePlanResult bad = _plan(code);
+    expect(!bad.ok, "reject invalid boolean");
+    expectString(bad.message, "native bool 常量无效 unknown", "boolean diagnostic");
+}
+
+void testLoadAliasBoundaries() {
+    List<IrInstr> code = [
+        _instruction("load", "a", "int", "v_x", ""),
+        _instruction("load", "b", "int", "v_x", ""),
+        _instruction("checked.add", "sum", "int", "a", "b"),
+        _instruction("store", "", "", "v_x", "a"),
+        _instruction("load", "c", "int", "v_x", ""),
+        _instruction("loop", "", "", "", ""),
+        _instruction("checked.add", "next", "int", "c", "sum"),
+        _instruction("end", "", "", "", "")
+    ];
+    NativePlanResult r = _plan(code);
+    expect(r.ok, r.message);
+    int src = r.plan.params[0].slot;
+    expect(r.plan.instrs[0].dst != src, "write at last use blocks alias");
+    expectInt(r.plan.instrs[1].dst, src, "write after last use permits alias");
+    expect(r.plan.instrs[4].dst != src, "loop boundary blocks alias");
 }

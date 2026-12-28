@@ -133,9 +133,9 @@ bool _eat(mut _Parser p, String text) {
     return false;
 }
 
-// A lexer ">>" token closes two nested generic argument lists. The first
-// close consumes the token and leaves the second one pending.
-bool _eatTypeClose(mut _Parser p) {
+// Split >> only when the caller is itself parsing a type argument list.
+// That caller consumes the pending close before reading another token.
+bool _eatTypeClose(mut _Parser p, bool nested) {
     if (p.failed) { return false; }
     if (p.pendingGt > 0) {
         p.pendingGt = p.pendingGt - 1;
@@ -146,7 +146,7 @@ bool _eatTypeClose(mut _Parser p) {
         p.i = p.i + 1;
         return true;
     }
-    if (t.text == ">>") {
+    if (nested && t.text == ">>") {
         p.i = p.i + 1;
         p.pendingGt = 1;
         return true;
@@ -343,7 +343,7 @@ void _parseImports(mut _Parser p) {
     }
 }
 
-int _parseTypeImpl(mut _Parser p, bool allowArray) {
+int _parseTypeImpl(mut _Parser p, bool allowArray, bool nested) {
     Token t = _next(p);
     if (p.failed) { return -1; }
     String text = t.text;
@@ -351,10 +351,10 @@ int _parseTypeImpl(mut _Parser p, bool allowArray) {
     if (_eat(p, "<")) {
         bool done = false;
         while (!p.failed && !done) {
-            int arg = _parseTypeImpl(p, false);
+            int arg = _parseTypeImpl(p, false, true);
             if (p.failed) { return -1; }
             args.add(arg);
-            if (_eatTypeClose(p)) {
+            if (_eatTypeClose(p, nested)) {
                 done = true;
             } else {
                 _need(p, ",");
@@ -382,11 +382,11 @@ int _parseTypeImpl(mut _Parser p, bool allowArray) {
 }
 
 int _parseType(mut _Parser p) {
-    return _parseTypeImpl(p, false);
+    return _parseTypeImpl(p, false, false);
 }
 
 int _parseArrayType(mut _Parser p) {
-    return _parseTypeImpl(p, true);
+    return _parseTypeImpl(p, true, false);
 }
 
 List<int> _parseTypeParams(mut _Parser p, mut List<String> seen) {
@@ -403,7 +403,7 @@ List<int> _parseTypeParams(mut _Parser p, mut List<String> seen) {
         seen.add(param.text);
         List<int> kids = [];
         out.add(_emit(p, "TypeParam", param, param.text, false, kids));
-        if (_eatTypeClose(p)) {
+        if (_eat(p, ">")) {
             done = true;
         } else {
             _need(p, ",");
@@ -882,10 +882,10 @@ int _parseCallFromName(mut _Parser p, Token name) {
         _eat(p, "<");
         bool done = false;
         while (!p.failed && !done) {
-            int arg = _parseType(p);
+            int arg = _parseTypeImpl(p, false, true);
             if (p.failed) { return -1; }
             kids.add(arg);
-            if (_eatTypeClose(p)) {
+            if (_eatTypeClose(p, false)) {
                 done = true;
             } else {
                 _need(p, ",");
