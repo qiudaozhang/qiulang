@@ -80,7 +80,13 @@ void testJSON() {
     expectString(jsonArray(one).error, "invalid JSON value", "129 nested arrays rejected");
     expectString(jsonObject(field).error, "invalid JSON value", "129 nested object rejected");
     expect(!jsonValid("[" + nested + "]"), "129 nesting rejected");
+    expect(jsonValid(" -1.25e+3 "), "number exponent accepted");
+    expect(!jsonValid("01"), "leading zero number rejected");
+    expect(!jsonValid("\"\x01\""), "raw control byte rejected");
+    expect(!jsonValid("{\"a\":1} x"), "trailing text rejected");
     expectString(jsonGet("{\"a\":1,\"\\u0061\": [ 2 ] }", "a").value, "[ 2 ]", "jsonGet last duplicate key");
+    expectString(jsonGet("{\"\\u0061b\": \"x\\ny\"}", "ab").value, "\"x\\ny\"", "jsonGet escaped key and raw value fragment");
+    expectString(jsonDecodeString("\"a\\/b\\\\c\\\"d\"").value, "a/b\\c\"d", "jsonDecodeString escapes");
     expectString(jsonGet("{\"a\":1,\"b\":0.}", "a").error, "invalid JSON", "jsonGet validates document");
     expectString(jsonGet("{\"a\":1}", "missing").error, "JSON item not found", "jsonGet missing key");
     expectString(jsonAt("[true]", -1).error, "JSON item not found", "jsonAt negative index");

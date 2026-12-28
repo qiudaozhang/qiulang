@@ -162,6 +162,15 @@ void testArraysAndBytes() {
     expectString("", "", "empty literal");
     expect("".isEmpty(), "empty string");
     expectString("分数 " + 90 + true, "分数 90true", "string concat coercions");
+    String snapshot = "abc";
+    String alias = snapshot;
+    snapshot = "xyz";
+    expectString(alias, "abc", "string copy survives reassignment");
+    expectInt(snapshot.byteAt(_stringOffset()), 121, "byteAt with call argument");
+}
+
+int _stringOffset() {
+    return 1;
 }
 
 String _label(int n) {

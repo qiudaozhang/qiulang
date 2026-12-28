@@ -15,22 +15,35 @@ _Reader _reader(String text) {
 }
 
 int _peek(_Reader r) {
-    if (r.pos == r.text.byteLength) { return -1; }
-    return r.text.byteAt(r.pos);
+    int pos = r.pos;
+    String text = r.text;
+    if (pos == text.byteLength) { return -1; }
+    return text.byteAt(pos);
 }
 
 bool _take(mut _Reader r, int c) {
-    if (_peek(r) != c) { return false; }
-    r.pos = r.pos + 1;
+    String text = r.text;
+    int pos = r.pos;
+    if (pos == text.byteLength) { return false; }
+    if (text.byteAt(pos) != c) { return false; }
+    r.pos = pos + 1;
     return true;
 }
 
 void _space(mut _Reader r) {
-    int c = _peek(r);
-    while (c == 32 || c == 9 || c == 10 || c == 13) {
-        r.pos = r.pos + 1;
-        c = _peek(r);
+    String text = r.text;
+    int pos = r.pos;
+    int n = text.byteLength;
+    bool done = false;
+    while (!done && pos < n) {
+        int c = text.byteAt(pos);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            pos = pos + 1;
+        } else {
+            done = true;
+        }
     }
+    r.pos = pos;
 }
 
 int _digit(int c) {
@@ -41,15 +54,20 @@ int _digit(int c) {
 }
 
 int _hex(mut _Reader r) {
+    String text = r.text;
+    int pos = r.pos;
+    int n = text.byteLength;
     int v = 0;
     int i = 0;
     while (i < 4) {
-        int c = _digit(_peek(r));
+        if (pos >= n) { return -1; }
+        int c = _digit(text.byteAt(pos));
         if (c < 0) { return -1; }
         v = v * 16 + c;
-        r.pos = r.pos + 1;
+        pos = pos + 1;
         i = i + 1;
     }
+    r.pos = pos;
     return v;
 }
 
@@ -73,62 +91,115 @@ int _escape(mut _Reader r) {
     return 65536 + (high - 55296) * 1024 + low - 56320;
 }
 
-int _utf8(mut byte[] buf, int scalar) {
-    int size = 1;
-    int prefix = 0;
-    if (scalar >= 128) { size = 2; prefix = 192; }
-    if (scalar >= 2048) { size = 3; prefix = 224; }
-    if (scalar >= 65536) { size = 4; prefix = 240; }
-    int i = size - 1;
-    while (i > 0) {
-        buf[i] = 128 + scalar % 64;
-        scalar = scalar / 64;
-        i = i - 1;
-    }
-    buf[0] = prefix + scalar;
-    return size;
-}
-
-// Validate, compare a key or fill an exact-size buffer with the same decoder.
-int _scan(mut _Reader r, mut byte[] out, bool write) {
-    if (!_take(r, 34)) { return -1; }
-    byte[] buf = {0,0,0,0};
+// Validate a JSON string, count decoded bytes and optionally compare a key.
+// The decoded bytes stay in integer locals so validation allocates nothing.
+int _skip(mut _Reader r) {
+    String text = r.text;
+    int pos = r.pos;
+    int n = text.byteLength;
+    if (pos >= n || text.byteAt(pos) != 34) { return -1; }
+    pos = pos + 1;
     int used = 0;
-    while (r.pos < r.text.byteLength) {
-        int c = r.text.byteAt(r.pos);
-        r.pos = r.pos + 1;
+    bool matches = r.matches;
+    String key = r.key;
+    int keyLen = key.byteLength;
+    while (pos < n) {
+        int c = text.byteAt(pos);
+        pos = pos + 1;
         if (c == 34) {
-            r.matches = r.matches && used == r.key.byteLength;
+            r.matches = matches && used == keyLen;
+            r.pos = pos;
             return used;
         }
         if (c < 32) { return -1; }
-        int size = 1;
-        if (c == 92) {
+        if (c != 92) {
+            if (matches && (used >= keyLen || c != key.byteAt(used))) { matches = false; }
+            used = used + 1;
+        } else {
+            r.pos = pos;
             int scalar = _escape(r);
             if (scalar < 0) { return -1; }
-            size = _utf8(buf, scalar);
-        } else { buf[0] = c; }
-        int i = 0;
-        while (i < size) {
-            if (write) { out[used] = buf[i]; }
-            if (r.matches && (used >= r.key.byteLength || buf[i] != r.key.byteAt(used))) {
-                r.matches = false;
+            pos = r.pos;
+            int size = 1;
+            int prefix = 0;
+            int b0 = 0;
+            int b1 = 0;
+            int b2 = 0;
+            int b3 = 0;
+            if (scalar >= 128) { size = 2; prefix = 192; }
+            if (scalar >= 2048) { size = 3; prefix = 224; }
+            if (scalar >= 65536) { size = 4; prefix = 240; }
+            if (size == 4) { b3 = 128 + scalar % 64; scalar = scalar / 64; }
+            if (size >= 3) { b2 = 128 + scalar % 64; scalar = scalar / 64; }
+            if (size >= 2) { b1 = 128 + scalar % 64; scalar = scalar / 64; }
+            b0 = prefix + scalar;
+            int i = 0;
+            while (i < size) {
+                int b = b0;
+                if (i == 1) { b = b1; }
+                if (i == 2) { b = b2; }
+                if (i == 3) { b = b3; }
+                if (matches && (used >= keyLen || b != key.byteAt(used))) { matches = false; }
+                used = used + 1;
+                i = i + 1;
             }
-            used = used + 1;
-            i = i + 1;
         }
     }
+    r.pos = pos;
     return -1;
-}
-
-int _measure(mut _Reader r) {
-    byte[] unused = {0};
-    return _scan(r, unused, false);
 }
 
 String _decode(mut _Reader r, int size) {
     byte[] out = new byte[size];
-    _scan(r, out, true);
+    String text = r.text;
+    int pos = r.pos + 1;
+    int n = text.byteLength;
+    int used = 0;
+    while (pos < n) {
+        int c = text.byteAt(pos);
+        pos = pos + 1;
+        if (c == 34) {
+            r.pos = pos;
+            return String(out);
+        }
+        if (c != 92) {
+            if (used < size) { out[used] = c; }
+            used = used + 1;
+        } else {
+            r.pos = pos;
+            int scalar = _escape(r);
+            if (scalar < 0) { r.pos = pos; return String(out); }
+            pos = r.pos;
+            int count = 1;
+            int prefix = 0;
+            int b0 = 0;
+            int b1 = 0;
+            int b2 = 0;
+            int b3 = 0;
+            if (scalar >= 128) { count = 2; prefix = 192; }
+            if (scalar >= 2048) { count = 3; prefix = 224; }
+            if (scalar >= 65536) { count = 4; prefix = 240; }
+            if (count == 4) { b3 = 128 + scalar % 64; scalar = scalar / 64; }
+            if (count >= 3) { b2 = 128 + scalar % 64; scalar = scalar / 64; }
+            if (count >= 2) { b1 = 128 + scalar % 64; scalar = scalar / 64; }
+            b0 = prefix + scalar;
+            if (used < size) { out[used] = b0; }
+            used = used + 1;
+            if (count >= 2) {
+                if (used < size) { out[used] = b1; }
+                used = used + 1;
+            }
+            if (count >= 3) {
+                if (used < size) { out[used] = b2; }
+                used = used + 1;
+            }
+            if (count >= 4) {
+                if (used < size) { out[used] = b3; }
+                used = used + 1;
+            }
+        }
+    }
+    r.pos = pos;
     return String(out);
 }
 
@@ -136,7 +207,7 @@ Result<String> jsonDecodeString(String text) {
     _Reader r = _reader(text);
     _space(r);
     int start = r.pos;
-    int size = _measure(r);
+    int size = _skip(r);
     int end = r.pos - 1;
     _space(r);
     if (size < 0 || r.pos != text.byteLength) { return failure("", "expected JSON string"); }
@@ -145,67 +216,203 @@ Result<String> jsonDecodeString(String text) {
     return success(_decode(r, size));
 }
 
-bool _digits(mut _Reader r) {
-    int start = r.pos;
-    while (_peek(r) >= 48 && _peek(r) <= 57) { r.pos = r.pos + 1; }
-    return start != r.pos;
-}
-
 bool _number(mut _Reader r) {
-    _take(r, 45);
-    if (!_take(r, 48) && !_digits(r)) { return false; }
-    if (_take(r, 46) && !_digits(r)) { return false; }
-    if (_take(r, 101) || _take(r, 69)) {
-        if (!_take(r, 43)) { _take(r, 45); }
-        return _digits(r);
+    String text = r.text;
+    int pos = r.pos;
+    int n = text.byteLength;
+    if (pos < n && text.byteAt(pos) == 45) { pos = pos + 1; }
+    bool any = false;
+    if (pos < n && text.byteAt(pos) == 48) {
+        pos = pos + 1;
+        any = true;
+    } else {
+        bool scanning = true;
+        while (scanning && pos < n) {
+            int c = text.byteAt(pos);
+            if (c >= 48 && c <= 57) {
+                pos = pos + 1;
+                any = true;
+            } else {
+                scanning = false;
+            }
+        }
     }
-    return true;
-}
-
-bool _word(mut _Reader r, String word) {
-    int i = 0;
-    while (i < word.byteLength) {
-        if (!_take(r, word.byteAt(i))) { return false; }
-        i = i + 1;
+    if (!any) {
+        r.pos = pos;
+        return false;
     }
+    if (pos < n && text.byteAt(pos) == 46) {
+        pos = pos + 1;
+        bool frac = false;
+        bool scanning = true;
+        while (scanning && pos < n) {
+            int c = text.byteAt(pos);
+            if (c >= 48 && c <= 57) {
+                pos = pos + 1;
+                frac = true;
+            } else {
+                scanning = false;
+            }
+        }
+        if (!frac) {
+            r.pos = pos;
+            return false;
+        }
+    }
+    if (pos < n) {
+        int c = text.byteAt(pos);
+        if (c == 101 || c == 69) {
+            pos = pos + 1;
+            if (pos < n) {
+                c = text.byteAt(pos);
+                if (c == 43 || c == 45) { pos = pos + 1; }
+            }
+            bool exp = false;
+            bool scanning = true;
+            while (scanning && pos < n) {
+                c = text.byteAt(pos);
+                if (c >= 48 && c <= 57) {
+                    pos = pos + 1;
+                    exp = true;
+                } else {
+                    scanning = false;
+                }
+            }
+            if (!exp) {
+                r.pos = pos;
+                return false;
+            }
+        }
+    }
+    r.pos = pos;
     return true;
 }
 
 bool _value(mut _Reader r, int depth) {
-    int kind = _peek(r);
-    if (kind == 34) { return _measure(r) >= 0; }
-    if (kind == 116) { return _word(r, "true"); }
-    if (kind == 102) { return _word(r, "false"); }
-    if (kind == 110) { return _word(r, "null"); }
+    String text = r.text;
+    int pos = r.pos;
+    int n = text.byteLength;
+    if (pos >= n) { r.pos = pos; return false; }
+    int kind = text.byteAt(pos);
+    if (kind == 34) { return _skip(r) >= 0; }
+    if (kind == 116) {
+        if (pos + 4 <= n && text.byteAt(pos + 1) == 114 && text.byteAt(pos + 2) == 117 &&
+            text.byteAt(pos + 3) == 101) {
+            r.pos = pos + 4;
+            return true;
+        }
+        r.pos = pos;
+        return false;
+    }
+    if (kind == 102) {
+        if (pos + 5 <= n && text.byteAt(pos + 1) == 97 && text.byteAt(pos + 2) == 108 &&
+            text.byteAt(pos + 3) == 115 && text.byteAt(pos + 4) == 101) {
+            r.pos = pos + 5;
+            return true;
+        }
+        r.pos = pos;
+        return false;
+    }
+    if (kind == 110) {
+        if (pos + 4 <= n && text.byteAt(pos + 1) == 117 && text.byteAt(pos + 2) == 108 &&
+            text.byteAt(pos + 3) == 108) {
+            r.pos = pos + 4;
+            return true;
+        }
+        r.pos = pos;
+        return false;
+    }
     if (kind != 123 && kind != 91) { return _number(r); }
-    if (depth >= 128) { return false; }
+    if (depth >= 128) { r.pos = pos; return false; }
     int close = kind + 2;
-    r.pos = r.pos + 1;
-    _space(r);
-    if (_take(r, close)) { return true; }
+    pos = pos + 1;
+    bool scanning = true;
+    while (scanning && pos < n) {
+        int c = text.byteAt(pos);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            pos = pos + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    if (pos < n && text.byteAt(pos) == close) {
+        r.pos = pos + 1;
+        return true;
+    }
     int i = 0;
     bool more = true;
     while (more) {
-        _space(r);
+        scanning = true;
+        while (scanning && pos < n) {
+            int c = text.byteAt(pos);
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                pos = pos + 1;
+            } else {
+                scanning = false;
+            }
+        }
         bool match = depth == 0 && kind == r.mode;
         if (kind == 123) {
+            r.pos = pos;
             r.matches = match;
-            if (_measure(r) < 0) { return false; }
+            if (_skip(r) < 0) { return false; }
+            pos = r.pos;
             match = r.matches;
             r.matches = false;
-            _space(r);
-            if (!_take(r, 58)) { return false; }
-            _space(r);
-        } else { match = match && i == r.index; }
-        int start = r.pos;
+            scanning = true;
+            while (scanning && pos < n) {
+                int c = text.byteAt(pos);
+                if (c == 32 || c == 9 || c == 10 || c == 13) {
+                    pos = pos + 1;
+                } else {
+                    scanning = false;
+                }
+            }
+            if (pos >= n || text.byteAt(pos) != 58) {
+                r.pos = pos;
+                return false;
+            }
+            pos = pos + 1;
+            scanning = true;
+            while (scanning && pos < n) {
+                int c = text.byteAt(pos);
+                if (c == 32 || c == 9 || c == 10 || c == 13) {
+                    pos = pos + 1;
+                } else {
+                    scanning = false;
+                }
+            }
+        } else {
+            match = match && i == r.index;
+        }
+        int start = pos;
+        r.pos = pos;
         if (!_value(r, depth + 1)) { return false; }
+        pos = r.pos;
         // Keep scanning after a match. Later keys win and trailing errors matter.
-        if (match) { r.first = start; r.end = r.pos; }
+        if (match) { r.first = start; r.end = pos; }
         i = i + 1;
-        _space(r);
-        more = _take(r, 44);
+        scanning = true;
+        while (scanning && pos < n) {
+            int c = text.byteAt(pos);
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                pos = pos + 1;
+            } else {
+                scanning = false;
+            }
+        }
+        more = false;
+        if (pos < n && text.byteAt(pos) == 44) {
+            pos = pos + 1;
+            more = true;
+        }
     }
-    return _take(r, close);
+    if (pos < n && text.byteAt(pos) == close) {
+        r.pos = pos + 1;
+        return true;
+    }
+    r.pos = pos;
+    return false;
 }
 
 bool _document(mut _Reader r, int depth) {

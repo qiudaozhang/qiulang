@@ -3,12 +3,19 @@ import std.strings;
 
 void testTrim() {
     expectString(trim("  秋浪 \t"), "秋浪", "trim removes ASCII whitespace");
+    expectString(trim("\r\n \t秋浪\n"), "秋浪", "trim removes all ASCII whitespace");
 }
 
 void testSplitJoin() {
     List<String> parts = split("a,,b", ",");
     expectInt(parts.length, 3, "split keeps empty items");
     expectString(join(parts, "|"), "a||b", "join restores separators");
+    expectString(join(split("秋浪", ""), "-"), "秋-浪", "split empty separator keeps runes");
+    expectString(replace("aaa", "aa", "X"), "Xa", "replace scans non-overlapping matches");
+    expectString(replace("abc", "", "X"), "abc", "replace empty pattern returns input");
+    expectString(replace("ALPHA|beta", "ALPHA", "A"), "A|beta", "replace matched prefix");
+    expectString(replace("abc", "b", "XYZ"), "aXYZc", "replace grows output");
+    expectString(replace("a", "a", "b"), "b", "replace equal length");
 }
 
 void testParseInt() {
@@ -16,4 +23,6 @@ void testParseInt() {
     expect(value.ok, "parseInt accepts a leading plus");
     expectInt(value.value, 42, "parseInt value");
     expect(!parseInt("12x").ok, "parseInt rejects trailing text");
+    expectInt(parseInt("-9223372036854775808").value, -9223372036854775808, "parseInt minimum");
+    expectString(parseInt("9223372036854775808").error, "integer overflow", "parseInt maximum overflow");
 }

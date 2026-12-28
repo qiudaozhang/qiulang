@@ -284,6 +284,87 @@ int argBlockSize(NativeTypes t, IrFunction callee) {
     return n;
 }
 
+bool _tempProducesValue(NativeTypes t, IrInstr x) {
+    if (x.dst.length == 0) { return false; }
+    if (x.op == "class.field") { return false; }
+    if (managedType(t, x.typ) && x.typ != "String") {
+        if (x.op.byteLength >= 11 && x.op.byteSlice(0, 11) == "collection.") { return true; }
+        return x.op == "class.new" || x.op == "class.copy" || x.op == "call";
+    }
+    return x.typ == "String" && x.op != "string.literal" &&
+        x.op != "string.local.retain" && x.op != "string.return.retain";
+}
+
+bool _stringBorrowOp(String op) {
+    return op == "string.byteAt" || op == "string.contains" ||
+        op == "string.substring" || op == "string.byteSlice";
+}
+
+// These instructions only read existing values (or copy into a new owner),
+// so an earlier temporary retain can borrow the source slot in place.
+bool _safeBetweenStringRetain(String op) {
+    if (op == "const" || op == "load" || op == "local" || op == "class.field") { return true; }
+    if (op == "string.literal" || op == "string.local.retain") { return true; }
+    if (op == "string.byteLength" || op == "string.isEmpty" || op == "string.length") { return true; }
+    if (_stringBorrowOp(op)) { return true; }
+    if (op.byteLength >= 8 && op.byteSlice(0, 8) == "checked.") { return true; }
+    return false;
+}
+
+// A local/field String retain whose result is only borrowed by string byte
+// and slice operations until its matching temp.drop needs no ownership copy
+// or temporary cleanup guard. Aliasing its slot avoids refcount and guard
+// traffic in string-heavy loops without changing IR or failure cleanup.
+void _planStringRetainAliases(NativeTypes t, IrFunction f, mut Map<int, String> aliases, mut Map<int, bool> drops) {
+    int i = 0;
+    while (i < f.code.length) {
+        IrInstr x = f.code[i];
+        if (x.op == "string.retain" && x.dst.length > 0 && x.args.length == 1 &&
+            !aliases.containsKey(i) && !drops.containsKey(i)) {
+            int depth = 1;
+            int uses = 0;
+            int dropIdx = -1;
+            bool valid = true;
+            bool found = false;
+            int k = i + 1;
+            while (valid && !found && k < f.code.length) {
+                IrInstr y = f.code[k];
+                if (y.op == "temp.drop") {
+                    depth = depth - 1;
+                    if (depth == 0) {
+                        dropIdx = k;
+                        found = true;
+                    }
+                } else {
+                    if (!_safeBetweenStringRetain(y.op)) {
+                        valid = false;
+                    } else {
+                        int ui = 0;
+                        while (ui < y.args.length) {
+                            if (y.args[ui] == x.dst) {
+                                if ((!_stringBorrowOp(y.op) && y.op != "string.local.retain") ||
+                                    y.args[0] != x.dst) {
+                                    valid = false;
+                                } else {
+                                    uses = uses + 1;
+                                }
+                            }
+                            ui = ui + 1;
+                        }
+                        if (_tempProducesValue(t, y)) { depth = depth + 1; }
+                    }
+                }
+                k = k + 1;
+            }
+            if (valid && found && uses > 0) {
+                aliases[i] = x.args[0];
+                drops[dropIdx] = true;
+            }
+        }
+        i = i + 1;
+    }
+}
+
 // Verified IR drops the newest temporary first and invalidates its name.
 // A direct local/return copy immediately followed by that drop can take
 // ownership of the producer's slot. No other use or call may intervene.
@@ -308,10 +389,27 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     Map<int, int> consts = {};
     NativePlan plan = NativePlan(instrs, params, 0, 0, 0, 0, false, slots, consts);
     String fkey = f.key;
+    Map<int, String> retainAliases = {};
+    Map<int, bool> skippedDrops = {};
+    _planStringRetainAliases(t, f, retainAliases, skippedDrops);
+    Map<String, String> aliasNames = {};
+    List<IrInstr> code = [];
+    int cfi = 0;
+    while (cfi < f.code.length) {
+        if (!skippedDrops.containsKey(cfi)) {
+            IrInstr fi = f.code[cfi];
+            if (retainAliases.containsKey(cfi)) {
+                aliasNames[fi.dst] = retainAliases[cfi];
+            } else {
+                code.add(fi);
+            }
+        }
+        cfi = cfi + 1;
+    }
     // String arguments remain owned by the caller through the synchronous
     // call. Only omit guard.drop when every non-temporary guard belongs
     // to a parameter. Mutable aliases or replacements require ownership.
-    bool borrowStrings = f.code.length > 0 && f.code[0].op == "string.param.retain";
+    bool borrowStrings = code.length > 0 && code[0].op == "string.param.retain";
     int mi = 0;
     while (borrowStrings && mi < f.paramMut.length) {
         if (f.paramMut[mi] != 0) { borrowStrings = false; }
@@ -319,8 +417,8 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     }
     int maxArgs = 0;
     int ci = 0;
-    while (ci < f.code.length) {
-        IrInstr x = f.code[ci];
+    while (ci < code.length) {
+        IrInstr x = code[ci];
         if (borrowStrings && (x.op == "string.replace" ||
             (x.op != "string.param.retain" && nativeManualGuard(x.op)))) {
             borrowStrings = false;
@@ -343,10 +441,10 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     // for every load. A barrier at the last use also prevents aliasing.
     Map<String, int> nextWrite = {};
     Map<int, bool> safeLoads = {};
-    int nextControl = f.code.length;
-    int ciUse = f.code.length - 1;
+    int nextControl = code.length;
+    int ciUse = code.length - 1;
     while (ciUse >= 0) {
-        IrInstr ux = f.code[ciUse];
+        IrInstr ux = code[ciUse];
         if (ux.op == "load" && ux.args.length == 1 && lastUse.containsKey(ux.dst)) {
             String src = ux.args[0];
             int last = lastUse[ux.dst];
@@ -415,8 +513,8 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
         pi = pi + 1;
     }
     int xi = 0;
-    while (xi < f.code.length) {
-        IrInstr x = f.code[xi];
+    while (xi < code.length) {
+        IrInstr x = code[xi];
         List<int> noArgs = [];
         NativePlannedInstr pni = NativePlannedInstr(x, noArgs, -1, -1, false, 0, 0);
         List<int> argIdx = [];
@@ -424,6 +522,7 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             int ai = 0;
             while (ai < x.args.length) {
                 String name = x.args[ai];
+                while (aliasNames.containsKey(name)) { name = aliasNames[name]; }
                 if (!slotMap.containsKey(name)) {
                     return _planFail("native 未定义槽 " + name + "（函数 " + fkey + "）");
                 }
@@ -435,7 +534,7 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
         bool aliasDst = false;
         int aliasSlot = -1;
         if (x.dst.length > 0 && x.op == "local" && x.args.length == 1 && _nativeScalarType(x.typ) &&
-            xi > 0 && f.code[xi - 1].dst == x.args[0]) {
+            xi > 0 && code[xi - 1].dst == x.args[0]) {
             int sidx = argIdx[0];
             NativeSlot ssl = _planSlot(plan, sidx);
             if (useCount[x.args[0]] == 1 && !aliased.containsKey(x.args[0]) &&
@@ -458,8 +557,8 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
         int storeTarget = -1;
         if (!aliasDst && x.dst.length > 0 && x.op != "const" && x.op != "load" &&
             x.op != "local" && x.op != "class.field" && _nativeScalarType(x.typ) &&
-            xi + 1 < f.code.length) {
-            IrInstr nx = f.code[xi + 1];
+            xi + 1 < code.length) {
+            IrInstr nx = code[xi + 1];
             if (nx.op == "store" && nx.args.length == 2 && nx.args[1] == x.dst &&
                 useCount[x.dst] == 1) {
                 String tname = nx.args[0];
@@ -485,7 +584,7 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
         String moveTarget = "";
         bool temporary = pni.guardOff < 0 && x.dst.length > 0 &&
             nativeGenericTail(x.op) && _nativeTemporary(t, x.op, x.typ);
-        if (temporary) { moveTarget = _moveTarget(f.code, xi, x); }
+        if (temporary) { moveTarget = _moveTarget(code, xi, x); }
         if (temporary && moveTarget == "") {
             next = _alignNative8(next);
             if (32 > 1048576 - next) {
