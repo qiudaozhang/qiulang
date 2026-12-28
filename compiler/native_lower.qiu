@@ -15,6 +15,8 @@ class NativePlannedInstr {
     bool tempGuard;
     int scratchOff;
     int literalOff;
+    int boundsLine;
+    bool boundsChecked;
 }
 
 class NativeParamPlan {
@@ -267,6 +269,22 @@ int _parseNativeInt(String s) {
     return v;
 }
 
+// Small compiled functions with only scalar parameters pass them directly in
+// scratch argument registers instead of copying an argument block. Native
+// declarations and platform callbacks keep the block-pointer convention.
+bool _scalarCallAbl(IrFunction callee) {
+    if (callee.native) { return false; }
+    if (callee.key.length > 0 && callee.key.byteAt(0) == 64) { return false; }
+    if (callee.paramTypes.length > 8) { return false; }
+    int i = 0;
+    while (i < callee.paramTypes.length) {
+        String typ = callee.paramTypes[i];
+        if (typ != "int" && typ != "bool") { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
 int argBlockSize(NativeTypes t, IrFunction callee) {
     int n = 0;
     int i = 0;
@@ -311,16 +329,63 @@ bool _safeBetweenStringRetain(String op) {
     return false;
 }
 
-// A local/field String retain whose result is only borrowed by string byte
-// and slice operations until its matching temp.drop needs no ownership copy
-// or temporary cleanup guard. Aliasing its slot avoids refcount and guard
-// traffic in string-heavy loops without changing IR or failure cleanup.
-void _planStringRetainAliases(NativeTypes t, IrFunction f, mut Map<int, String> aliases, mut Map<int, bool> drops) {
+// A synchronous call may borrow the retained String when every argument is a
+// scalar or String value and the call cannot return a String/container view.
+// Such a call cannot reach or replace the caller's source slot, so passing the
+// source slot directly is equivalent to retaining a temporary copy.
+bool _safeRetainCall(IrProgram p, NativeTypes t, IrInstr y, String argName) {
+    if (y.op != "call" || y.args.length == 0) { return false; }
+    int hit = -1;
+    int ai = 0;
+    while (ai < y.args.length) {
+        if (y.args[ai] == argName) {
+            if (hit >= 0) { return false; }
+            hit = ai;
+        }
+        ai = ai + 1;
+    }
+    if (hit < 0) { return false; }
+    int fi = findNativeFunc(p, y.callee);
+    if (fi < 0) { return false; }
+    IrFunction callee = p.all[fi];
+    if (callee.native) { return false; }
+    if (callee.ret != "void" && callee.ret != "bool" && callee.ret != "int") { return false; }
+    if (callee.paramTypes.length != y.args.length) { return false; }
+    int i = 0;
+    while (i < callee.paramTypes.length) {
+        String typ = callee.paramTypes[i];
+        if (i == hit) {
+            if (typ != "String") { return false; }
+        } else {
+            if (typ != "int" && typ != "bool" && typ != "String") { return false; }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// A local/field String retain whose result is only borrowed by string byte,
+// slice and safe synchronous call operations until its matching temp.drop
+// needs no ownership copy or temporary cleanup guard. Aliasing its slot avoids
+// refcount and guard traffic in string-heavy loops without changing IR or
+// failure cleanup. Later stores/calls after the final use are harmless because
+// the alias is no longer read and the source keeps its own owner.
+void _planStringRetainAliases(IrProgram p, NativeTypes t, IrFunction f, mut Map<int, String> aliases, mut Map<int, bool> drops) {
     int i = 0;
     while (i < f.code.length) {
         IrInstr x = f.code[i];
         if (x.op == "string.retain" && x.dst.length > 0 && x.args.length == 1 &&
             !aliases.containsKey(i) && !drops.containsKey(i)) {
+            int lastUse = -1;
+            int lu = i + 1;
+            while (lu < f.code.length) {
+                int ua = 0;
+                while (ua < f.code[lu].args.length) {
+                    if (f.code[lu].args[ua] == x.dst) { lastUse = lu; }
+                    ua = ua + 1;
+                }
+                lu = lu + 1;
+            }
             int depth = 1;
             int uses = 0;
             int dropIdx = -1;
@@ -336,9 +401,7 @@ void _planStringRetainAliases(NativeTypes t, IrFunction f, mut Map<int, String> 
                         found = true;
                     }
                 } else {
-                    if (!_safeBetweenStringRetain(y.op)) {
-                        valid = false;
-                    } else {
+                    if (_safeBetweenStringRetain(y.op)) {
                         int ui = 0;
                         while (ui < y.args.length) {
                             if (y.args[ui] == x.dst) {
@@ -351,8 +414,28 @@ void _planStringRetainAliases(NativeTypes t, IrFunction f, mut Map<int, String> 
                             }
                             ui = ui + 1;
                         }
-                        if (_tempProducesValue(t, y)) { depth = depth + 1; }
+                    } else {
+                        bool aliasArg = false;
+                        int ui = 0;
+                        while (ui < y.args.length) {
+                            if (y.args[ui] == x.dst) { aliasArg = true; }
+                            ui = ui + 1;
+                        }
+                        if (aliasArg) {
+                            if (y.op == "call" && _safeRetainCall(p, t, y, x.dst)) {
+                                uses = uses + 1;
+                            } else {
+                                valid = false;
+                            }
+                        } else {
+                            if (k > lastUse && (y.op == "call" || y.op == "store")) {
+                                // The alias is no longer read; the source keeps ownership.
+                            } else {
+                                valid = false;
+                            }
+                        }
                     }
+                    if (valid && _tempProducesValue(t, y)) { depth = depth + 1; }
                 }
                 k = k + 1;
             }
@@ -363,6 +446,120 @@ void _planStringRetainAliases(NativeTypes t, IrFunction f, mut Map<int, String> 
         }
         i = i + 1;
     }
+}
+
+// A checked index whose only use is the adjacent array access can fold the
+// bounds check into that load/store and pass the original index slot directly.
+// Pure scalar loads/constants between the check and access are safe to move it
+// past because they cannot fail or mutate the array or index.
+int _foldIndexConsumer(List<IrInstr> code, int at, Map<String, int> useCount) {
+    IrInstr check = code[at];
+    if (check.args.length != 2 || check.dst.length == 0) { return -1; }
+    int uses = 0;
+    if (useCount.containsKey(check.dst)) { uses = useCount[check.dst]; }
+    if (uses != 1) { return -1; }
+    int k = at + 1;
+    while (k < code.length) {
+        IrInstr y = code[k];
+        if ((y.op == "array.load" && y.args.length == 2) ||
+            (y.op == "array.store" && y.args.length == 3)) {
+            if (y.args[0] == check.args[0] && y.args[1] == check.dst) { return k; }
+            return -1;
+        }
+        if (y.op == "const") {
+            k = k + 1;
+        } else {
+            if (y.op == "load" && y.args.length == 1 &&
+                y.dst != check.args[0] && y.dst != check.args[1] && y.dst != check.dst &&
+                y.args[0] != check.args[0] && y.args[0] != check.args[1] &&
+                y.args[0] != check.dst) {
+                k = k + 1;
+            } else {
+                return -1;
+            }
+        }
+    }
+    return -1;
+}
+
+void _bumpSlotVersion(mut Map<int, int> vers, int slot) {
+    int v = 0;
+    if (vers.containsKey(slot)) { v = vers[slot]; }
+    vers[slot] = v + 1;
+}
+
+// Fuse `prefix + String(n)` (string.int followed by string.concat) into the
+// single-allocation string.appendInt operation. The intermediate string and
+// its temporary cleanup guard disappear, while the result and its temporary
+// drop keep the original lifetime.
+List<IrInstr> _fuseIntConcat(NativeTypes t, List<IrInstr> code) {
+    Map<int, bool> skip = {};
+    Map<int, IrInstr> replace = {};
+    bool changed = false;
+    int i = 0;
+    while (i + 1 < code.length) {
+        IrInstr x = code[i];
+        if (!skip.containsKey(i) && x.op == "string.int" && x.dst.length > 0 &&
+            x.args.length == 1) {
+            IrInstr concat = code[i + 1];
+            if (concat.op == "string.concat" && concat.args.length == 2 &&
+                concat.args[1] == x.dst && concat.dst.length > 0) {
+                int uses = 0;
+                int ui = 0;
+                while (ui < code.length) {
+                    int ai = 0;
+                    while (ai < code[ui].args.length) {
+                        if (code[ui].args[ai] == x.dst) { uses = uses + 1; }
+                        ai = ai + 1;
+                    }
+                    ui = ui + 1;
+                }
+                if (uses == 1) {
+                    int depth = 1;
+                    int dropIdx = -1;
+                    bool valid = true;
+                    int k = i + 1;
+                    while (k < code.length && dropIdx < 0 && valid) {
+                        IrInstr y = code[k];
+                        if (_nativeControlOp(y.op) || y.op == "call") {
+                            valid = false;
+                        } else {
+                            if (y.op == "temp.drop") {
+                                depth = depth - 1;
+                                if (depth == 0) { dropIdx = k; }
+                            } else {
+                                if (_tempProducesValue(t, y)) { depth = depth + 1; }
+                            }
+                        }
+                        k = k + 1;
+                    }
+                    if (valid && dropIdx > i + 1) {
+                        List<String> newArgs = [concat.args[0], x.args[0]];
+                        IrInstr rep = IrInstr(concat.file, concat.line, concat.column,
+                            concat.offset, "string.appendInt", concat.dst, concat.typ,
+                            concat.callee, concat.field, newArgs);
+                        skip[i] = true;
+                        replace[i + 1] = rep;
+                        skip[dropIdx] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (!changed) { return code; }
+    List<IrInstr> out = [];
+    int oi = 0;
+    while (oi < code.length) {
+        if (replace.containsKey(oi)) {
+            out.add(replace[oi]);
+        } else {
+            if (!skip.containsKey(oi)) { out.add(code[oi]); }
+        }
+        oi = oi + 1;
+    }
+    return out;
 }
 
 // Verified IR drops the newest temporary first and invalidates its name.
@@ -391,7 +588,7 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     String fkey = f.key;
     Map<int, String> retainAliases = {};
     Map<int, bool> skippedDrops = {};
-    _planStringRetainAliases(t, f, retainAliases, skippedDrops);
+    _planStringRetainAliases(p, t, f, retainAliases, skippedDrops);
     Map<String, String> aliasNames = {};
     List<IrInstr> code = [];
     int cfi = 0;
@@ -406,6 +603,7 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
         }
         cfi = cfi + 1;
     }
+    code = _fuseIntConcat(t, code);
     // String arguments remain owned by the caller through the synchronous
     // call. Only omit guard.drop when every non-temporary guard belongs
     // to a parameter. Mutable aliases or replacements require ownership.
@@ -427,9 +625,11 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             int fi = findNativeFunc(p, x.callee);
             if (fi < 0) { return _planFail("native 调用目标 " + x.callee + " 缺少声明"); }
             IrFunction callee = p.all[fi];
-            int n = argBlockSize(t, callee);
-            if (n < 0) { return _planFail("native 未知类型"); }
-            if (n > maxArgs) { maxArgs = n; }
+            if (!_scalarCallAbl(callee)) {
+                int n = argBlockSize(t, callee);
+                if (n < 0) { return _planFail("native 未知类型"); }
+                if (n > maxArgs) { maxArgs = n; }
+            }
         }
         ci = ci + 1;
     }
@@ -476,6 +676,22 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     int next = plan.outBytes + 16;
     Map<String, int> slotMap = {};
     Map<String, bool> aliased = {};
+    Map<int, bool> foldedChecks = {};
+    Map<int, int> foldConsumerLine = {};
+    int ciFold = 0;
+    while (ciFold < code.length) {
+        if (code[ciFold].op == "checked.index") {
+            int ck = _foldIndexConsumer(code, ciFold, useCount);
+            if (ck >= 0) {
+                foldedChecks[ciFold] = true;
+                foldConsumerLine[ck] = _lineNumber(code[ciFold]);
+            }
+        }
+        ciFold = ciFold + 1;
+    }
+    Map<int, int> slotVer = {};
+    Map<String, bool> boundsSeen = {};
+    int boundsEpoch = 0;
     int argOff = 0;
     int pi = 0;
     while (pi < f.paramNames.length) {
@@ -516,7 +732,7 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
     while (xi < code.length) {
         IrInstr x = code[xi];
         List<int> noArgs = [];
-        NativePlannedInstr pni = NativePlannedInstr(x, noArgs, -1, -1, false, 0, 0);
+        NativePlannedInstr pni = NativePlannedInstr(x, noArgs, -1, -1, false, 0, 0, -1, false);
         List<int> argIdx = [];
         if (x.op != "const" && x.op != "string.literal") {
             int ai = 0;
@@ -531,6 +747,24 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             }
         }
         pni.args = argIdx;
+        if (foldedChecks.containsKey(xi)) {
+            slotMap[x.dst] = argIdx[1];
+        } else {
+        if (foldConsumerLine.containsKey(xi) && (x.op == "array.load" || x.op == "array.store") &&
+            argIdx.length >= 2) {
+            pni.boundsLine = foldConsumerLine[xi];
+            int av = 0;
+            if (slotVer.containsKey(argIdx[0])) { av = slotVer[argIdx[0]]; }
+            int iv = 0;
+            if (slotVer.containsKey(argIdx[1])) { iv = slotVer[argIdx[1]]; }
+            String bkey = String(boundsEpoch) + ":" + String(argIdx[0]) + ":" +
+                String(argIdx[1]) + ":" + String(av) + ":" + String(iv);
+            if (boundsSeen.containsKey(bkey)) {
+                pni.boundsChecked = true;
+            } else {
+                boundsSeen[bkey] = true;
+            }
+        }
         bool aliasDst = false;
         int aliasSlot = -1;
         if (x.dst.length > 0 && x.op == "local" && x.args.length == 1 && _nativeScalarType(x.typ) &&
@@ -706,7 +940,24 @@ NativePlanResult planNativeFunction(IrProgram p, IrFunction f, NativeTypes t) {
             }
           }
         }
-        if (!borrowed) { plan.instrs.add(pni); }
+        if (!borrowed) {
+            plan.instrs.add(pni);
+            if (x.op == "call" || _nativeControlOp(x.op) || x.op == "array.resize" ||
+                x.op == "guard.drop" || x.op == "temp.drop") {
+                boundsEpoch = boundsEpoch + 1;
+            }
+            bool noOpAlias = (x.op == "load" || x.op == "local") &&
+                argIdx.length >= 1 && pni.dst == argIdx[0];
+            if (pni.dst >= 0 && !noOpAlias) { _bumpSlotVersion(slotVer, pni.dst); }
+            if (x.op == "store" && argIdx.length > 0) {
+                _bumpSlotVersion(slotVer, argIdx[0]);
+            }
+            if ((x.op == "string.replace" || x.op == "class.replace" ||
+                 x.op == "collection.replace") && argIdx.length > 0) {
+                _bumpSlotVersion(slotVer, argIdx[0]);
+            }
+        }
+        }
         xi = xi + 1;
     }
     plan.frame = _alignNative16(next);
@@ -890,19 +1141,24 @@ String lowerNativeFunction(mut Asm a, IrProgram p, IrFunction f, Map<String, int
     nativeAdjustSP(a, plan.frame, true);
     asmStrImm(a, 30, regSP(), plan.saveLR);
     asmStrImm(a, 8, regSP(), plan.saveRet);
+    bool fastParams = _scalarCallAbl(f);
     int pi = 0;
     while (pi < plan.params.length) {
         NativeParamPlan prm = plan.params[pi];
         NativeSlot sl = _planSlot(plan, prm.slot);
-        if (passIndirect(t, prm.typ)) {
-            asmLdrImm(a, 16, 0, prm.argOff);
-            asmStrImm(a, 16, regSP(), sl.off);
+        if (fastParams) {
+            asmStrImm(a, pi, regSP(), sl.off);
         } else {
-            int off = 0;
-            while (off < sl.size) {
-                asmLdrImm(a, 16, 0, prm.argOff + off);
-                asmStrImm(a, 16, regSP(), sl.off + off);
-                off = off + 8;
+            if (passIndirect(t, prm.typ)) {
+                asmLdrImm(a, 16, 0, prm.argOff);
+                asmStrImm(a, 16, regSP(), sl.off);
+            } else {
+                int off = 0;
+                while (off < sl.size) {
+                    asmLdrImm(a, 16, 0, prm.argOff + off);
+                    asmStrImm(a, 16, regSP(), sl.off + off);
+                    off = off + 8;
+                }
             }
         }
         pi = pi + 1;
@@ -1078,6 +1334,30 @@ String _lowerInstr(mut Asm a, mut NativeLowerer l, int piIdx) {
                 }
             }
         }
+        if (op == "checked.add" || op == "checked.sub") {
+            int rhs = _argIdx(pi, 1);
+            if (l.plan.consts.containsKey(rhs)) {
+                int c = l.plan.consts[rhs];
+                if (c >= -4095 && c <= 4095) {
+                    bool subImm = op == "checked.sub";
+                    int mag = c;
+                    if (c < 0) {
+                        subImm = !subImm;
+                        mag = -c;
+                    }
+                    _loadScalar(a, l, _argIdx(pi, 0), 1);
+                    if (subImm) {
+                        asmSubsImm(a, 0, 1, mag);
+                    } else {
+                        asmAddsImm(a, 0, 1, mag);
+                    }
+                    int fail = _stub(a, l, line, "integer overflow");
+                    asmBCond(a, condVS(), fail);
+                    _storeScalar(a, l, pi.dst, 0);
+                    return "";
+                }
+            }
+        }
         _loadScalar(a, l, _argIdx(pi, 0), 1);
         _loadScalar(a, l, _argIdx(pi, 1), 2);
         if (op == "checked.add") {
@@ -1152,15 +1432,21 @@ String _lowerInstr(mut Asm a, mut NativeLowerer l, int piIdx) {
         if ((op == "<" || op == "<=" || op == ">" || op == ">=") && typ != "int") {
             return "native 后端不支持 bool 排序比较（函数 " + fkey + "）";
         }
-        _loadScalar(a, l, _argIdx(pi, 0), 1);
-        _loadScalar(a, l, _argIdx(pi, 1), 2);
-        asmCmpReg(a, 1, 2);
         int cond = condEQ();
         if (op == "<") { cond = condLT(); }
         if (op == "<=") { cond = condLE(); }
         if (op == ">") { cond = condGT(); }
         if (op == ">=") { cond = condGE(); }
         if (op == "!=") { cond = condNE(); }
+        _loadScalar(a, l, _argIdx(pi, 0), 1);
+        int rhsIdx = _argIdx(pi, 1);
+        if (l.plan.consts.containsKey(rhsIdx) &&
+            l.plan.consts[rhsIdx] >= 0 && l.plan.consts[rhsIdx] <= 4095) {
+            asmCmpImm(a, 1, l.plan.consts[rhsIdx]);
+        } else {
+            _loadScalar(a, l, rhsIdx, 2);
+            asmCmpReg(a, 1, 2);
+        }
         asmCset(a, 0, cond);
         _storeScalar(a, l, pi.dst, 0);
         return "";
@@ -1173,38 +1459,47 @@ String _lowerInstr(mut Asm a, mut NativeLowerer l, int piIdx) {
         }
         IrFunction callee = l.p.all[fi];
         int label = l.labels[x.callee];
-        int off = 0;
-        int i = 0;
-        while (i < callee.paramTypes.length) {
-            String typ = callee.paramTypes[i];
-            int ai = _argIdx(pi, i);
-            if (passIndirect(l.t, typ)) {
-                _slotAddr(a, l, ai, 16);
-                asmAddImmWide(a, 17, regSP(), off);
-                asmStrImm(a, 16, 17, 0);
-                off = off + 8;
-            } else {
-                int sz = layout(l.t, typ);
-                if (sz < 0) { return "native 未知类型 " + typ; }
-                NativeSlot asl = _planSlot(plan, ai);
-                if ((typ == "int" || typ == "bool") && asl.kind == slotValue()) {
-                    asmAddImmWide(a, 17, regSP(), off);
-                    _loadScalar(a, l, ai, 16);
-                    asmStrImm(a, 16, 17, 0);
-                } else {
+        bool fastCall = _scalarCallAbl(callee);
+        if (fastCall) {
+            int fi2 = 0;
+            while (fi2 < callee.paramTypes.length) {
+                _loadScalar(a, l, _argIdx(pi, fi2), fi2);
+                fi2 = fi2 + 1;
+            }
+        } else {
+            int off = 0;
+            int i = 0;
+            while (i < callee.paramTypes.length) {
+                String typ = callee.paramTypes[i];
+                int ai = _argIdx(pi, i);
+                if (passIndirect(l.t, typ)) {
                     _slotAddr(a, l, ai, 16);
                     asmAddImmWide(a, 17, regSP(), off);
-                    asmCopyWords(a, 17, 16, sz);
+                    asmStrImm(a, 16, 17, 0);
+                    off = off + 8;
+                } else {
+                    int sz = layout(l.t, typ);
+                    if (sz < 0) { return "native 未知类型 " + typ; }
+                    NativeSlot asl = _planSlot(plan, ai);
+                    if ((typ == "int" || typ == "bool") && asl.kind == slotValue()) {
+                        asmAddImmWide(a, 17, regSP(), off);
+                        _loadScalar(a, l, ai, 16);
+                        asmStrImm(a, 16, 17, 0);
+                    } else {
+                        _slotAddr(a, l, ai, 16);
+                        asmAddImmWide(a, 17, regSP(), off);
+                        asmCopyWords(a, 17, 16, sz);
+                    }
+                    off = off + sz;
                 }
-                off = off + sz;
+                i = i + 1;
             }
-            i = i + 1;
+            asmAddImmWide(a, 0, regSP(), 0);
         }
         bool isClassRet = isClass(l.t, callee.ret);
         if (isClassRet) {
             _slotAddr(a, l, pi.dst, 8);
         }
-        asmAddImmWide(a, 0, regSP(), 0);
         if (callee.native) { asmMovImm(a, 1, line); }
         asmBl(a, label);
         if (x.typ.length > 0 && x.typ != "void") {
@@ -1694,6 +1989,28 @@ String _lowerAggregate(mut Asm a, mut NativeLowerer l, int piIdx) {
                                                                                                                     if (op == "array.load") {
                                                                                                                         int aidx = _argIdx(pi, 0);
                                                                                                                         String atyp = _planSlot(plan, aidx).typ;
+                                                                                                                        if (pi.boundsLine >= 0) {
+                                                                                                                            _loadScalar(a, l, _argIdx(pi, 1), 1);
+                                                                                                                            _slotAddr(a, l, aidx, 16);
+                                                                                                                            if (!pi.boundsChecked) {
+                                                                                                                                asmLdrImm(a, 2, 16, 8);
+                                                                                                                                int bad = _stub(a, l, pi.boundsLine, "array index out of bounds");
+                                                                                                                                asmCmpImm(a, 1, 0);
+                                                                                                                                asmBCond(a, condLT(), bad);
+                                                                                                                                asmCmpReg(a, 1, 2);
+                                                                                                                                asmBCond(a, condGE(), bad);
+                                                                                                                            }
+                                                                                                                            asmLdrImm(a, 14, 16, 0);
+                                                                                                                            if (atyp == "byte[]") {
+                                                                                                                                asmAddReg(a, 14, 14, 1);
+                                                                                                                                asmLdrbImm(a, 0, 14, 0);
+                                                                                                                            } else {
+                                                                                                                                asmLslImm(a, 1, 1, 3);
+                                                                                                                                asmAddReg(a, 14, 14, 1);
+                                                                                                                                asmLdrImm(a, 0, 14, 0);
+                                                                                                                            }
+                                                                                                                            _storeScalar(a, l, pi.dst, 0);
+                                                                                                                        } else {
                                                                                                                         _slotAddr(a, l, aidx, 15);
                                                                                                                         asmLdrImm(a, 14, 15, 0);
                                                                                                                         _loadScalar(a, l, _argIdx(pi, 1), 1);
@@ -1706,10 +2023,33 @@ String _lowerAggregate(mut Asm a, mut NativeLowerer l, int piIdx) {
                                                                                                                             asmLdrImm(a, 0, 14, 0);
                                                                                                                         }
                                                                                                                         _storeScalar(a, l, pi.dst, 0);
+                                                                                                                        }
                                                                                                                     } else {
                                                                                                                         if (op == "array.store") {
                                                                                                                             int aidx = _argIdx(pi, 0);
                                                                                                                             String atyp = _planSlot(plan, aidx).typ;
+                                                                                                                            if (pi.boundsLine >= 0) {
+                                                                                                                                _loadScalar(a, l, _argIdx(pi, 1), 1);
+                                                                                                                                _slotAddr(a, l, aidx, 16);
+                                                                                                                                if (!pi.boundsChecked) {
+                                                                                                                                    asmLdrImm(a, 2, 16, 8);
+                                                                                                                                    int bad = _stub(a, l, pi.boundsLine, "array index out of bounds");
+                                                                                                                                    asmCmpImm(a, 1, 0);
+                                                                                                                                    asmBCond(a, condLT(), bad);
+                                                                                                                                    asmCmpReg(a, 1, 2);
+                                                                                                                                    asmBCond(a, condGE(), bad);
+                                                                                                                                }
+                                                                                                                                asmLdrImm(a, 14, 16, 0);
+                                                                                                                                _loadScalar(a, l, _argIdx(pi, 2), 2);
+                                                                                                                                if (atyp == "byte[]") {
+                                                                                                                                    asmAddReg(a, 14, 14, 1);
+                                                                                                                                    asmStrbImm(a, 2, 14, 0);
+                                                                                                                                } else {
+                                                                                                                                    asmLslImm(a, 1, 1, 3);
+                                                                                                                                    asmAddReg(a, 14, 14, 1);
+                                                                                                                                    asmStrImm(a, 2, 14, 0);
+                                                                                                                                }
+                                                                                                                            } else {
                                                                                                                             _slotAddr(a, l, aidx, 15);
                                                                                                                             asmLdrImm(a, 14, 15, 0);
                                                                                                                             _loadScalar(a, l, _argIdx(pi, 1), 1);
@@ -1721,6 +2061,7 @@ String _lowerAggregate(mut Asm a, mut NativeLowerer l, int piIdx) {
                                                                                                                                 asmLslImm(a, 1, 1, 3);
                                                                                                                                 asmAddReg(a, 14, 14, 1);
                                                                                                                                 asmStrImm(a, 2, 14, 0);
+                                                                                                                            }
                                                                                                                             }
                                                                                                                         } else {
                                                                                                                             if (op == "array.resize") {

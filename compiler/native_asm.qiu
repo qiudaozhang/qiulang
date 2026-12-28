@@ -676,6 +676,22 @@ void asmAddsReg(mut Asm a, int rd, int rn, int rm) {
     }
 }
 
+void asmAddsImm(mut Asm a, int rd, int rn, int imm) {
+    if (a.kind == kindArm()) {
+        _armAddsImm(a, rd, rn, imm);
+    } else {
+        x86AddsImm(a, rd, rn, imm);
+    }
+}
+
+void asmSubsImm(mut Asm a, int rd, int rn, int imm) {
+    if (a.kind == kindArm()) {
+        _armSubsImm(a, rd, rn, imm);
+    } else {
+        x86SubsImm(a, rd, rn, imm);
+    }
+}
+
 void asmSubReg(mut Asm a, int rd, int rn, int rm) {
     if (a.kind == kindArm()) {
         _armSubReg(a, rd, rn, rm);

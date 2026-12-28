@@ -135,6 +135,23 @@ void testArraysAndBytes() {
     expectInt(dynamic.length, 4, "dynamic array length");
     expectInt(dynamic[1], 7, "dynamic array write");
     expectInt(dynamic[3], 9, "dynamic array last element");
+    int[] repeated = new int[6];
+    int slot = 0;
+    while (slot < 6) {
+        repeated[slot] = slot * 2;
+        slot = slot + 1;
+    }
+    slot = 0;
+    while (slot < 6) {
+        repeated[slot] = repeated[slot] + 1;
+        slot = slot + 1;
+    }
+    expectInt(repeated[0] + repeated[5], 12, "repeated checked array accesses");
+    byte[] grown = new byte[2];
+    grown[1] = 7;
+    grown.resize(4);
+    grown[3] = 9;
+    expectInt(grown[3], 9, "array access after resize");
 
     byte[] bytes = {231, 167, 139};
     String autumn = String(bytes);
@@ -175,6 +192,14 @@ int _stringOffset() {
 
 String _label(int n) {
     return "slot-" + n;
+}
+
+String _explicitLabel(int n) {
+    return "id-" + String(n);
+}
+
+int _textWidth(String text) {
+    return text.byteLength;
 }
 
 Entry _entry(int n) {
@@ -309,6 +334,13 @@ void testStringHelpers() {
     original = "changed";
     expectString(chosen, "slot-42", "returned parameter outlives caller replacement");
     expectString(_chooseText(_label(1), _label(2), false), "slot-2slot-1", "temporary arguments");
+    expectString(_explicitLabel(12345), "id-12345", "explicit String conversion concat");
+    expectString("极值：" + String(-9223372036854775808), "极值：-9223372036854775808", "fused minimum conversion");
+    Box<String> box = Box("秋浪");
+    String held = box.value;
+    expectInt(_textWidth(box.value), 6, "safe string call reads borrowed field");
+    box.value = "x";
+    expectString(held, "秋浪", "field survives borrowed call and replacement");
 
     expectString(trim(" \t秋浪\r\n"), "秋浪", "trim ASCII whitespace");
     expectString(toUpper("QiuLang 123"), "QIULANG 123", "toUpper ASCII");

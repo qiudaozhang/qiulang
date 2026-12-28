@@ -498,6 +498,20 @@ void x86AddImmWide(mut Asm a, int rd, int rn, int imm) {
     x86AddImm(a, rd, rn, imm);
 }
 
+void x86AddsImm(mut Asm a, int rd, int rn, int imm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _amdAddImm(a, RAX(), imm);
+    _x86StoreV(a, rd, RAX());
+}
+
+void x86SubsImm(mut Asm a, int rd, int rn, int imm) {
+    if (rd == 31) { return; }
+    _x86LoadV(a, rn, RAX());
+    _amdSubImm(a, RAX(), imm);
+    _x86StoreV(a, rd, RAX());
+}
+
 void x86AddReg(mut Asm a, int rd, int rn, int rm) {
     if (rd == 31) { return; }
     int lhs = _source(a, rn, RAX());
